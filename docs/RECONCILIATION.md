@@ -22,6 +22,8 @@ Docker 部署在项目目录执行：
 docker compose exec -T jingxin python /opt/app/scripts/backup.py
 ```
 
+此命令需要新版镜像。如果旧容器没有脚本，请先在宿主机项目目录运行 `python3 scripts/backup.py --database data/trading.db --env .env`，完成备份后再更新。
+
 备份目录包含数据库和明文 `.env`，**当前 backup.py 不加密备份包**。目录权限限制不能替代加密；请另行加密保管，不要发到聊天或公开仓库。
 
 ## 运行只读对账

@@ -3,6 +3,7 @@ from io import StringIO
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -123,3 +124,28 @@ class OperationsTests(unittest.TestCase):
             subprocess.run(['git', '-C', directory, 'add', 'trading.db'], check=True)
             result = self.run_script('release_check.py', cwd=directory)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_setup_preserves_existing_databases_without_the_matching_key(self):
+        for database in ('trading.db', 'data/trading.db'):
+            with self.subTest(database=database), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                script = root / 'scripts' / 'setup.py'
+                script.parent.mkdir()
+                shutil.copyfile(ROOT / 'scripts' / 'setup.py', script)
+                security = root / 'app' / 'security.py'
+                security.parent.mkdir()
+                shutil.copyfile(ROOT / 'app' / 'security.py', security)
+                db = root / database
+                db.parent.mkdir(exist_ok=True)
+                with closing(sqlite3.connect(db)) as connection:
+                    connection.execute('CREATE TABLE sample (id INTEGER)')
+                original = db.read_bytes()
+                result = subprocess.run(
+                    [sys.executable, str(script)], cwd=root, input='', capture_output=True,
+                    text=True, encoding='utf-8', timeout=30,
+                    env=dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8'),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('已有数据库但缺少加密密钥', result.stderr)
+                self.assertFalse((root / '.env').exists())
+                self.assertEqual(db.read_bytes(), original)

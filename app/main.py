@@ -2,7 +2,7 @@
 
 import os
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -35,19 +35,25 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("缺少安全配置，请先运行 python scripts/setup.py")
     # 同一工作目录只允许一个应用实例，防止重复调度。
     from app.instance_lock import acquire
-    lock = acquire()
-    # Startup
-    logger.info("Initializing database...")
-    init_db()
-    logger.info("Starting scheduler...")
-    start_scheduler()
-    logger.info("System ready")
-    try:
-        yield
-    finally:
-        logger.info("Stopping scheduler...")
-        stop_scheduler()
-        lock.close()
+    with closing(acquire()):
+        logger.info("Initializing database...")
+        init_db()
+        logger.info("Starting scheduler...")
+        try:
+            start_scheduler()
+        except Exception:
+            # 加载任务失败时，调度器可能已经启动。
+            try:
+                stop_scheduler()
+            except Exception:
+                logger.exception("Failed to clean up a partially started scheduler")
+            raise
+        try:
+            logger.info("System ready")
+            yield
+        finally:
+            logger.info("Stopping scheduler...")
+            stop_scheduler()
 
 
 app = FastAPI(

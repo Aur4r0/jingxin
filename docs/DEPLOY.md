@@ -31,7 +31,7 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
   jingxin:local scripts/setup.py
 ```
 
-按提示输入登录账号和密码。脚本只写入配置，不会启动策略。
+按提示输入登录账号和密码。脚本只写入配置，不会启动策略。`.env` 必须是文件；Compose 不会为缺失的 `.env` 创建同名目录。若已有根目录或 `data/` 下的 `trading.db`，但缺少原加密密钥，初始化会停止，请恢复配套 `.env`。
 
 ### 4. 启动
 
@@ -76,15 +76,24 @@ ssh -N -L 8000:127.0.0.1:8000 用户名@VPS_IP
 
 ## 更新项目
 
+先在页面暂停全部策略，等当前任务结束。在项目目录备份数据库和对应的 `.env`：
+
 ```sh
-docker compose down
 python3 scripts/backup.py --database data/trading.db --env .env
-git pull
-docker compose build
-docker compose up -d
 ```
 
-更新前先在页面暂停全部策略。不要同时启动旧服务和新容器。
+新版镜像也可在容器运行时执行 `docker compose exec -T jingxin python /opt/app/scripts/backup.py`，备份会写入宿主机的 `data/backups/`。旧镜像如果缺少脚本，请用宿主机命令先完成备份。
+
+确认备份成功后，再执行：
+
+```sh
+git pull --ff-only
+docker compose build
+docker compose up -d --no-deps jingxin
+docker compose ps
+```
+
+任一步失败都先停下排查。保留 `.env`、`data/` 和原加密密钥，不要重新初始化或同时启动两套服务。
 
 ## 迁移已有配置
 

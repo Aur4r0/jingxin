@@ -5,11 +5,11 @@ from pathlib import Path
 from html.parser import HTMLParser
 from types import SimpleNamespace
 from unittest.mock import patch
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from fastapi.testclient import TestClient
-from app.models import Base, Strategy, StrategyLog, Position, EquitySnapshot, SystemConfig, get_db
+from app.models import Base, Strategy, StrategyLog, Trade, Position, EquitySnapshot, SystemConfig, get_db
 from app.config import encrypt_value, settings
 from app.main import app
 from app.ui_views import ui_number, ui_tone, position_pnl, execution_state
@@ -66,6 +66,42 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("'/positions/close',{symbol,side}",html)
         self.assertIn('合约张数',html)
         self.assertEqual(html.count('/static/monitor.js?'),1)
+
+    def test_positions_does_not_read_unused_equity_snapshots(self):
+        queries = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            queries.append(statement.lower())
+
+        event.listen(self.engine, 'before_cursor_execute', capture)
+        try:
+            self.assertEqual(self.client.get('/positions').status_code, 200)
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', capture)
+        self.assertTrue(any('from positions' in statement for statement in queries))
+        self.assertFalse(any('equity_snapshots' in statement for statement in queries))
+
+    def test_legacy_trades_support_all_strategies_and_keep_filter_on_pagination(self):
+        self.db.add(Strategy(id=2, name='另一条策略', prompt_template='测试提示词'))
+        self.db.add_all([
+            Trade(strategy_id=1, symbol='BTC-USDT-SWAP', side='long', action='open', price=123,
+                  quantity=1, order_id=f'fixture-btc-{i}')
+            for i in range(11)
+        ])
+        self.db.add(Trade(strategy_id=2, symbol='ETH-USDT-SWAP', side='long', action='open', price=321,
+                          quantity=1, order_id='fixture-eth'))
+        self.db.commit()
+        all_strategies = self.client.get('/trades?source=legacy&strategy_id=')
+        self.assertEqual(all_strategies.status_code, 200)
+        self.assertIn('共 12 条', all_strategies.text)
+        self.assertIn('fixture-eth', all_strategies.text)
+        filtered = self.client.get('/trades?source=legacy&strategy_id=1')
+        self.assertEqual(filtered.status_code, 200)
+        self.assertIn('共 11 条', filtered.text)
+        self.assertNotIn('fixture-eth', filtered.text)
+        self.assertIn('/trades?source=legacy&amp;page=2&amp;page_size=10&amp;strategy_id=1', filtered.text)
+        for invalid in ('bad-id', '-1', '9223372036854775808'):
+            self.assertEqual(self.client.get(f'/trades?source=legacy&strategy_id={invalid}').status_code, 400)
 
     def test_strategy_display_does_not_change_values_or_prompt(self):
         before=self.db.get(Strategy,1)

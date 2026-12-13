@@ -16,7 +16,7 @@ class MonitorTests(unittest.TestCase):
             html=response.text
             self.assertEqual(html.count('id="monitorContent"'),1)
             self.assertLess(html.index('id="monitorStatus"'),html.index('id="monitorContent"'))
-            self.assertRegex(html,r'/static/monitor\.js\?v=202611(?:06-1|09-2)')
+            self.assertIn('/static/monitor.js?v=20261213-1',html)
             self.assertNotIn('setInterval(refreshPositionsLive',html)
             parser=Scripts();parser.feed(html)
             # application/json 数据块由 DOM 单独读取，不作为代码检查。
@@ -26,6 +26,10 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
     def test_frontend_monitor_failure_and_background_pause(self):
         result=subprocess.run(['node','tests/monitor.test.cjs'],text=True,encoding='utf-8',capture_output=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_frontend_monitor_lifecycle(self):
+        result=subprocess.run(['node','tests/monitor-lifecycle.test.cjs'],text=True,encoding='utf-8',capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr)
 
 if __name__=='__main__':unittest.main()

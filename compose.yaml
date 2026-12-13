@@ -8,7 +8,12 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/data
-      - ./.env:/data/.env:ro
+      - type: bind
+        source: ./.env
+        target: /data/.env
+        read_only: true
+        bind:
+          create_host_path: false
     security_opt:
       - no-new-privileges:true
     cap_drop:

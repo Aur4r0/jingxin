@@ -21,4 +21,4 @@ function positionFeedback(message,error=false){const el=document.getElementById(
 async function refreshPositionsLive(){if(window.refreshMonitor)await window.refreshMonitor();}
 async function syncPositions(btn){setLoading(btn,true);try{await api('POST','/positions/sync');positionFeedback('同步请求已处理，请刷新并核对记录时间。');showToast('同步请求已处理，请核对持仓记录及更新时间');setLoading(btn,false);await refreshPositionsLive();}catch(e){positionFeedback('同步失败：'+e.message+'。原有记录已保留。',true);setLoading(btn,false);}}
 async function closePos(symbol,side,btn){const label=side==='long'?'多':'空';const size=btn.dataset.size;if(!await confirmAction({title:'确认平仓',detail:`${symbol} · ${label}单 · 当前显示数量 ${size} 张。将按服务端查询到的该方向持仓数量提交平仓；成交价以交易所结果为准。`,confirmText:'提交平仓',danger:true}))return;setLoading(btn,true);try{const data=await api('POST','/positions/close',{symbol,side});positionFeedback(data.message);showToast(data.message);setLoading(btn,false);await refreshPositionsLive();}catch(e){positionFeedback('平仓失败：'+e.message,true);setLoading(btn,false);}}
-</script><script src="/static/monitor.js?v=20261109-2"></script>{% endblock %}
+</script><script src="/static/monitor.js?v=20261213-1"></script>{% endblock %}

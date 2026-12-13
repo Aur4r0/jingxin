@@ -15,23 +15,31 @@
   }
   function drawChart(){if(window.renderTradeChart)window.renderTradeChart();const node=document.getElementById('monitorChartData');if(!node || !window.renderOverviewChart)return;const data=JSON.parse(node.textContent).map(d=>({time:d.time || d.timestamp+(d.timestamp.endsWith('Z')?'':'Z'),equity:d.equity ?? d.total_equity}));renderOverviewChart(data);}
   function schedule(){clearTimeout(timer);if(!disposed && auto.checked && !document.hidden)timer=setTimeout(()=>refresh(false),interval);}
-  function busy(){return !!document.querySelector('dialog[open],.modal.show,#monitorContent button[data-orig-text]:disabled,#syncFills:disabled,#syncBtn:disabled,#monitorContent details.jx-position-record[open],#monitorContent details.jx-log-record[open],#monitorContent details.jx-note[open],#monitorContent details.tdb-fill[open]') || document.querySelector('#monitorContent')?.contains(document.activeElement);}
+  function busy(){return !!document.querySelector('dialog[open],.modal.show,#monitorContent button[data-orig-text]:disabled,#syncFills:disabled,#syncBtn:disabled,#monitorContent details.jx-position-record[open],#monitorContent details.jx-log-record[open],#monitorContent details.jx-note[open],#monitorContent details.tdb-fill[open],#monitorContent details.tdb-method[open],#monitorContent details.tdb-legacy-record[open]') || document.querySelector('#monitorContent')?.contains(document.activeElement);}
   async function refresh(manual=false){
-    if(inFlight || document.hidden || (!manual && busy())){schedule();return;}
-    inFlight=true;button.disabled=true;status.textContent='正在读取最新页面数据…';controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),12000);
+    if(disposed || inFlight || document.hidden || (!manual && busy())){schedule();return;}
+    clearTimeout(timer);
+    inFlight=true;button.disabled=true;status.textContent='正在读取最新页面数据…';
+    const request=new AbortController();controller=request;
+    let timedOut=false;const timeout=setTimeout(()=>{timedOut=true;request.abort();},12000);
     try{
-      const response=await fetch(location.pathname+location.search,{credentials:'same-origin',cache:'no-store',signal:controller.signal});
+      const response=await fetch(location.pathname+location.search,{credentials:'same-origin',cache:'no-store',signal:request.signal});
+      if(disposed || document.hidden || (request.signal.aborted && !timedOut))return;
+      if(timedOut)throw new Error('读取超时。');
       if(response.status===401 || new URL(response.url).pathname==='/login'){auto.checked=false;throw new Error('登录已失效，请重新登录后刷新。');}
       if(!response.ok)throw new Error(`服务返回 ${response.status}，请稍后重试。`);
-      const doc=new DOMParser().parseFromString(await response.text(),'text/html');const next=doc.getElementById('monitorContent');if(!next)throw new Error('页面内容不完整，请稍后重试。');
+      const html=await response.text();
+      if(disposed || document.hidden || (request.signal.aborted && !timedOut))return;
+      if(timedOut)throw new Error('读取超时。');
+      const doc=new DOMParser().parseFromString(html,'text/html');const next=doc.getElementById('monitorContent');if(!next)throw new Error('页面内容不完整，请稍后重试。');
       const chartData=next.querySelector('#monitorChartData');if(chartData)JSON.parse(chartData.textContent);
       // 请求期间用户打开了详情或准备操作时，不替换其正在查看的内容。
-      if(busy()){schedule();return;}
+      if(busy())return;
       if(window.disposeOverviewChart)window.disposeOverviewChart();
       document.getElementById('monitorContent').replaceChildren(...next.childNodes);
       refreshRuntime();lastRead=new Date();failed=false;error.hidden=true;markRecordAge();
       try{drawChart();}catch(_){error.hidden=false;error.textContent='页面数据已更新，图表暂时不可用，请刷新重试。';}
-    }catch(e){if(document.hidden && e.name==='AbortError')return;failed=true;error.hidden=false;error.textContent=(e.name==='AbortError'?'读取超时。':e.message)+' 已保留上次页面数据。';}
+    }catch(e){if(disposed || document.hidden || (request.signal.aborted && !timedOut))return;failed=true;error.hidden=false;error.textContent=(timedOut?'读取超时。':e.message)+' 已保留上次页面数据。';}
     finally{clearTimeout(timeout);controller=null;inFlight=false;button.disabled=false;drawState();schedule();}
   }
   window.refreshMonitor=()=>refresh(true);
@@ -39,6 +47,8 @@
   auto.addEventListener('change',()=>{try{localStorage.setItem('monitor-auto',auto.checked?'on':'off');}catch(_){}drawState();schedule();});
   document.addEventListener('visibilitychange',()=>{clearTimeout(timer);if(document.hidden)controller?.abort();drawState();if(!document.hidden && auto.checked)refresh(false);});
   window.addEventListener('pagehide',()=>{disposed=true;clearTimeout(timer);controller?.abort();});
+  // 从浏览器的往返缓存返回时，原脚本不会重新执行。
+  window.addEventListener('pageshow',event=>{if(!event.persisted)return;disposed=false;markRecordAge();drawState();if(auto.checked && !document.hidden)refresh(false);});
   try{drawChart();}catch(_){error.hidden=false;error.textContent='图表暂时不可用，请检查网络后刷新。';}
   markRecordAge();drawState();schedule();if(typeof document.createElement==='function')refreshRuntime();
 })();

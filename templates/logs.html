@@ -16,4 +16,4 @@
 {% else %}{{ empty('当前筛选下暂无记录' if filter_strategy_id else '暂无执行记录','没有记录不能证明系统已正常运行，也不会因此执行策略。') }}{% endfor %}
 {{ pager(page,total_pages,total|default(logs|length),prev_url|default('#'),next_url|default('#')) }}</section></div>
 {% endblock %}
-{% block scripts %}<script src="/static/monitor.js?v=20261109-2"></script>{% endblock %}
+{% block scripts %}<script src="/static/monitor.js?v=20261213-1"></script>{% endblock %}

@@ -14,10 +14,13 @@ parser.add_argument('--reset-admin', action='store_true', help='重新设置管�
 args = parser.parse_args()
 
 path = Path(__file__).resolve().parents[1] / '.env'
+if path.is_dir():
+    raise SystemExit('.env 应为文件。请先检查并移走同名目录，保留已有数据库和配套配置')
 content = path.read_text(encoding="utf-8") if path.exists() else ''
 from dotenv import dotenv_values
 existing = {key for key,value in dotenv_values(path).items() if value} if path.exists() else set()
-if 'ENCRYPTION_KEY' not in existing and (path.parent/'trading.db').exists():
+database_paths = (path.parent / 'trading.db', path.parent / 'data' / 'trading.db')
+if 'ENCRYPTION_KEY' not in existing and any(db.exists() for db in database_paths):
     raise SystemExit('已有数据库但缺少加密密钥，请先恢复配套 .env，禁止生成替代密钥')
 new = {}
 if args.reset_admin or 'APP_PASSWORD_HASH' not in existing:

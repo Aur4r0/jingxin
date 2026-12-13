@@ -67,6 +67,8 @@
 docker compose exec -T jingxin python /opt/app/scripts/backup.py
 ```
 
+此命令需要新版镜像。如果旧容器没有脚本，请先在宿主机项目目录运行 `python3 scripts/backup.py --database data/trading.db --env .env`，完成备份后再更新。
+
 确认备份完成后，再依次执行：
 
 ```sh

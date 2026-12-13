@@ -5,7 +5,7 @@ import math
 import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Request, Depends, Query, Form, HTTPException
 from fastapi.responses import RedirectResponse
@@ -53,6 +53,18 @@ def _action_label(action: str) -> str:
 def _strategy_name_map(db: Session) -> dict:
     strategies = db.query(Strategy.id, Strategy.name).all()
     return {s.id: s.name for s in strategies}
+
+
+def _strategy_filter(value: str | int | None) -> int | None:
+    if value is None or isinstance(value, str) and not value.strip():
+        return None
+    try:
+        strategy_id = int(value)
+    except ValueError:
+        raise HTTPException(400, "策略筛选参数无效") from None
+    if not 0 <= strategy_id <= 2**63 - 1:
+        raise HTTPException(400, "策略筛选参数无效")
+    return strategy_id or None
 
 
 def _fmt_bj_time(dt: datetime | None, fmt: str = "%m-%d %H:%M:%S") -> str:
@@ -194,27 +206,20 @@ def logs_page(
     db: Session = Depends(get_db),
     page_size: int = 10,
 ):
-    if strategy_id == "":
-        strategy_id = None
-    elif strategy_id is not None:
-        try:
-            strategy_id = int(strategy_id)
-        except (ValueError, TypeError):
-            raise HTTPException(400, "策略筛选参数无效") from None
+    selected_id = _strategy_filter(strategy_id)
     if page_size not in (10, 20, 50):
         page_size = 10
     q = db.query(StrategyLog).order_by(StrategyLog.id.desc())
-    if strategy_id:
-        q = q.filter(StrategyLog.strategy_id == strategy_id)
+    if selected_id:
+        q = q.filter(StrategyLog.strategy_id == selected_id)
     total = q.count()
     total_pages = max(1, math.ceil(total / page_size))
     page = min(page, total_pages)
-    from urllib.parse import urlencode
-    link = lambda p: "/logs?" + urlencode(dict(page=p, page_size=page_size, **({"strategy_id":strategy_id} if strategy_id else {})))
+    link = lambda p: "/logs?" + urlencode(dict(page=p, page_size=page_size, **({"strategy_id":selected_id} if selected_id else {})))
     logs = q.offset((page - 1) * page_size).limit(page_size).all()
 
-    strategies = db.query(Strategy).order_by(Strategy.id.desc()).all()
-    strategy_names = _strategy_name_map(db)
+    strategies = db.query(Strategy.id, Strategy.name).order_by(Strategy.id.desc()).all()
+    strategy_names = {s.id: s.name for s in strategies}
 
     return templates.TemplateResponse("logs.html", {
         "request": request,
@@ -223,7 +228,7 @@ def logs_page(
         "prev_url":link(max(1,page-1)), "next_url":link(min(total_pages,page+1)),
         "strategies": strategies,
         "strategy_names": strategy_names,
-        "filter_strategy_id": strategy_id,
+        "filter_strategy_id": selected_id,
         "page": page,
         "total_pages": total_pages,
         "action_badge_class": _action_badge_class,
@@ -237,17 +242,8 @@ def positions_page(request: Request, db: Session = Depends(get_db)):
     positions = db.query(Position).all()
     strategy_names = _strategy_name_map(db)
 
-    cfg = db.query(SystemConfig).first()
+    cfg = db.query(SystemConfig.okx_simulated).first()
     is_simulated = bool(cfg.okx_simulated) if cfg else True
-
-    equity_data = db.query(EquitySnapshot).order_by(
-        EquitySnapshot.timestamp.desc()
-    ).limit(288).all()[::-1]
-
-    equity_json = json.dumps([
-        {"timestamp": e.timestamp.isoformat(), "total_equity": e.total_equity}
-        for e in equity_data
-    ])
 
     from app.runtime_status import snapshot
     position_time = max((p.updated_at for p in positions if p.updated_at), default=None)
@@ -256,8 +252,6 @@ def positions_page(request: Request, db: Session = Depends(get_db)):
         "active_page": "positions",
         "positions": positions,
         "strategy_names": strategy_names,
-        "equity_data": equity_data,
-        "equity_json": equity_json,
         "is_simulated": is_simulated, "position_time":position_time,
         "pnl":position_pnl(positions), "runtime":snapshot(),
     })
@@ -266,7 +260,7 @@ def positions_page(request: Request, db: Session = Depends(get_db)):
 @router.get("/trades")
 def trades_page(
     request: Request,
-    strategy_id: int | None = None,
+    strategy_id: str | None = None,
     page: int = Query(1, ge=1),
     source: str = "fills",
     db: Session = Depends(get_db),
@@ -280,27 +274,29 @@ def trades_page(
     from app.runtime_status import snapshot
     error = ""
     source = "legacy" if source == "legacy" else "fills"
+    selected_id = _strategy_filter(strategy_id)
     legacy_q = db.query(Trade)
-    if strategy_id:
-        legacy_q = legacy_q.filter(Trade.strategy_id == strategy_id)
+    if selected_id:
+        legacy_q = legacy_q.filter(Trade.strategy_id == selected_id)
     legacy_count = legacy_q.count()
     state = dict(summary=None, fills=[], total=0, page=page, page_size=page_size, total_pages=1,
                  chart=[], period=period, start_date=start_date, end_date=end_date, symbol=symbol,
                  symbols=[], range_label="", known_range=None, coverage_warning="", prev_url="#", next_url="#")
     trades = []
+    strategies = []
     if source == "legacy":
         if page_size not in (10, 20, 50):
             page_size = 10
         total_pages = max(1, math.ceil(legacy_count / page_size))
         page = min(page, total_pages)
         trades = legacy_q.order_by(Trade.id.desc()).offset((page-1)*page_size).limit(page_size).all()
-        from urllib.parse import urlencode
-        link = lambda p: "/trades?" + urlencode(dict(source="legacy", page=p, page_size=page_size, **({"strategy_id":strategy_id} if strategy_id else {})))
+        strategies = db.query(Strategy.id, Strategy.name).order_by(Strategy.id.desc()).all()
+        link = lambda p: "/trades?" + urlencode(dict(source="legacy", page=p, page_size=page_size, **({"strategy_id":selected_id} if selected_id else {})))
         state.update(total=legacy_count, page=page, page_size=page_size, total_pages=total_pages,
                      prev_url=link(max(1,page-1)), next_url=link(min(total_pages,page+1)))
     else:
         try:
-            if strategy_id:
+            if selected_id:
                 raise ValueError("成交尚未可靠归属策略；请清除策略筛选查看账户成交")
             state = dashboard(db, period, start_date, end_date, symbol, page, page_size)
         except ValueError as exc:
@@ -318,8 +314,8 @@ def trades_page(
     return templates.TemplateResponse("trades.html", {
         **state, "request":request, "active_page":"trades", "trades":trades,
         "source":source, "ledger_error":error, "sync_status":sync, "sync_time":sync_time,
-        "strategies":db.query(Strategy).order_by(Strategy.id.desc()).all(),
-        "strategy_names":_strategy_name_map(db), "filter_strategy_id":strategy_id,
+        "strategies":strategies,
+        "strategy_names":{s.id: s.name for s in strategies}, "filter_strategy_id":selected_id,
         "legacy_count":legacy_count, "money":money, "tone":tone, "periods":PERIODS,
     })
 

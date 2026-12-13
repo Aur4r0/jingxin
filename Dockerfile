@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir --timeout 120 --retries 5 -r requirements.txt && 
 COPY app ./app
 COPY static ./static
 COPY templates ./templates
+COPY scripts/setup.py scripts/backup.py scripts/doctor.py scripts/restore.py scripts/reconcile_demo.py ./scripts/
 USER jingxin
 WORKDIR /data
 EXPOSE 8000
