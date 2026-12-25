@@ -1,0 +1,449 @@
+"""Strategy Markdown document library (strategies/*.md).
+
+Design constraints (fixing drift found in upstream PointPivot):
+- Documents are templates & parameter specs only; they NEVER auto-enable live trading.
+- Importing a document into the DB always sets Strategy.enabled = False.
+- The `exchange` field is first-class and always preserved across load/save round-trips.
+- Secrets (API keys) are rejected from strategy documents.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from app.risk_guard import MAX_HARD_LEVERAGE
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_DOCS_DIR = BASE_DIR / "strategies"
+
+VALID_EXCHANGES = {"okx", "binance", "bybit"}
+VALID_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"}
+VALID_MODES = {"ai", "rules"}
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})", re.IGNORECASE)
+
+
+class DocError(ValueError):
+    """Raised when a strategy document fails parsing or validation."""
+
+
+@dataclass
+class StrategyDoc:
+    slug: str
+    name: str
+    description: str = ""
+    version: int = 1
+    exchange: str = "okx"
+    symbols: list[str] = field(default_factory=list)
+    interval_minutes: int = 15
+    timeframe: str = "15m"
+    mode: str = "ai"  # "ai" | "rules"
+    scan_enabled: bool = False
+    scan_top_n: int = 5
+    scan_min_change_pct: float = 3.0
+    scan_min_volume_usdt: float = 500000.0
+    scan_exclude: list[str] = field(default_factory=list)
+    ai_provider: str = ""
+    ai_model: str = ""
+    ai_base_url: str = ""
+    position_usdt: float = 100.0
+    leverage: int = 3
+    min_confidence: int = 0
+    max_open_positions: int = 0
+    cooldown_minutes: int = 0
+    daily_loss_limit_pct: float = 0.0
+    min_rr_ratio: float = 0.0
+    prompt: str = ""
+    sha256: str = ""
+
+    @property
+    def use_ai(self) -> bool:
+        return self.mode != "rules"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slug": self.slug,
+            "name": self.name,
+            "description": self.description,
+            "version": self.version,
+            "exchange": self.exchange,
+            "symbols": list(self.symbols),
+            "schedule": {
+                "interval_minutes": self.interval_minutes,
+                "timeframe": self.timeframe,
+            },
+            "engine": {"mode": self.mode},
+            "scan": {
+                "enabled": self.scan_enabled,
+                "top_n": self.scan_top_n,
+                "min_change_pct": self.scan_min_change_pct,
+                "min_volume_usdt": self.scan_min_volume_usdt,
+                "exclude": list(self.scan_exclude),
+            },
+            "ai": {
+                "provider": self.ai_provider,
+                "model": self.ai_model,
+                "base_url": self.ai_base_url,
+            },
+            "risk": {
+                "position_usdt": self.position_usdt,
+                "leverage": self.leverage,
+                "min_confidence": self.min_confidence,
+                "max_open_positions": self.max_open_positions,
+                "cooldown_minutes": self.cooldown_minutes,
+                "daily_loss_limit_pct": self.daily_loss_limit_pct,
+                "min_rr_ratio": self.min_rr_ratio,
+            },
+            "prompt": self.prompt,
+            "sha256": self.sha256,
+        }
+
+
+def validate_slug(slug: str) -> str:
+    clean = str(slug or "").strip().lower()
+    if not SLUG_RE.fullmatch(clean):
+        raise DocError("策略标识（slug）仅支持小写字母、数字、短横线和下划线，长度 1–64")
+    return clean
+
+
+def split_front_matter(text: str) -> tuple[dict[str, Any], str]:
+    normalized = text.replace("\r\n", "\n").lstrip("\ufeff")
+    if not normalized.startswith("---\n"):
+        raise DocError("策略文档缺少 YAML Front-Matter 头部（需以 --- 开头）")
+    end_idx = normalized.find("\n---", 4)
+    if end_idx == -1:
+        raise DocError("策略文档 YAML Front-Matter 未正确闭合（缺少结束 ---）")
+    header_raw = normalized[4:end_idx]
+    body = normalized[end_idx + 4:].lstrip("\n")
+    try:
+        meta = yaml.safe_load(header_raw) or {}
+    except yaml.YAMLError as exc:
+        raise DocError(f"YAML 格式错误: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise DocError("YAML Front-Matter 必须为键值映射对象")
+    return meta, body
+
+
+def parse_doc_text(text: str, fallback_slug: str = "") -> StrategyDoc:
+    if SECRET_RE.search(text or ""):
+        raise DocError("策略文档中疑似包含 API 密钥，已拒绝保存或加载")
+
+    meta, body = split_front_matter(text)
+    slug = validate_slug(meta.get("slug") or fallback_slug)
+    name = str(meta.get("name") or slug).strip()
+    if not name or len(name) > 200:
+        raise DocError("策略名称长度需在 1–200 字符之间")
+
+    exchange = str(meta.get("exchange") or "okx").strip().lower()
+    if exchange not in VALID_EXCHANGES:
+        raise DocError(f"不支持的交易所: {exchange}（支持 {', '.join(sorted(VALID_EXCHANGES))}）")
+
+    schedule = meta.get("schedule") if isinstance(meta.get("schedule"), dict) else {}
+    interval_minutes = int(schedule.get("interval_minutes", 15))
+    if not (1 <= interval_minutes <= 1440):
+        raise DocError("调度间隔 interval_minutes 需在 1–1440 分钟之间")
+
+    timeframe = str(schedule.get("timeframe") or "15m").strip()
+    if timeframe not in VALID_TIMEFRAMES:
+        raise DocError(f"不支持的 K 线周期: {timeframe}")
+
+    engine_cfg = meta.get("engine") if isinstance(meta.get("engine"), dict) else {}
+    mode = str(engine_cfg.get("mode") or "ai").strip().lower()
+    if mode not in VALID_MODES:
+        raise DocError(f"不支持的执行模式: {mode}（仅支持 ai 或 rules）")
+
+    scan = meta.get("scan") if isinstance(meta.get("scan"), dict) else {}
+    ai = meta.get("ai") if isinstance(meta.get("ai"), dict) else {}
+    risk = meta.get("risk") if isinstance(meta.get("risk"), dict) else {}
+
+    leverage = int(risk.get("leverage", 3))
+    if not (1 <= leverage <= MAX_HARD_LEVERAGE):
+        raise DocError(f"杠杆需在 1–{MAX_HARD_LEVERAGE} 倍之间")
+
+    position_usdt = float(risk.get("position_usdt", 100.0))
+    if position_usdt < 1:
+        raise DocError("单笔名义仓位 position_usdt 不能小于 1 USDT")
+
+    symbols = [str(s).strip().upper() for s in (meta.get("symbols") or []) if str(s).strip()]
+    scan_exclude = [str(s).strip().upper() for s in (scan.get("exclude") or []) if str(s).strip()]
+
+    prompt = body.strip()
+    if mode == "ai" and not prompt:
+        raise DocError("AI 模式策略必须包含提示词正文")
+
+    return StrategyDoc(
+        slug=slug,
+        name=name,
+        description=str(meta.get("description") or "").strip(),
+        version=max(1, int(meta.get("version", 1))),
+        exchange=exchange,
+        symbols=symbols,
+        interval_minutes=interval_minutes,
+        timeframe=timeframe,
+        mode=mode,
+        scan_enabled=bool(scan.get("enabled", False)),
+        scan_top_n=max(1, min(50, int(scan.get("top_n", 5)))),
+        scan_min_change_pct=float(scan.get("min_change_pct", 3.0)),
+        scan_min_volume_usdt=max(0.0, float(scan.get("min_volume_usdt", 500000.0))),
+        scan_exclude=scan_exclude,
+        ai_provider=str(ai.get("provider") or "").strip(),
+        ai_model=str(ai.get("model") or "").strip(),
+        ai_base_url=str(ai.get("base_url") or "").strip(),
+        position_usdt=position_usdt,
+        leverage=leverage,
+        min_confidence=max(0, min(100, int(risk.get("min_confidence", 0)))),
+        max_open_positions=max(0, min(50, int(risk.get("max_open_positions", 0)))),
+        cooldown_minutes=max(0, int(risk.get("cooldown_minutes", 0))),
+        daily_loss_limit_pct=max(0.0, min(100.0, float(risk.get("daily_loss_limit_pct", 0.0)))),
+        min_rr_ratio=max(0.0, float(risk.get("min_rr_ratio", 0.0))),
+        prompt=prompt,
+        sha256=hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+    )
+
+
+def render_doc(doc: StrategyDoc) -> str:
+    """Serialize a StrategyDoc back to YAML front-matter + Markdown body (no enabled field)."""
+    meta = {
+        "apiVersion": 1,
+        "slug": validate_slug(doc.slug),
+        "name": doc.name,
+        "version": doc.version,
+        "exchange": doc.exchange,
+        "description": doc.description,
+        "symbols": list(doc.symbols),
+        "schedule": {
+            "interval_minutes": doc.interval_minutes,
+            "timeframe": doc.timeframe,
+        },
+        "engine": {"mode": doc.mode},
+        "scan": {
+            "enabled": doc.scan_enabled,
+            "top_n": doc.scan_top_n,
+            "min_change_pct": doc.scan_min_change_pct,
+            "min_volume_usdt": doc.scan_min_volume_usdt,
+            "exclude": list(doc.scan_exclude),
+        },
+        "ai": {
+            "provider": doc.ai_provider,
+            "model": doc.ai_model,
+            "base_url": doc.ai_base_url,
+        },
+        "risk": {
+            "position_usdt": doc.position_usdt,
+            "leverage": doc.leverage,
+            "min_confidence": doc.min_confidence,
+            "max_open_positions": doc.max_open_positions,
+            "cooldown_minutes": doc.cooldown_minutes,
+            "daily_loss_limit_pct": doc.daily_loss_limit_pct,
+            "min_rr_ratio": doc.min_rr_ratio,
+        },
+    }
+    header = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
+    body = (doc.prompt or "").strip()
+    return f"---\n{header}\n---\n\n{body}\n"
+
+
+def list_docs(docs_dir: Path = DEFAULT_DOCS_DIR) -> tuple[list[StrategyDoc], list[dict[str, str]]]:
+    docs: list[StrategyDoc] = []
+    errors: list[dict[str, str]] = []
+    if not docs_dir.exists():
+        return docs, errors
+    for path in sorted(docs_dir.glob("*.md")):
+        try:
+            text = path.read_text(encoding="utf-8")
+            docs.append(parse_doc_text(text, fallback_slug=path.stem))
+        except Exception as exc:
+            errors.append({"file": path.name, "error": str(exc)})
+    return docs, errors
+
+
+def load_doc(slug: str, docs_dir: Path = DEFAULT_DOCS_DIR) -> StrategyDoc:
+    clean = validate_slug(slug)
+    path = docs_dir / f"{clean}.md"
+    if not path.exists():
+        raise FileNotFoundError(f"策略文档不存在: {clean}")
+    return parse_doc_text(path.read_text(encoding="utf-8"), fallback_slug=clean)
+
+
+def save_doc(doc: StrategyDoc, docs_dir: Path = DEFAULT_DOCS_DIR) -> StrategyDoc:
+    clean = validate_slug(doc.slug)
+    doc.slug = clean
+    rendered = render_doc(doc)
+    # Re-parse to enforce all validation rules (including secret scan) before writing
+    validated = parse_doc_text(rendered, fallback_slug=clean)
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    target = docs_dir / f"{clean}.md"
+    tmp = docs_dir / f".{clean}.md.tmp"
+    tmp.write_text(rendered, encoding="utf-8")
+    os.replace(tmp, target)
+    return validated
+
+
+def delete_doc(slug: str, docs_dir: Path = DEFAULT_DOCS_DIR) -> None:
+    clean = validate_slug(slug)
+    target = docs_dir / f"{clean}.md"
+    if not target.exists():
+        raise FileNotFoundError(f"策略文档不存在: {clean}")
+    target.unlink()
+
+
+def get_raw_doc(slug: str, docs_dir: Path = DEFAULT_DOCS_DIR) -> str:
+    clean = validate_slug(slug)
+    target = docs_dir / f"{clean}.md"
+    if not target.exists():
+        raise FileNotFoundError(f"策略文档不存在: {clean}")
+    return target.read_text(encoding="utf-8")
+
+
+def _validate_github_repo(repo: str) -> str:
+    clean = str(repo or "").strip().strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", clean):
+        raise DocError("GitHub 仓库格式无效，应为 owner/repo（例如 GhostWolfLab/PointPivot）")
+    return clean
+
+
+def check_github_docs(
+    repo: str,
+    branch: str = "main",
+    docs_dir: Path = DEFAULT_DOCS_DIR,
+) -> dict[str, Any]:
+    """List remote strategies/*.md files from a public GitHub repo without modifying local files."""
+    import httpx
+
+    clean_repo = _validate_github_repo(repo)
+    clean_branch = str(branch or "main").strip() or "main"
+    api_url = f"https://api.github.com/repos/{clean_repo}/contents/strategies"
+    try:
+        with httpx.Client(timeout=15) as client:
+            resp = client.get(
+                api_url,
+                params={"ref": clean_branch},
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "jingxin-workbench"},
+            )
+            if resp.status_code == 404:
+                raise DocError(f"仓库 {clean_repo} ({clean_branch}) 中未找到 strategies/ 目录")
+            resp.raise_for_status()
+            items = resp.json()
+    except DocError:
+        raise
+    except Exception as exc:
+        raise DocError(f"连接 GitHub 失败: {exc}") from exc
+
+    local_slugs = {p.stem.lower() for p in docs_dir.glob("*.md")} if docs_dir.exists() else set()
+    remote_files = []
+    new_files = []
+    for item in items if isinstance(items, list) else []:
+        name = str(item.get("name", ""))
+        if not name.endswith(".md"):
+            continue
+        slug = name[:-3].lower()
+        if not SLUG_RE.fullmatch(slug):
+            continue
+        entry = {
+            "slug": slug,
+            "name": name,
+            "download_url": item.get("download_url") or "",
+            "exists_locally": slug in local_slugs,
+        }
+        remote_files.append(entry)
+        if slug not in local_slugs:
+            new_files.append(entry)
+
+    return {
+        "repo": clean_repo,
+        "branch": clean_branch,
+        "remote_count": len(remote_files),
+        "new_count": len(new_files),
+        "new_files": new_files,
+        "remote_files": remote_files,
+    }
+
+
+def apply_github_docs(
+    repo: str,
+    branch: str = "main",
+    docs_dir: Path = DEFAULT_DOCS_DIR,
+) -> dict[str, Any]:
+    """Download ONLY new strategies/*.md files from GitHub. Strictly never overwrites local files."""
+    import httpx
+
+    info = check_github_docs(repo, branch=branch, docs_dir=docs_dir)
+    added = []
+    skipped = []
+    errors = []
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    with httpx.Client(timeout=15) as client:
+        for item in info["new_files"]:
+            slug = item["slug"]
+            target = docs_dir / f"{slug}.md"
+            if target.exists():
+                skipped.append(slug)
+                continue
+            url = item.get("download_url")
+            if not url:
+                errors.append({"slug": slug, "error": "缺少下载链接"})
+                continue
+            try:
+                r = client.get(url, headers={"User-Agent": "jingxin-workbench"})
+                r.raise_for_status()
+                raw_text = r.text
+                # Validate & normalize through StrategyDoc (drops misleading enabled, rejects secrets)
+                doc = parse_doc_text(raw_text, fallback_slug=slug)
+                save_doc(doc, docs_dir=docs_dir)
+                added.append(slug)
+            except Exception as exc:
+                errors.append({"slug": slug, "error": str(exc)})
+
+    return {
+        "repo": info["repo"],
+        "branch": info["branch"],
+        "added": added,
+        "skipped": skipped,
+        "errors": errors,
+        "message": f"已新增 {len(added)} 份策略文档（本地已有文档均未覆盖）",
+    }
+
+
+def import_doc_to_strategy(db, doc: StrategyDoc):
+    """Create a disabled Strategy DB row from a StrategyDoc (never auto-enables)."""
+    from app.models import Strategy
+
+    strategy = Strategy(
+        name=doc.name,
+        enabled=False,  # 产品铁律：导入文档绝不自动开启实盘/模拟盘执行
+        exchange=doc.exchange,
+        ai_provider=doc.ai_provider,
+        ai_base_url=doc.ai_base_url,
+        ai_model=doc.ai_model,
+        prompt_template=doc.prompt or "rules-only",
+        symbols_json=json.dumps(doc.symbols),
+        interval_minutes=doc.interval_minutes,
+        timeframe=doc.timeframe,
+        position_usdt=doc.position_usdt,
+        leverage=doc.leverage,
+        min_confidence=doc.min_confidence,
+        cooldown_minutes=doc.cooldown_minutes,
+        max_open_positions=doc.max_open_positions,
+        max_daily_loss_pct=doc.daily_loss_limit_pct,
+        min_rr_ratio=doc.min_rr_ratio,
+        scan_enabled=doc.scan_enabled,
+        scan_top_n=doc.scan_top_n,
+        scan_min_change_pct=doc.scan_min_change_pct,
+        scan_min_volume_usdt=doc.scan_min_volume_usdt,
+        scan_exclude_symbols=json.dumps(doc.scan_exclude),
+        use_ai=doc.use_ai,
+        doc_slug=doc.slug,
+    )
+    db.add(strategy)
+    db.commit()
+    db.refresh(strategy)
+    return strategy

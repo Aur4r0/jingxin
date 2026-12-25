@@ -10,8 +10,27 @@
   function markRecordAge(){document.querySelectorAll('[data-record-time]').forEach(el=>{const date=new Date(el.dataset.recordTime);if(!Number.isFinite(date.getTime()))return;const old=Date.now()-date.getTime()>10*60*1000;el.classList.toggle('monitor-old',old);el.title=old?'该记录超过 10 分钟未更新，请检查账户配置和后台同步。':'记录时间（北京时间）';el.textContent=date.toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})+(old?' · 较旧':'');});}
   async function refreshRuntime(){
     let node=document.getElementById('runtimeNotice');
-    if(!node){node=document.createElement('div');node.id='runtimeNotice';node.className='monitor-error';node.setAttribute('role','status');toolbar.after(node);}
-    try{const response=await fetch('/api/runtime/status',{credentials:'same-origin',cache:'no-store'});if(!response.ok)throw Error();const data=await response.json();const failures=Object.entries(data).filter(([,v])=>!v.ok);node.hidden=!failures.length;node.textContent=failures.map(([name,v])=>`${name==='positions'?'持仓同步':name==='fills'?'成交同步':name.startsWith('protection:')?'订单保护':'账户余额'}：${v.message}（最近检查 ${new Date(v.checked_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}）`).join('；');}catch(_){node.hidden=false;node.textContent='运行状态暂时无法读取，请检查登录或网络。';}
+    if(!node){node=document.createElement('div');node.id='runtimeNotice';node.className='pp-runtime-banner';node.setAttribute('role','status');toolbar.after(node);}
+    const labelOf=name=>name==='positions'?'持仓同步':name==='fills'?'成交同步':name.startsWith('protection:')?'订单保护':'账户余额';
+    const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const shortTime=ts=>{try{return new Date(ts).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,hour:'2-digit',minute:'2-digit'});}catch(_){return '';}};
+    try{
+      const response=await fetch('/api/runtime/status',{credentials:'same-origin',cache:'no-store'});
+      if(!response.ok)throw Error();
+      const data=await response.json();
+      const failures=Object.entries(data).filter(([,v])=>!v.ok);
+      node.hidden=!failures.length;
+      if(!failures.length){node.innerHTML='';return;}
+      const wasOpen=!!node.querySelector('details[open]');
+      const names=failures.map(([k])=>labelOf(k));
+      const summaryText=failures.length===1?`${names[0]}异常：${failures[0][1].message}`:`${failures.length} 项后台同步待处理（${names.join('、')}）`;
+      const items=failures.map(([k,v])=>`<li><span class="pp-rt-tag">${esc(labelOf(k))}</span><span class="pp-rt-msg">${esc(v.message)}</span><time class="pp-rt-time">${esc(shortTime(v.checked_at))}</time></li>`).join('');
+      node.innerHTML=`<details class="pp-rt-details"${wasOpen?' open':''}><summary><span class="pp-rt-dot" aria-hidden="true"></span><span class="pp-rt-summary">${esc(summaryText)}</span><span class="pp-rt-actions"><a href="/settings" class="pp-rt-link" onclick="event.stopPropagation()">检查配置</a><span class="pp-rt-toggle">详情</span></span></summary><ul class="pp-rt-list">${items}</ul></details>`;
+      document.querySelectorAll('[data-runtime-fallback]').forEach(el=>{el.hidden=true;});
+    }catch(_){
+      node.hidden=false;
+      node.innerHTML='<div class="pp-rt-simple"><span class="pp-rt-dot" aria-hidden="true"></span><span>运行状态暂时无法读取，请检查登录或网络。</span></div>';
+    }
   }
   function drawChart(){if(window.renderTradeChart)window.renderTradeChart();const node=document.getElementById('monitorChartData');if(!node || !window.renderOverviewChart)return;const data=JSON.parse(node.textContent).map(d=>({time:d.time || d.timestamp+(d.timestamp.endsWith('Z')?'':'Z'),equity:d.equity ?? d.total_equity}));renderOverviewChart(data);}
   function schedule(){clearTimeout(timer);if(!disposed && auto.checked && !document.hidden)timer=setTimeout(()=>refresh(false),interval);}

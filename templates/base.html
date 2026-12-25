@@ -10,29 +10,41 @@
       document.documentElement.setAttribute('data-theme', saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
     })();
   </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
   <link href="/static/app.css?v=20261106-1" rel="stylesheet">
   <link href="/static/minimal.css?v=20261106-1" rel="stylesheet">
   {% if active_page != 'trades' %}<link href="/static/workspace.css?v=20261109-1" rel="stylesheet">{% endif %}
+  <link href="/static/apple-studio.css?v=20261225-3" rel="stylesheet">
   {% block head %}{% endblock %}
 </head>
 <body>
   <aside class="pp-sidebar">
     <a class="pp-brand" href="/"><span>静</span>心</a>
     <nav aria-label="主导航">
-      {% set nav_page = 'strategies' if active_page == 'prompt_templates' else 'positions' if active_page == 'trades' else active_page %}
+      {% set nav_page = 'strategies' if active_page in ('prompt_templates', 'strategy_docs', 'backtest', 'research') else 'positions' if active_page in ('trades', 'report', 'risk') else active_page %}
       {% for key, path, icon, label in [('overview','/overview','grid','概览'),('strategies','/strategies','sliders','策略'),('positions','/positions','layers','持仓与交易'),('logs','/logs','journal-text','运行记录'),('settings','/settings','gear','设置')] %}
       <a href="{{ path }}" class="pp-navlink {{ 'active' if nav_page == key else '' }}" aria-label="{{ label }}" title="{{ label }}" {% if nav_page == key %}aria-current="page"{% endif %}><i class="bi bi-{{ icon }}" aria-hidden="true"></i><span>{{ label }}</span></a>
       {% endfor %}
     </nav>
-    <div class="pp-sidebar-footer">个人交易工作台<br>静心 / v1.0</div>
+    <div class="pp-sidebar-footer">个人交易工作台<br>静心 · v2.0</div>
   </aside>
   <div class="pp-workspace">
-    <header class="pp-topbar"><div><span class="pp-environment" id="environmentLabel">交易环境 · 读取中</span></div><div class="d-flex align-items-center gap-3"><button class="btn btn-sm btn-outline-secondary" id="themeToggleBtn" aria-label="切换主题" type="button" onclick="toggleTheme()">主题</button><a href="/logout" class="text-secondary small">退出</a></div></header>
+    <header class="pp-topbar">
+      <div class="d-flex align-items-center gap-3">
+        <div class="pp-env-segmented" id="envSegmented" role="radiogroup" aria-label="交易环境切换" data-mode="loading">
+          <div class="pp-env-thumb" aria-hidden="true"></div>
+          <button type="button" class="pp-env-option" id="envOptSim" role="radio" aria-checked="true" onclick="switchEnvironment(true)">
+            <span class="pp-env-dot pp-dot-sim" aria-hidden="true"></span>模拟盘
+          </button>
+          <button type="button" class="pp-env-option" id="envOptLive" role="radio" aria-checked="false" onclick="switchEnvironment(false)">
+            <span class="pp-env-dot pp-dot-live" aria-hidden="true"></span>实盘
+          </button>
+        </div>
+        <span class="pp-env-hint d-none d-sm-inline" id="environmentLabel">OKX · 读取中</span>
+      </div>
+      <div class="d-flex align-items-center gap-3"><button class="btn btn-sm btn-outline-secondary" id="themeToggleBtn" aria-label="切换主题" type="button" onclick="toggleTheme()">主题</button><a href="/logout" class="text-secondary small">退出</a></div>
+    </header>
     <div class="container-fluid pp-content {{ 'jx' if active_page != 'trades' else '' }}">{% block content %}{% endblock %}</div>
   </div>
 
@@ -60,12 +72,93 @@
       applyThemeLabel();
     }
 
+    let _currentSimulated = null;
+    let _envSwitchSeq = 0;
+
+    function renderEnvironmentPill(isSim) {
+      _currentSimulated = !!isSim;
+      const seg = document.getElementById('envSegmented');
+      const optSim = document.getElementById('envOptSim');
+      const optLive = document.getElementById('envOptLive');
+      const label = document.getElementById('environmentLabel');
+      if (seg) seg.dataset.mode = _currentSimulated ? 'sim' : 'live';
+      if (optSim) optSim.setAttribute('aria-checked', String(_currentSimulated));
+      if (optLive) optLive.setAttribute('aria-checked', String(!_currentSimulated));
+      if (label) {
+        label.textContent = _currentSimulated ? 'OKX · 模拟盘' : 'OKX · 实盘';
+        label.classList.toggle('pp-live', !_currentSimulated);
+      }
+      document.documentElement.dataset.env = _currentSimulated ? 'sim' : 'live';
+    }
+
+    async function _softRefreshMainContent() {
+      const container = document.querySelector('.pp-content');
+      if (!container) return;
+      try {
+        const resp = await fetch(location.href, { headers: { 'X-Requested-With': 'fetch' } });
+        if (!resp.ok) return;
+        const html = await resp.text();
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const nextContent = doc.querySelector('.pp-content');
+        if (!nextContent) return;
+        const swap = () => {
+          container.innerHTML = nextContent.innerHTML;
+          // Re-trigger page-level loaders if defined
+          if (typeof loadRisk === 'function') loadRisk();
+          if (typeof loadFullReport === 'function') loadFullReport();
+          if (typeof loadDocList === 'function') loadDocList();
+          if (typeof loadRuns === 'function') loadRuns();
+          window.dispatchEvent(new CustomEvent('envchange', { detail: { simulated: _currentSimulated } }));
+        };
+        if (document.startViewTransition) {
+          document.startViewTransition(swap);
+        } else {
+          container.classList.add('pp-content-fading');
+          setTimeout(() => {
+            swap();
+            requestAnimationFrame(() => container.classList.remove('pp-content-fading'));
+          }, 90);
+        }
+      } catch (_) {}
+    }
+
+    async function switchEnvironment(targetSim) {
+      if (_currentSimulated === targetSim) return;
+      const prevSim = _currentSimulated;
+      const seq = ++_envSwitchSeq;
+      // 乐观即时响应：滑块立刻按物理弹簧曲线滑向目标位
+      renderEnvironmentPill(targetSim);
+      try {
+        const updated = await api('PUT', '/system/config', { okx_simulated: targetSim });
+        if (seq !== _envSwitchSeq) return; // 支持连续快速点击打断
+        renderEnvironmentPill(updated.okx_simulated);
+        // 若在设置页，同步勾选框与提示条
+        const simChk = document.getElementById('simSwitch');
+        if (simChk) {
+          simChk.checked = updated.okx_simulated;
+          if (typeof toggleSimWarning === 'function') toggleSimWarning();
+        }
+        const savedWarn = document.getElementById('savedLiveWarning');
+        if (savedWarn) savedWarn.classList.toggle('d-none', updated.okx_simulated);
+        showToast(updated.okx_simulated ? '已切换到模拟盘' : '已切换到实盘（下单将涉及真实资金）');
+        if (location.pathname !== '/settings') {
+          await _softRefreshMainContent();
+        }
+      } catch (e) {
+        if (seq !== _envSwitchSeq) return;
+        // 失败时弹簧自动回弹
+        renderEnvironmentPill(prevSim);
+        showToast('切换环境失败：' + e.message, 'error');
+      }
+    }
+
     applyThemeLabel();
     api('GET', '/system/config').then(config => {
+      renderEnvironmentPill(config.okx_simulated);
+    }).catch(() => {
       const el = document.getElementById('environmentLabel');
-      el.textContent = config.okx_simulated ? 'OKX · 模拟盘' : 'OKX · 实盘';
-      el.classList.toggle('pp-live', !config.okx_simulated);
-    }).catch(() => { document.getElementById('environmentLabel').textContent = '交易环境 · 未知'; });
+      if (el) el.textContent = '交易环境 · 未知';
+    });
   </script>
   {% if active_page != 'trades' %}<script src="/static/workspace.js?v=20261109-1"></script>{% endif %}
   {% block scripts %}{% endblock %}

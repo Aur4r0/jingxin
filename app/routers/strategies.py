@@ -23,16 +23,26 @@ def _strategy_to_out(s: Strategy) -> StrategyOut:
         exclude_syms = []
     return StrategyOut(
         id=s.id, name=s.name, enabled=s.enabled,
+        exchange=getattr(s, "exchange", None) or "okx",
         ai_provider=s.ai_provider or "", ai_base_url=s.ai_base_url or "",
         ai_model=s.ai_model or "",
         prompt_template=s.prompt_template,
         symbols=s.symbols,
         interval_minutes=s.interval_minutes,
+        timeframe=getattr(s, "timeframe", None) or "15m",
         position_usdt=s.position_usdt or 100.0,
         max_position_pct=s.max_position_pct,
         leverage=s.leverage,
         take_profit_pct=s.take_profit_pct,
         stop_loss_pct=s.stop_loss_pct,
+        min_confidence=getattr(s, "min_confidence", 0) or 0,
+        cooldown_minutes=getattr(s, "cooldown_minutes", 0) or 0,
+        max_open_positions=getattr(s, "max_open_positions", 0) or 0,
+        max_daily_loss_pct=getattr(s, "max_daily_loss_pct", 0.0) or 0.0,
+        min_rr_ratio=getattr(s, "min_rr_ratio", 0.0) or 0.0,
+        max_consecutive_errors=getattr(s, "max_consecutive_errors", 5) or 5,
+        consecutive_errors=getattr(s, "consecutive_errors", 0) or 0,
+        doc_slug=getattr(s, "doc_slug", "") or "",
         scan_enabled=s.scan_enabled or False,
         scan_top_n=s.scan_top_n or 5,
         scan_min_change_pct=s.scan_min_change_pct or 3.0,
@@ -156,6 +166,7 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
     s = Strategy(
         name=data.name,
         enabled=data.enabled,
+        exchange=(data.exchange or "okx").strip().lower(),
         ai_provider=data.ai_provider,
         ai_api_key_enc=encrypt_value(data.ai_api_key) if data.ai_api_key else "",
         ai_base_url=data.ai_base_url,
@@ -163,11 +174,19 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
         prompt_template=data.prompt_template,
         symbols_json=json.dumps(data.symbols),
         interval_minutes=data.interval_minutes,
+        timeframe=data.timeframe or "15m",
         position_usdt=data.position_usdt,
         max_position_pct=data.max_position_pct,
         leverage=data.leverage,
         take_profit_pct=data.take_profit_pct,
         stop_loss_pct=data.stop_loss_pct,
+        min_confidence=data.min_confidence,
+        cooldown_minutes=data.cooldown_minutes,
+        max_open_positions=data.max_open_positions,
+        max_daily_loss_pct=data.max_daily_loss_pct,
+        min_rr_ratio=data.min_rr_ratio,
+        max_consecutive_errors=data.max_consecutive_errors,
+        doc_slug=data.doc_slug,
         scan_enabled=data.scan_enabled,
         scan_top_n=data.scan_top_n,
         scan_min_change_pct=data.scan_min_change_pct,
@@ -195,6 +214,8 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.name = data.name
     if data.enabled is not None:
         s.enabled = data.enabled
+    if data.exchange is not None:
+        s.exchange = data.exchange.strip().lower() or "okx"
     if data.ai_provider is not None:
         s.ai_provider = data.ai_provider
     if data.ai_api_key is not None and data.ai_api_key:
@@ -209,6 +230,8 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.symbols_json = json.dumps(data.symbols)
     if data.interval_minutes is not None:
         s.interval_minutes = data.interval_minutes
+    if data.timeframe is not None:
+        s.timeframe = data.timeframe
     if data.position_usdt is not None:
         s.position_usdt = data.position_usdt
     if data.max_position_pct is not None:
@@ -219,6 +242,20 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.take_profit_pct = data.take_profit_pct
     if data.stop_loss_pct is not None:
         s.stop_loss_pct = data.stop_loss_pct
+    if data.min_confidence is not None:
+        s.min_confidence = data.min_confidence
+    if data.cooldown_minutes is not None:
+        s.cooldown_minutes = data.cooldown_minutes
+    if data.max_open_positions is not None:
+        s.max_open_positions = data.max_open_positions
+    if data.max_daily_loss_pct is not None:
+        s.max_daily_loss_pct = data.max_daily_loss_pct
+    if data.min_rr_ratio is not None:
+        s.min_rr_ratio = data.min_rr_ratio
+    if data.max_consecutive_errors is not None:
+        s.max_consecutive_errors = data.max_consecutive_errors
+    if data.doc_slug is not None:
+        s.doc_slug = data.doc_slug
     if data.scan_enabled is not None:
         s.scan_enabled = data.scan_enabled
     if data.scan_top_n is not None:

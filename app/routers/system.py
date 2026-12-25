@@ -39,28 +39,69 @@ def get_config(db: Session = Depends(get_db)):
     return _build_config_out(cfg)
 
 
+def _secret_is_readable(encrypted: str | None) -> tuple[bool, bool]:
+    """Return (is_set_and_readable, failed_to_decrypt)."""
+    if not encrypted:
+        return False, False
+    from app.config import decrypt_value
+    try:
+        return bool(decrypt_value(encrypted)), False
+    except Exception:
+        return False, True
+
+
 def _build_config_out(cfg) -> SystemConfigOut:
+    checks = {
+        "binance_live_api_key": _secret_is_readable(cfg.binance_live_api_key_enc),
+        "binance_live_secret_key": _secret_is_readable(cfg.binance_live_secret_key_enc),
+        "binance_sim_api_key": _secret_is_readable(cfg.binance_sim_api_key_enc),
+        "binance_sim_secret_key": _secret_is_readable(cfg.binance_sim_secret_key_enc),
+        "bybit_live_api_key": _secret_is_readable(getattr(cfg, "bybit_live_api_key_enc", "")),
+        "bybit_live_secret_key": _secret_is_readable(getattr(cfg, "bybit_live_secret_key_enc", "")),
+        "bybit_sim_api_key": _secret_is_readable(getattr(cfg, "bybit_sim_api_key_enc", "")),
+        "bybit_sim_secret_key": _secret_is_readable(getattr(cfg, "bybit_sim_secret_key_enc", "")),
+        "okx_live_api_key": _secret_is_readable(cfg.okx_api_key_enc),
+        "okx_live_secret_key": _secret_is_readable(cfg.okx_secret_key_enc),
+        "okx_live_passphrase": _secret_is_readable(cfg.okx_passphrase_enc),
+        "okx_sim_api_key": _secret_is_readable(cfg.okx_sim_api_key_enc),
+        "okx_sim_secret_key": _secret_is_readable(cfg.okx_sim_secret_key_enc),
+        "okx_sim_passphrase": _secret_is_readable(cfg.okx_sim_passphrase_enc),
+        "ai_default_api_key": _secret_is_readable(cfg.ai_default_api_key_enc),
+        "tg_bot_token": _secret_is_readable(cfg.tg_bot_token_enc),
+    }
+    broken = [name for name, (_, failed) in checks.items() if failed]
+    warning = (
+        "检测到部分已保存密钥无法用当前 ENCRYPTION_KEY 解密，请恢复原密钥或重新保存相关配置。"
+        if broken
+        else ""
+    )
     return SystemConfigOut(
-        binance_live_api_key_set=bool(cfg.binance_live_api_key_enc),
-        binance_live_secret_key_set=bool(cfg.binance_live_secret_key_enc),
-        binance_sim_api_key_set=bool(cfg.binance_sim_api_key_enc),
-        binance_sim_secret_key_set=bool(cfg.binance_sim_secret_key_enc),
+        binance_live_api_key_set=checks["binance_live_api_key"][0],
+        binance_live_secret_key_set=checks["binance_live_secret_key"][0],
+        binance_sim_api_key_set=checks["binance_sim_api_key"][0],
+        binance_sim_secret_key_set=checks["binance_sim_secret_key"][0],
         binance_proxy=cfg.binance_proxy or "",
-        okx_live_api_key_set=bool(cfg.okx_api_key_enc),
-        okx_live_secret_key_set=bool(cfg.okx_secret_key_enc),
-        okx_live_passphrase_set=bool(cfg.okx_passphrase_enc),
-        okx_sim_api_key_set=bool(cfg.okx_sim_api_key_enc),
-        okx_sim_secret_key_set=bool(cfg.okx_sim_secret_key_enc),
-        okx_sim_passphrase_set=bool(cfg.okx_sim_passphrase_enc),
+        bybit_live_api_key_set=checks["bybit_live_api_key"][0],
+        bybit_live_secret_key_set=checks["bybit_live_secret_key"][0],
+        bybit_sim_api_key_set=checks["bybit_sim_api_key"][0],
+        bybit_sim_secret_key_set=checks["bybit_sim_secret_key"][0],
+        bybit_proxy=getattr(cfg, "bybit_proxy", "") or "",
+        okx_live_api_key_set=checks["okx_live_api_key"][0],
+        okx_live_secret_key_set=checks["okx_live_secret_key"][0],
+        okx_live_passphrase_set=checks["okx_live_passphrase"][0],
+        okx_sim_api_key_set=checks["okx_sim_api_key"][0],
+        okx_sim_secret_key_set=checks["okx_sim_secret_key"][0],
+        okx_sim_passphrase_set=checks["okx_sim_passphrase"][0],
         okx_simulated=cfg.okx_simulated,
         okx_proxy=cfg.okx_proxy or "",
         ai_default_provider=cfg.ai_default_provider or "deepseek",
-        ai_default_api_key_set=bool(cfg.ai_default_api_key_enc),
+        ai_default_api_key_set=checks["ai_default_api_key"][0],
         ai_default_base_url=cfg.ai_default_base_url or "",
         ai_default_model=cfg.ai_default_model or "deepseek-chat",
-        tg_bot_token_set=bool(cfg.tg_bot_token_enc),
+        tg_bot_token_set=checks["tg_bot_token"][0],
         tg_chat_id=cfg.tg_chat_id or "",
         tg_proxy=cfg.tg_proxy or "",
+        encryption_warning=warning,
         updated_at=cfg.updated_at,
     )
 
@@ -84,6 +125,16 @@ def update_config(data: SystemConfigUpdate, db: Session = Depends(get_db)):
         cfg.binance_sim_secret_key_enc = encrypt_value(data.binance_sim_secret_key)
     if data.binance_proxy is not None:
         cfg.binance_proxy = data.binance_proxy
+    if data.bybit_live_api_key:
+        cfg.bybit_live_api_key_enc = encrypt_value(data.bybit_live_api_key)
+    if data.bybit_live_secret_key:
+        cfg.bybit_live_secret_key_enc = encrypt_value(data.bybit_live_secret_key)
+    if data.bybit_sim_api_key:
+        cfg.bybit_sim_api_key_enc = encrypt_value(data.bybit_sim_api_key)
+    if data.bybit_sim_secret_key:
+        cfg.bybit_sim_secret_key_enc = encrypt_value(data.bybit_sim_secret_key)
+    if data.bybit_proxy is not None:
+        cfg.bybit_proxy = data.bybit_proxy
 
     if data.okx_live_api_key is not None and data.okx_live_api_key:
         cfg.okx_api_key_enc = encrypt_value(data.okx_live_api_key)
@@ -292,3 +343,20 @@ def test_binance_connection(data: BinanceConnectionTest, db: Session = Depends(g
     except Exception:
         # 不将带签名的请求地址或密钥写入响应。
         raise HTTPException(502, "币安账户读取失败，请检查该环境的密钥、账户权限、IP 限制、代理和服务器时间")
+
+
+class ExchangeConnectionTest(BaseModel):
+    exchange: Literal["okx", "binance", "bybit"]
+    environment: Literal["sim", "live"] = "sim"
+
+
+@router.post("/test-exchange")
+def test_exchange_connection(data: ExchangeConnectionTest):
+    """Unified read-only connection test for OKX, Binance, or Bybit."""
+    from app.venues import test_venue_connection
+    try:
+        return test_venue_connection(data.exchange, simulated=(data.environment == "sim"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"{data.exchange.upper()} 账户读取失败: {exc}")

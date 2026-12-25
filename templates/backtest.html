@@ -1,0 +1,349 @@
+{% extends "base.html" %}
+{% from "components/workspace.html" import heading %}
+{% block title %}策略回测 - 静心{% endblock %}
+{% block content %}
+<nav class="pp-section-tabs" aria-label="策略">
+  <a href="/strategies">交易策略</a>
+  <a href="/strategy-docs">策略文档库</a>
+  <a href="/backtest" aria-current="page">策略回测</a>
+  <a href="/prompt-templates">提示词模板</a>
+</nav>
+
+{% call heading('策略回测工作台', '公共历史 K 线离线撮合 · K 线买卖点复盘、权益曲线与历史回测持久化对比', '策略 / 回测') %}
+  <button type="button" class="btn btn-sm btn-outline-secondary" onclick="loadRuns()">刷新历史记录</button>
+{% endcall %}
+
+<!-- 参数配置 -->
+<section class="jx-panel">
+  <div class="jx-section-head">
+    <h2>新建回测任务 <small>可从策略文档一键填充参数，或自由调整风控阈值</small></h2>
+    <div class="d-flex align-items-center gap-2">
+      <select id="docPreset" class="form-select form-select-sm" style="width:220px;" onchange="applyDocPreset()">
+        <option value="">从策略文档填充参数…</option>
+      </select>
+    </div>
+  </div>
+
+  <form id="btForm" class="row g-3 align-items-end" onsubmit="runBt(event)">
+    <div class="col-md-2">
+      <label class="form-label">交易所</label>
+      <select class="form-select" name="exchange" id="btExchange">
+        <option value="okx" selected>OKX</option>
+        <option value="binance">Binance</option>
+        <option value="bybit">Bybit</option>
+      </select>
+    </div>
+    <div class="col-md-3">
+      <label class="form-label">交易对</label>
+      <input class="form-control" name="symbol" id="btSymbol" value="BTC-USDT-SWAP" required>
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">K 线周期</label>
+      <select class="form-select" name="timeframe" id="btTimeframe">
+        <option value="5m">5m</option>
+        <option value="15m" selected>15m</option>
+        <option value="30m">30m</option>
+        <option value="1h">1h</option>
+        <option value="4h">4h</option>
+      </select>
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">开始日期（可选，走缓存）</label>
+      <input class="form-control" type="date" name="start_date" id="btStartDate">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">结束日期（可选）</label>
+      <input class="form-control" type="date" name="end_date" id="btEndDate">
+    </div>
+    <div class="col-md-1">
+      <label class="form-label">根数</label>
+      <input class="form-control" type="number" name="limit" id="btLimit" value="300" min="60" max="1000">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">初始权益 (U)</label>
+      <input class="form-control" type="number" name="initial_equity" id="btEquity" value="1000" min="10" step="100">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">单笔名义 (U)</label>
+      <input class="form-control" type="number" name="position_usdt" id="btPosUsdt" value="100" min="1" step="10">
+    </div>
+    <div class="col-md-1">
+      <label class="form-label">杠杆</label>
+      <input class="form-control" type="number" name="leverage" id="btLeverage" value="3" min="1" max="20">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">手续费率</label>
+      <input class="form-control" type="number" name="fee_rate" id="btFee" value="0.0005" min="0" max="0.02" step="0.0001">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">滑点 (bps)</label>
+      <input class="form-control" type="number" name="slippage_bps" id="btSlippage" value="2" min="0" max="100" step="0.5">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">最低盈亏比</label>
+      <input class="form-control" type="number" name="min_rr_ratio" id="btMinRr" value="1.2" min="0" max="20" step="0.1">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">冷却 K 线数</label>
+      <input class="form-control" type="number" name="cooldown_bars" id="btCooldown" value="0" min="0" max="500">
+    </div>
+    <div class="col-md-4 d-flex justify-content-end">
+      <button type="submit" class="btn btn-sm btn-primary" id="btRunBtn">开始回测并保存结果</button>
+    </div>
+  </form>
+  <div id="btError" class="jx-inline-feedback negative mt-3" role="alert"></div>
+</section>
+
+<!-- 回测结果可视化区 -->
+<div id="btResultWrap" style="display:none;">
+  <section class="jx-metrics jx-four" id="btSummaryMetrics"></section>
+
+  <div class="jx-two-panels">
+    <section class="jx-panel">
+      <div class="jx-section-head">
+        <h2>K 线与买卖点复盘 <small>最近 300 根 K 线 · 北京时间</small></h2>
+        <span id="btKlineTitle">—</span>
+      </div>
+      <div style="height:280px;position:relative;"><canvas id="btKlineCanvas" style="width:100%;height:100%;"></canvas></div>
+    </section>
+
+    <section class="jx-panel">
+      <div class="jx-section-head">
+        <h2>回测权益曲线 <small>USDT 净值变化</small></h2>
+        <span id="btRejectSummary">—</span>
+      </div>
+      <div style="height:280px;position:relative;"><canvas id="btEquityCanvas" style="width:100%;height:100%;"></canvas></div>
+    </section>
+  </div>
+
+  <section class="jx-panel">
+    <div class="jx-section-head">
+      <h2>逐笔回测成交明细 <small>最多展示最近 100 笔</small></h2>
+    </div>
+    <div class="table-responsive">
+      <table class="table align-middle mb-0">
+        <thead>
+          <tr><th>方向</th><th>开仓价</th><th>平仓价</th><th>名义金额</th><th>手续费</th><th>净盈亏</th><th>平仓原因</th></tr>
+        </thead>
+        <tbody id="btTradesBody"></tbody>
+      </table>
+    </div>
+    <details class="jx-note mt-3">
+      <summary>回测假设与边界说明</summary>
+      <ul id="btAssumptions" class="mt-2 mb-0"></ul>
+    </details>
+  </section>
+</div>
+
+<!-- 历史回测记录列表 -->
+<section class="jx-panel">
+  <div class="jx-section-head">
+    <h2>历史回测记录 <small>点击「查看复盘」可重现 K 线与权益曲线</small></h2>
+    <span id="runsCount">—</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead>
+        <tr><th>时间</th><th>交易对 / 周期</th><th>样本</th><th>净盈亏 / 收益率</th><th>胜率</th><th>最大回撤</th><th>成交数</th><th class="text-end">操作</th></tr>
+      </thead>
+      <tbody id="runsBody">
+        <tr><td colspan="8" class="text-center text-muted py-4">读取中…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/chart-lite.js?v=20261225-1"></script>
+<script src="/static/kline-lite.js?v=20261225-1"></script>
+<script>
+let _btDocs = [];
+let _klineChart = null;
+let _eqChart = null;
+
+async function loadDocPresets() {
+  try {
+    const data = await api('GET', '/strategy-docs');
+    _btDocs = data.docs || [];
+    const sel = document.getElementById('docPreset');
+    sel.innerHTML = '<option value="">从策略文档填充参数…</option>' +
+      _btDocs.map(d => `<option value="${escapeHtml(d.slug)}">${escapeHtml(d.name)} (${escapeHtml(d.schedule.timeframe)})</option>`).join('');
+  } catch (_) {}
+}
+
+function applyDocPreset() {
+  const slug = document.getElementById('docPreset').value;
+  const doc = _btDocs.find(d => d.slug === slug);
+  if (!doc) return;
+  if (doc.exchange) document.getElementById('btExchange').value = doc.exchange;
+  if (doc.symbols && doc.symbols.length) document.getElementById('btSymbol').value = doc.symbols[0];
+  if (doc.schedule && doc.schedule.timeframe) document.getElementById('btTimeframe').value = doc.schedule.timeframe;
+  if (doc.risk) {
+    document.getElementById('btPosUsdt').value = doc.risk.position_usdt ?? 100;
+    document.getElementById('btLeverage').value = doc.risk.leverage ?? 3;
+    document.getElementById('btMinRr').value = doc.risk.min_rr_ratio ?? 0;
+  }
+  showToast(`已填充「${doc.name}」参数`);
+}
+
+async function runBt(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('btRunBtn');
+  const errEl = document.getElementById('btError');
+  errEl.textContent = '';
+  setLoading(btn, true);
+  try {
+    const payload = {
+      doc_slug: document.getElementById('docPreset').value || '',
+      exchange: document.getElementById('btExchange').value || 'okx',
+      symbol: document.getElementById('btSymbol').value.trim(),
+      timeframe: document.getElementById('btTimeframe').value,
+      limit: parseInt(document.getElementById('btLimit').value, 10) || 300,
+      start_date: document.getElementById('btStartDate').value || '',
+      end_date: document.getElementById('btEndDate').value || '',
+      initial_equity: parseFloat(document.getElementById('btEquity').value) || 1000,
+      position_usdt: parseFloat(document.getElementById('btPosUsdt').value) || 100,
+      leverage: parseInt(document.getElementById('btLeverage').value, 10) || 3,
+      fee_rate: parseFloat(document.getElementById('btFee').value) || 0.0005,
+      slippage_bps: parseFloat(document.getElementById('btSlippage').value) || 2.0,
+      min_rr_ratio: parseFloat(document.getElementById('btMinRr').value) || 0,
+      cooldown_bars: parseInt(document.getElementById('btCooldown').value, 10) || 0,
+    };
+    const res = await api('POST', '/backtest/run', payload);
+    renderBacktestResult(res);
+    showToast('回测完成并已保存');
+    await loadRuns();
+  } catch (e) {
+    errEl.textContent = e.message;
+  } finally {
+    setLoading(btn, false);
+  }
+}
+
+function renderBacktestResult(r) {
+  document.getElementById('btResultWrap').style.display = '';
+  const pnlCls = r.net_pnl > 0 ? 'positive' : r.net_pnl < 0 ? 'negative' : 'neutral';
+  document.getElementById('btSummaryMetrics').innerHTML = `
+    <article class="jx-metric-focus"><span>净盈亏</span><div class="jx-number ${pnlCls}">${r.net_pnl >= 0 ? '+' : ''}${escapeHtml(r.net_pnl)} U</div><small>收益率 ${escapeHtml(r.return_pct)}% · 终值 ${escapeHtml(r.final_equity)} U</small></article>
+    <article><span>成交笔数 / 胜率</span><div class="jx-number">${escapeHtml(r.total_trades)} 笔</div><small>胜率 ${escapeHtml(r.win_rate_pct)}%（盈 ${escapeHtml(r.win_trades)} / 亏 ${escapeHtml(r.loss_trades)}）</small></article>
+    <article><span>最大回撤</span><div class="jx-number">${escapeHtml(r.max_drawdown_pct)}%</div><small>盈亏因子 ${escapeHtml(r.profit_factor)}</small></article>
+    <article><span>夏普比率</span><div class="jx-number">${escapeHtml(r.sharpe_ratio)}</div><small>样本 ${escapeHtml(r.bars_tested)} 根 ${escapeHtml(r.timeframe || '')}</small></article>
+  `;
+  document.getElementById('btKlineTitle').textContent = `${r.symbol} · ${r.timeframe || ''}`;
+  const rej = r.rejected_counts || {};
+  const rejKeys = Object.keys(rej);
+  document.getElementById('btRejectSummary').textContent = rejKeys.length
+    ? '拦截统计：' + rejKeys.map(k => `${k}=${rej[k]}`).join(' · ')
+    : '无风控拦截';
+
+  // K-line chart
+  if (_klineChart) { _klineChart.destroy(); _klineChart = null; }
+  const kCanvas = document.getElementById('btKlineCanvas');
+  if (r.candles_preview && r.candles_preview.length) {
+    _klineChart = new KlineLite(kCanvas, { candles: r.candles_preview, markers: r.markers || [] });
+  }
+
+  // Equity curve
+  if (_eqChart) { _eqChart.destroy(); _eqChart = null; }
+  const eqCanvas = document.getElementById('btEquityCanvas');
+  const curve = r.equity_curve || [];
+  if (curve.length) {
+    const cs = getComputedStyle(document.documentElement);
+    const accent = cs.getPropertyValue('--accent').trim() || '#0066cc';
+    const text2 = cs.getPropertyValue('--text-2').trim() || '#6e6e73';
+    const grid = cs.getPropertyValue('--chart-grid').trim() || 'rgba(0,0,0,0.08)';
+    _eqChart = new Chart(eqCanvas, {
+      type: 'line',
+      data: {
+        labels: curve.map((_, idx) => `#${idx + 1}`),
+        datasets: [{ label: '权益 (USDT)', data: curve.map(p => p.equity), borderColor: accent, fill: true, tension: 0.15, pointRadius: 0 }],
+      },
+      options: {
+        responsive: true,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { ticks: { maxTicksLimit: 6, color: text2 }, grid: { color: grid } },
+          y: { ticks: { color: text2 }, grid: { color: grid } },
+        },
+      },
+    });
+  }
+
+  // Trades table
+  const tbody = document.getElementById('btTradesBody');
+  const trades = r.trades || [];
+  if (!trades.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-3">本次回测未产生触发成交</td></tr>';
+  } else {
+    const reasonMap = { take_profit: '止盈', stop_loss: '止损', signal_close: '信号平仓', end_of_test: '期末平仓' };
+    tbody.innerHTML = trades.slice().reverse().map(t => `
+      <tr>
+        <td><span class="jx-status ${t.side === 'long' ? 'positive' : 'negative'}">${t.side === 'long' ? '做多' : '做空'}</span></td>
+        <td>${escapeHtml(t.entry_price)}</td>
+        <td>${escapeHtml(t.exit_price)}</td>
+        <td>${escapeHtml(t.notional_usdt)} U</td>
+        <td>${escapeHtml(t.fee)} U</td>
+        <td class="${t.net_pnl >= 0 ? 'positive' : 'negative'} fw-semibold">${t.net_pnl >= 0 ? '+' : ''}${escapeHtml(t.net_pnl)} U</td>
+        <td>${escapeHtml(reasonMap[t.reason] || t.reason)}</td>
+      </tr>
+    `).join('');
+  }
+
+  document.getElementById('btAssumptions').innerHTML = (r.assumptions || []).map(a => `<li>${escapeHtml(a)}</li>`).join('');
+}
+
+async function loadRuns() {
+  const tbody = document.getElementById('runsBody');
+  const countEl = document.getElementById('runsCount');
+  try {
+    const rows = await api('GET', '/backtest/runs');
+    countEl.textContent = `共 ${rows.length} 条`;
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">暂无历史回测记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => `
+      <tr>
+        <td><small>${escapeHtml(r.created_at)}</small></td>
+        <td><strong>${escapeHtml(r.symbol)}</strong> · ${escapeHtml(r.timeframe)}${r.doc_slug ? `<br><small class="jx-muted">${escapeHtml(r.doc_slug)}.md</small>` : ''}</td>
+        <td>${escapeHtml(r.bars_tested)} 根</td>
+        <td class="${r.net_pnl >= 0 ? 'positive' : 'negative'} fw-semibold">${r.net_pnl >= 0 ? '+' : ''}${escapeHtml(r.net_pnl)} U (${escapeHtml(r.return_pct)}%)</td>
+        <td>${escapeHtml(r.win_rate_pct)}%</td>
+        <td>${escapeHtml(r.max_drawdown_pct)}%</td>
+        <td>${escapeHtml(r.total_trades)}</td>
+        <td class="text-end">
+          <button type="button" class="btn btn-sm btn-outline-secondary" onclick="viewRun(${r.id})">查看复盘</button>
+          <button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteRun(${r.id})">删除</button>
+        </td>
+      </tr>
+    `).join('');
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="8" class="text-danger py-3">${escapeHtml(e.message)}</td></tr>`;
+  }
+}
+
+async function viewRun(id) {
+  try {
+    const res = await api('GET', `/backtest/runs/${id}`);
+    renderBacktestResult(res);
+    document.getElementById('btResultWrap').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    showToast('加载失败：' + e.message, 'error');
+  }
+}
+
+async function deleteRun(id) {
+  try {
+    await api('DELETE', `/backtest/runs/${id}`);
+    showToast('已删除回测记录');
+    await loadRuns();
+  } catch (e) {
+    showToast('删除失败：' + e.message, 'error');
+  }
+}
+
+loadDocPresets();
+loadRuns();
+</script>
+{% endblock %}

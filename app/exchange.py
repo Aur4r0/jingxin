@@ -25,16 +25,10 @@ def _load_okx_config() -> dict:
 
         use_sim = bool(cfg.okx_simulated)
         if use_sim:
+            # 严格隔离模拟盘与实盘凭据，禁止回退到实盘密钥
             api_key = decrypt_value(cfg.okx_sim_api_key_enc)
             secret = decrypt_value(cfg.okx_sim_secret_key_enc)
             password = decrypt_value(cfg.okx_sim_passphrase_enc)
-            # 兼容历史数据：模拟盘若未单独配置，回退到旧字段
-            if not api_key:
-                api_key = decrypt_value(cfg.okx_api_key_enc)
-            if not secret:
-                secret = decrypt_value(cfg.okx_secret_key_enc)
-            if not password:
-                password = decrypt_value(cfg.okx_passphrase_enc)
         else:
             api_key = decrypt_value(cfg.okx_api_key_enc)
             secret = decrypt_value(cfg.okx_secret_key_enc)
@@ -128,6 +122,35 @@ def get_exchange(load_markets: bool = True) -> ccxt.okx:
     return exchange
 
 
+def _get_public_exchange() -> ccxt.okx:
+    """Create a lightweight public-only OKX client (no private API keys required)."""
+    proxy = ""
+    db = SessionLocal()
+    try:
+        cfg = db.query(SystemConfig).first()
+        if cfg and cfg.okx_proxy:
+            proxy = cfg.okx_proxy
+    finally:
+        db.close()
+
+    exchange = ccxt.okx({"options": {"defaultType": "swap"}, "enableRateLimit": True})
+    exchange.has["fetchCurrencies"] = False
+    if proxy:
+        exchange.session.proxies = {"http": proxy, "https": proxy}
+        exchange.session.verify = True
+    return exchange
+
+
+def fetch_public_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 200, since: int | None = None) -> list:
+    """Fetch public OHLCV candles without requiring private trading credentials."""
+    try:
+        exchange = _get_public_exchange()
+        return exchange.fetch_ohlcv(symbol, timeframe=timeframe, since=since, limit=limit)
+    except Exception as e:
+        logger.error(f"Failed to fetch public OHLCV for {symbol}: {e}")
+        return []
+
+
 def fetch_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 20) -> list:
     """Fetch OHLCV candles. Returns list of [timestamp, open, high, low, close, volume]."""
     try:
@@ -135,8 +158,8 @@ def fetch_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 20) -> list:
         candles = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
         return candles
     except Exception as e:
-        logger.error(f"Failed to fetch OHLCV for {symbol}: {e}")
-        return []
+        logger.warning(f"Authenticated OHLCV fetch failed for {symbol}, trying public endpoint: {e}")
+        return fetch_public_ohlcv(symbol, timeframe=timeframe, limit=limit)
 
 
 def fetch_ticker(symbol: str) -> dict:
@@ -229,7 +252,49 @@ def set_leverage(symbol: str, leverage: int, side: str = "long"):
         logger.warning(f"Set leverage for {symbol} {side} failed (may already be set): {e}")
 
 
-def place_order(symbol: str, side: str, amount: float, leverage: int) -> dict:
+def fetch_open_orders(symbol: str) -> list:
+    """Fetch pending open orders for a symbol (used for exposure checks)."""
+    try:
+        exchange = get_exchange()
+        orders = exchange.fetch_open_orders(symbol)
+        return orders if isinstance(orders, list) else []
+    except Exception as e:
+        logger.debug(f"Failed to fetch open orders for {symbol}: {e}")
+        return []
+
+
+def cancel_position_tpsl(symbol: str, side: str) -> int:
+    """Cancel pending conditional/OCO TP/SL algo orders for a symbol and side. Returns canceled count."""
+    canceled = 0
+    try:
+        exchange = get_exchange(load_markets=False)
+        to_cancel = []
+        for ord_type in ("conditional", "oco"):
+            try:
+                resp = exchange.privateGetTradePendingAlgoOrders({
+                    "instType": "SWAP",
+                    "instId": symbol,
+                    "ordType": ord_type,
+                })
+                for order in resp.get("data", []) or []:
+                    pos_side = str(order.get("posSide", "")).lower()
+                    if pos_side and pos_side != side.lower():
+                        continue
+                    algo_id = order.get("algoId")
+                    if algo_id:
+                        to_cancel.append({"algoId": str(algo_id), "instId": symbol})
+            except Exception as inner:
+                logger.debug(f"Query pending {ord_type} algo orders failed for {symbol}: {inner}")
+        if to_cancel:
+            exchange.privatePostTradeCancelAlgos(to_cancel)
+            canceled = len(to_cancel)
+            logger.info(f"Canceled {canceled} stale TP/SL algo orders for {symbol} {side}")
+    except Exception as e:
+        logger.warning(f"Failed to cancel TP/SL algo orders for {symbol} {side}: {e}")
+    return canceled
+
+
+def place_order(symbol: str, side: str, amount: float, leverage: int, client_order_id: str = "") -> dict:
     """
     Place a market order for perpetual swap.
     side: 'long' or 'short'
@@ -253,6 +318,8 @@ def place_order(symbol: str, side: str, amount: float, leverage: int) -> dict:
         "tdMode": "isolated",
         "posSide": pos_side,
     }
+    if client_order_id:
+        params["clOrdId"] = client_order_id
 
     try:
         order = exchange.create_market_order(symbol, order_side, amount, params=params)
@@ -260,17 +327,20 @@ def place_order(symbol: str, side: str, amount: float, leverage: int) -> dict:
         if not _is_pos_side_error(e):
             raise
         logger.warning(f"Place order fallback to net mode for {symbol}: {e}")
+        fallback_params = {"tdMode": "isolated"}
+        if client_order_id:
+            fallback_params["clOrdId"] = client_order_id
         order = exchange.create_market_order(
             symbol,
             order_side,
             amount,
-            params={"tdMode": "isolated"},
+            params=fallback_params,
         )
     logger.info(f"Order placed: {symbol} {side} amount={amount} -> {order.get('id')}")
     return order
 
 
-def close_position(symbol: str, side: str, amount: float) -> dict:
+def close_position(symbol: str, side: str, amount: float, client_order_id: str = "") -> dict:
     """
     Close a position by placing a counter order.
     side: 'long' or 'short' (the position side to close)
@@ -288,6 +358,8 @@ def close_position(symbol: str, side: str, amount: float) -> dict:
         "tdMode": "isolated",
         "posSide": pos_side,
     }
+    if client_order_id:
+        params["clOrdId"] = client_order_id
 
     try:
         order = exchange.create_market_order(symbol, order_side, amount, params=params)
@@ -295,11 +367,14 @@ def close_position(symbol: str, side: str, amount: float) -> dict:
         if not _is_pos_side_error(e):
             raise
         logger.warning(f"Close position fallback to net mode for {symbol}: {e}")
+        fallback_params = {"tdMode": "isolated", "reduceOnly": True}
+        if client_order_id:
+            fallback_params["clOrdId"] = client_order_id
         order = exchange.create_market_order(
             symbol,
             order_side,
             amount,
-            params={"tdMode": "isolated", "reduceOnly": True},
+            params=fallback_params,
         )
     logger.info(f"Close position: {symbol} {side} amount={amount} -> {order.get('id')}")
     return order
@@ -480,7 +555,8 @@ def fetch_top_gainers(top_n: int = 10, min_volume_usdt: float = 500_000,
         results.append({
             "symbol": normalized,
             "price": last_price,
-            "change_pct_1h": round(change_pct, 2),
+            "change_pct_24h": round(change_pct, 2),
+            "change_pct_1h": round(change_pct, 2),  # 兼容旧字段名，实际口径为 24h 涨跌幅
             "volume_24h": round(quote_volume, 2),
         })
 

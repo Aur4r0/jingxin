@@ -10,6 +10,7 @@ from typing import Optional
 class StrategyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     enabled: bool = False
+    exchange: str = "okx"
     ai_provider: str = ""
     ai_api_key: str = ""
     ai_base_url: str = ""
@@ -17,11 +18,19 @@ class StrategyCreate(BaseModel):
     prompt_template: str
     symbols: list[str] = []
     interval_minutes: int = Field(15, ge=1, le=1440)
+    timeframe: str = "15m"
     position_usdt: float = Field(100.0, ge=1)       # Fixed USDT notional per trade
     max_position_pct: float = Field(10.0, ge=0.1, le=100)  # legacy
-    leverage: int = Field(3, ge=1, le=125)
+    leverage: int = Field(3, ge=1, le=20)
     take_profit_pct: float = Field(3.0, ge=0.1, le=100)    # legacy
     stop_loss_pct: float = Field(2.0, ge=0.1, le=100)      # legacy
+    min_confidence: int = Field(0, ge=0, le=100)
+    cooldown_minutes: int = Field(0, ge=0, le=10080)
+    max_open_positions: int = Field(0, ge=0, le=50)
+    max_daily_loss_pct: float = Field(0.0, ge=0.0, le=100.0)
+    min_rr_ratio: float = Field(0.0, ge=0.0, le=20.0)
+    max_consecutive_errors: int = Field(5, ge=1, le=50)
+    doc_slug: str = ""
     scan_enabled: bool = False
     scan_top_n: int = Field(5, ge=1, le=50)
     scan_min_change_pct: float = Field(3.0, ge=0.5, le=100)
@@ -33,6 +42,7 @@ class StrategyCreate(BaseModel):
 class StrategyUpdate(BaseModel):
     name: Optional[str] = None
     enabled: Optional[bool] = None
+    exchange: Optional[str] = None
     ai_provider: Optional[str] = None
     ai_api_key: Optional[str] = None
     ai_base_url: Optional[str] = None
@@ -40,11 +50,19 @@ class StrategyUpdate(BaseModel):
     prompt_template: Optional[str] = None
     symbols: Optional[list[str]] = None
     interval_minutes: Optional[int] = None
+    timeframe: Optional[str] = None
     position_usdt: Optional[float] = None
     max_position_pct: Optional[float] = None
-    leverage: Optional[int] = None
+    leverage: Optional[int] = Field(None, ge=1, le=20)
     take_profit_pct: Optional[float] = None
     stop_loss_pct: Optional[float] = None
+    min_confidence: Optional[int] = Field(None, ge=0, le=100)
+    cooldown_minutes: Optional[int] = Field(None, ge=0, le=10080)
+    max_open_positions: Optional[int] = Field(None, ge=0, le=50)
+    max_daily_loss_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    min_rr_ratio: Optional[float] = Field(None, ge=0.0, le=20.0)
+    max_consecutive_errors: Optional[int] = Field(None, ge=1, le=50)
+    doc_slug: Optional[str] = None
     scan_enabled: Optional[bool] = None
     scan_top_n: Optional[int] = None
     scan_min_change_pct: Optional[float] = None
@@ -57,17 +75,27 @@ class StrategyOut(BaseModel):
     id: int
     name: str
     enabled: bool
+    exchange: str = "okx"
     ai_provider: str
     ai_base_url: str
     ai_model: str
     prompt_template: str
     symbols: list[str]
     interval_minutes: int
+    timeframe: str = "15m"
     position_usdt: float
     max_position_pct: float
     leverage: int
     take_profit_pct: float
     stop_loss_pct: float
+    min_confidence: int = 0
+    cooldown_minutes: int = 0
+    max_open_positions: int = 0
+    max_daily_loss_pct: float = 0.0
+    min_rr_ratio: float = 0.0
+    max_consecutive_errors: int = 5
+    consecutive_errors: int = 0
+    doc_slug: str = ""
     scan_enabled: bool
     scan_top_n: int
     scan_min_change_pct: float
@@ -180,6 +208,11 @@ class SystemConfigUpdate(BaseModel):
     binance_sim_api_key: Optional[str] = None
     binance_sim_secret_key: Optional[str] = None
     binance_proxy: Optional[str] = None
+    bybit_live_api_key: Optional[str] = None
+    bybit_live_secret_key: Optional[str] = None
+    bybit_sim_api_key: Optional[str] = None
+    bybit_sim_secret_key: Optional[str] = None
+    bybit_proxy: Optional[str] = None
     okx_live_api_key: Optional[str] = None
     okx_live_secret_key: Optional[str] = None
     okx_live_passphrase: Optional[str] = None
@@ -203,6 +236,11 @@ class SystemConfigOut(BaseModel):
     binance_sim_api_key_set: bool = False
     binance_sim_secret_key_set: bool = False
     binance_proxy: str = ""
+    bybit_live_api_key_set: bool = False
+    bybit_live_secret_key_set: bool = False
+    bybit_sim_api_key_set: bool = False
+    bybit_sim_secret_key_set: bool = False
+    bybit_proxy: str = ""
     okx_live_api_key_set: bool
     okx_live_secret_key_set: bool
     okx_live_passphrase_set: bool
@@ -218,6 +256,7 @@ class SystemConfigOut(BaseModel):
     tg_bot_token_set: bool
     tg_chat_id: str
     tg_proxy: str
+    encryption_warning: str = ""
     updated_at: Optional[datetime]
 
 

@@ -2,7 +2,7 @@ let savedEnvironment;
 const accountForm = document.getElementById('configForm');
 const simSwitch = document.getElementById('simSwitch');
 savedEnvironment = simSwitch.checked;
-const secretNames = new Set(['okx_live_api_key','okx_live_secret_key','okx_live_passphrase','okx_sim_api_key','okx_sim_secret_key','okx_sim_passphrase','ai_default_api_key','tg_bot_token','binance_live_api_key','binance_live_secret_key','binance_sim_api_key','binance_sim_secret_key']);
+const secretNames = new Set(['okx_live_api_key','okx_live_secret_key','okx_live_passphrase','okx_sim_api_key','okx_sim_secret_key','okx_sim_passphrase','ai_default_api_key','tg_bot_token','binance_live_api_key','binance_live_secret_key','binance_sim_api_key','binance_sim_secret_key','bybit_live_api_key','bybit_live_secret_key','bybit_sim_api_key','bybit_sim_secret_key']);
 let revealOther = false;
 function toggleSimWarning(){
   document.getElementById('simLabel').textContent = `${simSwitch.checked===savedEnvironment?'已保存环境':'待保存环境'}：${simSwitch.checked ? '模拟盘' : '实盘'}${simSwitch.checked !== savedEnvironment ? '（尚未生效）' : ''}`;
@@ -55,6 +55,14 @@ async function testBinance(button,environment){
   const result=button.parentElement.querySelector('.binance-test-result');
   result.textContent='正在读取已保存的账户配置…';result.classList.remove('text-danger','text-success');setLoading(button,true);
   try{const data=await api('POST','/system/test-binance',{environment});result.textContent=data.message;result.classList.add('text-success');}
+  catch(error){result.textContent=error.message;result.classList.add('text-danger');}
+  finally{setLoading(button,false);}
+}
+
+async function testVenue(button,exchange,environment){
+  const result=button.parentElement.querySelector('.binance-test-result');
+  result.textContent=`正在测试已保存的 ${exchange.toUpperCase()} 账户…`;result.classList.remove('text-danger','text-success');setLoading(button,true);
+  try{const data=await api('POST','/system/test-exchange',{exchange,environment});result.textContent=data.message;result.classList.add('text-success');}
   catch(error){result.textContent=error.message;result.classList.add('text-danger');}
   finally{setLoading(button,false);}
 }

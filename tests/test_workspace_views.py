@@ -145,7 +145,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertNotIn(secret,html)
         self.assertIn('测试已保存的交易账户',html)
         self.assertIn('使用当前输入发送消息',html)
-        self.assertIn('本版本尚未接入币安策略执行',html)
+        self.assertIn('Bybit 实盘凭据',html)
 
     def test_read_pages_do_not_call_exchange_or_write_records(self):
         counts=lambda:tuple(self.db.query(model).count() for model in [Strategy,StrategyLog,Position,EquitySnapshot,SystemConfig])

@@ -1,0 +1,213 @@
+{% extends "base.html" %}
+{% from "components/workspace.html" import heading %}
+{% block title %}风险控制 - 静心{% endblock %}
+{% block content %}
+<nav class="pp-section-tabs" aria-label="持仓与交易">
+  <a href="/positions">当前持仓</a>
+  <a href="/trades">历史交易</a>
+  <a href="/report">业绩报告</a>
+  <a href="/risk" aria-current="page">风险控制</a>
+</nav>
+
+{% call heading('风险控制中心', '实时监控敞口、日亏损、保护单覆盖与策略熔断状态，支持一键紧急停机与全平', '持仓与交易 / 风控') %}
+  <button type="button" class="btn btn-sm btn-outline-secondary" onclick="loadRisk()">刷新</button>
+  <button type="button" class="btn btn-sm btn-outline-danger" id="pauseAllBtn" onclick="pauseAllStrategies()">紧急暂停全部策略</button>
+  <button type="button" class="btn btn-sm btn-danger" id="closeAllBtn" onclick="closeAllPositions()">一键市价全平</button>
+{% endcall %}
+
+<div id="riskError" class="jx-inline-feedback negative" role="alert"></div>
+
+<section class="jx-metrics jx-four" id="riskMetrics">
+  <article class="jx-metric-focus"><span>当日已实现净盈亏</span><div class="jx-number" id="mTodayPnl">—</div><small id="mTodayPnlPct">读取中…</small></article>
+  <article><span>保证金占用 / 有效杠杆</span><div class="jx-number" id="mLeverage">—</div><small id="mMarginPct">系统硬杠杆上限 —</small></article>
+  <article><span>当前持仓 / 未挂保护单</span><div class="jx-number" id="mPositions">—</div><small id="mUnprotected">读取中…</small></article>
+  <article><span>运行中策略 / 熔断</span><div class="jx-number" id="mStrategies">—</div><small id="mTripped">读取中…</small></article>
+</section>
+
+<div class="jx-two-panels">
+  <section class="jx-panel">
+    <div class="jx-section-head">
+      <h2>持仓敞口集中度 <small>按名义敞口排序</small></h2>
+      <span id="snapTime">—</span>
+    </div>
+    <div id="concentrationBox"><div class="jx-empty"><strong>读取中…</strong></div></div>
+  </section>
+
+  <section class="jx-panel">
+    <div class="jx-section-head">
+      <h2>近期风控拦截与异常 <small>最近 15 条</small></h2>
+      <a href="/logs">查看完整运行记录</a>
+    </div>
+    <div id="alertsBox"><div class="jx-empty"><strong>读取中…</strong></div></div>
+  </section>
+</div>
+
+<section class="jx-panel">
+  <div class="jx-section-head">
+    <h2>策略风控护栏与熔断状态 <small>单策略阈值与连续异常计数</small></h2>
+    <a href="/strategies">前往策略管理</a>
+  </div>
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>策略</th>
+          <th>状态</th>
+          <th>单笔 / 杠杆</th>
+          <th>置信度 / 盈亏比</th>
+          <th>冷却 / 最大持仓</th>
+          <th>日亏损上限</th>
+          <th>连续异常</th>
+          <th class="text-end">操作</th>
+        </tr>
+      </thead>
+      <tbody id="guardsBody">
+        <tr><td colspan="8" class="text-center text-muted py-4">读取中…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadRisk() {
+  const errEl = document.getElementById('riskError');
+  errEl.textContent = '';
+  try {
+    const r = await api('GET', '/risk/overview');
+    const pnlEl = document.getElementById('mTodayPnl');
+    pnlEl.textContent = `${r.today_net_pnl >= 0 ? '+' : ''}${r.today_net_pnl} U`;
+    pnlEl.className = 'jx-number ' + (r.today_net_pnl > 0 ? 'positive' : r.today_net_pnl < 0 ? 'negative' : 'neutral');
+    document.getElementById('mTodayPnlPct').textContent = `占账户权益 ${r.today_pnl_pct}% · 权益 ${r.equity} U`;
+
+    document.getElementById('mLeverage').textContent = `${r.effective_leverage}x`;
+    document.getElementById('mMarginPct').textContent = `保证金占用 ${r.margin_usage_pct}% · 硬上限 ${r.hard_leverage_cap}x`;
+
+    document.getElementById('mPositions').textContent = `${r.open_positions_count} 个`;
+    document.getElementById('mUnprotected').textContent = r.unprotected_positions_count > 0
+      ? `注意：${r.unprotected_positions_count} 个持仓缺少完整 TP/SL`
+      : '全部持仓已检测到保护单或无持仓';
+
+    document.getElementById('mStrategies').textContent = `${r.enabled_strategies_count} / ${r.total_strategies_count}`;
+    document.getElementById('mTripped').textContent = r.tripped_strategies_count > 0
+      ? `${r.tripped_strategies_count} 个策略已触发熔断`
+      : '无熔断策略';
+
+    document.getElementById('snapTime').textContent = `权益快照：${r.snapshot_time}`;
+
+    const concEl = document.getElementById('concentrationBox');
+    if (!r.concentration.length) {
+      concEl.innerHTML = '<div class="jx-empty"><strong>当前无持仓敞口</strong><p>空仓状态下风险敞口为 0。</p></div>';
+    } else {
+      concEl.innerHTML = r.concentration.map(p => `
+        <div class="jx-compact-row">
+          <div>
+            <strong>${escapeHtml(p.symbol)} · ${p.side === 'long' ? '多' : '空'} ${escapeHtml(p.leverage)}x</strong>
+            <small>估算名义 ${escapeHtml(p.notional_est)} U（占比 ${escapeHtml(p.share_pct)}%）· 保证金 ${escapeHtml(p.margin)} U</small>
+          </div>
+          <div>
+            <span class="jx-number ${p.unrealized_pnl >= 0 ? 'positive' : 'negative'}">${p.unrealized_pnl >= 0 ? '+' : ''}${escapeHtml(p.unrealized_pnl)} U</span>
+            <small>${p.has_tpsl ? '已挂 TP/SL' : '<span class="negative">待核实保护单</span>'}</small>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    const alertsEl = document.getElementById('alertsBox');
+    if (!r.recent_alerts.length) {
+      alertsEl.innerHTML = '<div class="jx-empty"><strong>暂无拦截或异常记录</strong><p>风控拦截与执行报错会实时汇总在这里。</p></div>';
+    } else {
+      alertsEl.innerHTML = r.recent_alerts.map(a => `
+        <div class="jx-compact-row">
+          <div>
+            <strong>${escapeHtml(a.strategy_name)} · ${escapeHtml(a.symbol)}</strong>
+            <small>${escapeHtml(a.message)}</small>
+          </div>
+          <div><small>${escapeHtml(a.time)}</small></div>
+        </div>
+      `).join('');
+    }
+
+    const tbody = document.getElementById('guardsBody');
+    if (!r.strategy_guards.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">暂无策略，请先创建或从策略文档库导入</td></tr>';
+    } else {
+      tbody.innerHTML = r.strategy_guards.map(g => {
+        const tripped = g.consecutive_errors >= g.max_consecutive_errors;
+        return `
+          <tr>
+            <td><strong>${escapeHtml(g.name)}</strong><br><small class="jx-muted">${escapeHtml(g.mode)} · ${escapeHtml(g.timeframe)}</small></td>
+            <td><span class="jx-status ${g.enabled ? 'positive' : 'neutral'}">${g.enabled ? '运行中' : '已暂停'}</span></td>
+            <td>${escapeHtml(g.position_usdt)} U · ${escapeHtml(g.leverage)}x</td>
+            <td>${g.min_confidence ? '≥ ' + escapeHtml(g.min_confidence) : '不限'} / ${g.min_rr_ratio ? '≥ ' + escapeHtml(g.min_rr_ratio) : '不限'}</td>
+            <td>${g.cooldown_minutes ? escapeHtml(g.cooldown_minutes) + 'm' : '不限'} / ${g.max_open_positions ? escapeHtml(g.max_open_positions) + '仓' : '不限'}</td>
+            <td>${g.max_daily_loss_pct ? escapeHtml(g.max_daily_loss_pct) + '%' : '不限'}</td>
+            <td><span class="${tripped ? 'negative fw-semibold' : ''}">${escapeHtml(g.consecutive_errors)} / ${escapeHtml(g.max_consecutive_errors)}</span></td>
+            <td class="text-end">
+              ${g.consecutive_errors > 0 ? `<button type="button" class="btn btn-sm btn-outline-secondary" onclick="resetErrors(${g.id}, this)">重置异常</button>` : ''}
+              <a class="btn btn-sm btn-outline-secondary" href="/strategies/${g.id}/edit">编辑</a>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+  } catch (e) {
+    errEl.textContent = '读取风控数据失败：' + e.message;
+  }
+}
+
+async function pauseAllStrategies() {
+  if (!await confirmAction({
+    title: '紧急暂停全部策略',
+    detail: '将立即暂停所有运行中的策略并移除定时任务。此操作不会自动平掉已有持仓。',
+    confirmText: '确认全部暂停',
+  })) return;
+  const btn = document.getElementById('pauseAllBtn');
+  setLoading(btn, true);
+  try {
+    const res = await api('POST', '/risk/pause-all');
+    showToast(res.message || '已暂停全部策略');
+    await loadRisk();
+  } catch (e) {
+    showToast('操作失败：' + e.message, 'error');
+  } finally {
+    setLoading(btn, false);
+  }
+}
+
+async function closeAllPositions() {
+  if (!await confirmAction({
+    title: '高风险操作：一键市价全平所有持仓',
+    detail: '将立即对当前环境下的全部持仓下达市价平仓单，并清理关联止盈止损保护单。建议先暂停全部策略后再执行！',
+    confirmText: '确认全部市价平仓',
+  })) return;
+  const btn = document.getElementById('closeAllBtn');
+  setLoading(btn, true);
+  try {
+    const res = await api('POST', '/risk/close-all');
+    showToast(res.message, res.ok ? 'success' : 'error');
+    await loadRisk();
+  } catch (e) {
+    showToast('全平失败：' + e.message, 'error');
+  } finally {
+    setLoading(btn, false);
+  }
+}
+
+async function resetErrors(id, btn) {
+  setLoading(btn, true);
+  try {
+    const res = await api('POST', `/risk/reset-errors/${id}`);
+    showToast(res.message);
+    await loadRisk();
+  } catch (e) {
+    showToast('重置失败：' + e.message, 'error');
+  } finally {
+    setLoading(btn, false);
+  }
+}
+
+loadRisk();
+</script>
+{% endblock %}

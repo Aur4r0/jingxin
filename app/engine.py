@@ -8,15 +8,17 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.models import (
-    SessionLocal, Strategy, StrategyLog, Trade, Position, EquitySnapshot
+    SessionLocal, Strategy, StrategyLog, Trade, Position, EquitySnapshot, ExecutionFill
 )
 from app.exchange import (
     fetch_ohlcv, fetch_ticker, fetch_balance, fetch_positions,
     place_order, close_position, place_tp_sl, fetch_top_gainers, get_exchange,
+    cancel_position_tpsl, fetch_open_orders,
 )
 from app.indicators import calc_indicators, format_klines
 from app.ai_client import call_ai
 from app.runtime_status import snapshot as runtime_snapshot
+from app.risk_guard import check_open_risk, make_client_order_id, size_order_with_contract
 
 logger = logging.getLogger(__name__)
 
@@ -380,8 +382,13 @@ def _run_strategy_impl(strategy_id: int):
             logger.warning(f"Strategy {strategy_id} has no symbols configured")
             return
 
-        # Get account info
-        balance = fetch_balance()
+        # Get account info (dispatch non-OKX strategies via unified venues adapter)
+        venue = (getattr(strategy, "exchange", None) or "okx").strip().lower()
+        if venue == "okx":
+            balance = fetch_balance()
+        else:
+            from app.venues import fetch_balance_venue
+            balance = fetch_balance_venue(venue)
         if not balance:
             for symbol in symbols:
                 log = StrategyLog(
@@ -409,12 +416,20 @@ def _run_strategy_impl(strategy_id: int):
             return
 
         # Get current positions from exchange
-        all_positions = fetch_positions()
+        if venue == "okx":
+            all_positions = fetch_positions()
+        else:
+            from app.venues import fetch_positions_venue
+            all_positions = fetch_positions_venue(venue)
 
+        had_symbol_error = False
+        last_error_text = ""
         for symbol in symbols:
             try:
                 _run_strategy_for_symbol(db, strategy, symbol, equity, available, all_positions)
             except Exception as e:
+                had_symbol_error = True
+                last_error_text = str(e)
                 logger.error(f"Strategy {strategy_id} error on {symbol}: {e}", exc_info=True)
                 log = StrategyLog(
                     strategy_id=strategy_id,
@@ -424,10 +439,66 @@ def _run_strategy_impl(strategy_id: int):
                 db.add(log)
                 db.commit()
 
+        _record_strategy_outcome(db, strategy, had_symbol_error, last_error_text)
+
     except Exception as e:
         logger.error(f"Strategy {strategy_id} execution failed: {e}", exc_info=True)
     finally:
         db.close()
+
+
+def _get_today_realized_pnl(db) -> float:
+    """Return today's (UTC) realized PnL in USDT from ExecutionFill or Trade fallback."""
+    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    fills = db.query(ExecutionFill).filter(ExecutionFill.filled_at >= today_start).all()
+    if fills:
+        total = 0.0
+        for f in fills:
+            if f.realized_pnl not in (None, ""):
+                total += _to_float(f.realized_pnl, 0.0)
+        return total
+    trades = db.query(Trade).filter(
+        Trade.action == "close",
+        Trade.created_at >= today_start,
+        Trade.pnl.isnot(None),
+    ).all()
+    return sum(_to_float(t.pnl, 0.0) for t in trades)
+
+
+def _record_strategy_outcome(db, strategy: Strategy, had_error: bool, error_reason: str = "") -> None:
+    """Update consecutive error counter and trigger circuit breaker if threshold exceeded."""
+    try:
+        max_errors = int(getattr(strategy, "max_consecutive_errors", 5) or 5)
+        if not had_error:
+            if getattr(strategy, "consecutive_errors", 0):
+                strategy.consecutive_errors = 0
+                db.commit()
+            return
+
+        current = int(getattr(strategy, "consecutive_errors", 0) or 0) + 1
+        strategy.consecutive_errors = current
+        tripped = current >= max_errors
+        if tripped and strategy.enabled:
+            strategy.enabled = False
+        db.commit()
+
+        if tripped:
+            logger.error(
+                "Strategy %s (%s) tripped circuit breaker after %s consecutive errors",
+                strategy.id, strategy.name, current,
+            )
+            update_strategy_job(strategy.id)
+            try:
+                from app.telegram_notify import send_alert_notification
+                send_alert_notification(
+                    title="策略连续异常熔断",
+                    message=f"连续执行失败 {current} 次，已自动暂停该策略。最近错误：{error_reason or '未知错误'}",
+                    strategy_name=strategy.name,
+                )
+            except Exception:
+                logger.warning("Failed to send circuit breaker Telegram alert")
+    except Exception:
+        db.rollback()
 
 
 def _scan_symbols_for_strategy(strategy: Strategy) -> list[str]:
@@ -544,9 +615,17 @@ def _rules_engine(symbol: str, indicators: dict, all_positions: list) -> dict:
 def _run_strategy_for_symbol(db, strategy: Strategy, symbol: str,
                               equity: float, available: float, all_positions: list):
     """Run strategy logic for a single symbol."""
-    # 1. Fetch market data
-    candles = fetch_ohlcv(symbol, "15m", 20)
-    ticker = fetch_ticker(symbol)
+    # 1. Fetch market data (respect strategy exchange & timeframe; drop unclosed trailing candle when > 20 bars)
+    venue = (getattr(strategy, "exchange", None) or "okx").strip().lower()
+    timeframe = getattr(strategy, "timeframe", None) or "15m"
+    if venue == "okx":
+        raw_candles = fetch_ohlcv(symbol, timeframe, 200)
+        ticker = fetch_ticker(symbol)
+    else:
+        from app.venues import fetch_public_ohlcv_venue
+        raw_candles = fetch_public_ohlcv_venue(venue, symbol, timeframe=timeframe, limit=200)
+        ticker = {"last": raw_candles[-1][4]} if raw_candles else {}
+    candles = raw_candles[:-1] if len(raw_candles) > 20 else raw_candles
     indicators = calc_indicators(candles)
     klines_str = format_klines(candles)
     current_price = indicators.get("current_price", ticker.get("last", 0))
@@ -660,8 +739,11 @@ def _run_strategy_for_symbol(db, strategy: Strategy, symbol: str,
         if action in ("long", "short"):
             ai_tp = ai_result.get("tp_price")
             ai_sl = ai_result.get("sl_price")
-            _execute_open(db, strategy, symbol, action, current_price, equity, all_positions, log,
-                          ai_tp_price=ai_tp, ai_sl_price=ai_sl)
+            _execute_open(
+                db, strategy, symbol, action, current_price, equity, all_positions, log,
+                ai_tp_price=ai_tp, ai_sl_price=ai_sl,
+                confidence=int(ai_result.get("confidence") or 0),
+            )
         elif action in ("close_long", "close_short"):
             close_side = "long" if action == "close_long" else "short"
             _execute_close(db, strategy, symbol, close_side, all_positions, log)
@@ -675,82 +757,13 @@ def _run_strategy_for_symbol(db, strategy: Strategy, symbol: str,
 
 def _execute_open(db, strategy: Strategy, symbol: str, side: str,
                    current_price: float, equity: float, all_positions: list, log: StrategyLog,
-                   ai_tp_price=None, ai_sl_price=None):
-    """Execute an open position order."""
+                   ai_tp_price=None, ai_sl_price=None, confidence: int = 0):
+    """Execute an open position order with pre-trade risk checks, contract sizing, and idempotency."""
     if current_price <= 0 or equity <= 0:
         log.error_message = f"价格或权益数据无效: price={current_price}, equity={equity}"
         return
 
-    # Check if there's an opposite position - close it first
-    for p in all_positions:
-        if p.get("symbol") == symbol:
-            p_side = p.get("side", "")
-            p_contracts = float(p.get("contracts", 0))
-            if p_contracts > 0 and p_side != side:
-                logger.info(f"Closing opposite position: {symbol} {p_side} {p_contracts}")
-                close_order = close_position(symbol, p_side, p_contracts)
-                close_order_dict = _as_dict(close_order)
-                trade = Trade(
-                    strategy_id=strategy.id,
-                    symbol=symbol,
-                    side=p_side,
-                    action="close",
-                    price=current_price,
-                    quantity=p_contracts,
-                    order_id=close_order_dict.get("id", ""),
-                    pnl=None,
-                    status="submitted",
-                    fee=_fee_cost(close_order_dict),
-                )
-                db.add(trade)
-
-    # Check max position limit.
-    # position_usdt is fixed USDT NOTIONAL per trade in the new mode.
-    position_usdt = _to_float(getattr(strategy, 'position_usdt', None) or 0)
-    if position_usdt <= 0:
-        # Legacy fallback: old max_position_pct is margin-based, convert to notional with leverage.
-        position_usdt = equity * (strategy.max_position_pct / 100) * max(strategy.leverage, 1)
-
-    _, _, contract_size = _get_market_specs(symbol)
-
-    existing_pos_notional = 0.0
-    for p in all_positions:
-        if p.get("symbol") == symbol and p.get("side") == side:
-            existing_pos_notional = float(p.get("contracts", 0)) * current_price * contract_size
-            break
-
-    remaining_notional = position_usdt - existing_pos_notional
-    if remaining_notional <= 0:
-        log.error_message = f"已达到最大名义仓位限制 ({position_usdt:.2f} USDT)"
-        return
-
-    # Calculate quantity directly from notional amount.
-    trade_notional = min(remaining_notional, position_usdt)
-    trade_margin = trade_notional / max(strategy.leverage, 1)
-    denom = current_price * contract_size
-    if denom <= 0:
-        log.error_message = f"合约参数无效: price={current_price}, contract_size={contract_size}"
-        return
-
-    # Convert quote notional (USDT) to contract size for OKX swap.
-    raw_quantity = trade_notional / denom
-    quantity, min_amount, precision = _normalize_order_amount(symbol, raw_quantity)
-
-    if quantity <= 0:
-        log.error_message = "计算开仓数量为0"
-        return
-
-    if min_amount > 0 and quantity < min_amount:
-        min_notional = min_amount * current_price * contract_size
-        log.error_message = (
-            f"下单数量过小: 名义金额={trade_notional:.2f}U, 预估保证金={trade_margin:.2f}U, "
-            f"计算张数={quantity}, 最小张数={min_amount}, 合约面值={contract_size}, "
-            f"最小名义约={min_notional:.2f}U, 精度={precision}; "
-            f"请提高开仓名义金额或更换价格更低/面值更小的交易对"
-        )
-        return
-
-    # TP/SL must come from AI for open orders - VALIDATE BEFORE PLACING ORDER.
+    # 1. Validate TP/SL BEFORE any risk/order action so RR ratio and direction are verified upfront.
     try:
         tp_price = round(float(ai_tp_price), 4)
         sl_price = round(float(ai_sl_price), 4)
@@ -764,7 +777,6 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
         return
     tp_price, sl_price = adjusted
 
-    # Basic directional validation to avoid wrong-side TP/SL.
     if side == "long" and not (tp_price > current_price and sl_price < current_price):
         log.error_message = f"AI止盈止损方向无效: long 需 TP>现价>SL，当前 TP={tp_price}, 现价={current_price}, SL={sl_price}"
         return
@@ -772,23 +784,155 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
         log.error_message = f"AI止盈止损方向无效: short 需 TP<现价<SL，当前 TP={tp_price}, 现价={current_price}, SL={sl_price}"
         return
 
+    # 2. Pre-open risk guard (leverage cap, confidence, cooldown, max positions, daily loss, min RR)
+    recent_open = (
+        db.query(Trade)
+        .filter(Trade.strategy_id == strategy.id, Trade.symbol == symbol, Trade.action == "open")
+        .order_by(Trade.created_at.desc())
+        .first()
+    )
+    today_pnl = _get_today_realized_pnl(db)
+    risk_decision = check_open_risk(
+        strategy=strategy,
+        symbol=symbol,
+        side=side,
+        confidence=confidence,
+        entry_price=current_price,
+        tp_price=tp_price,
+        sl_price=sl_price,
+        equity=equity,
+        all_positions=all_positions,
+        recent_open_time=recent_open.created_at if recent_open else None,
+        today_realized_pnl=today_pnl,
+    )
+    if not risk_decision.allowed:
+        log.error_message = risk_decision.reason
+        return
+
+    # 3. Idempotency check: prevent duplicate submission within the same execution window
+    client_order_id = make_client_order_id("jxO", strategy.id, symbol, side)
+    existing_idem = db.query(Trade).filter(Trade.client_order_id == client_order_id).first()
+    if existing_idem:
+        log.error_message = f"检测到重复开仓请求（幂等键 {client_order_id} 已提交），已跳过"
+        return
+
+    # 4. Check if there's an opposite position - close it and cancel its stale TP/SL first
+    norm_symbol = _normalize_symbol(symbol)
+    for p in all_positions:
+        if _normalize_symbol(p.get("symbol", "")) == norm_symbol:
+            p_side = _normalize_side(p.get("side", ""))
+            p_contracts = abs(_to_float(p.get("contracts", 0)))
+            if p_contracts > 0 and p_side != side:
+                logger.info(f"Closing opposite position: {symbol} {p_side} {p_contracts}")
+                close_cid = make_client_order_id("jxC", strategy.id, symbol, p_side)
+                close_order = close_position(symbol, p_side, p_contracts, client_order_id=close_cid)
+                cancel_position_tpsl(symbol, p_side)
+                close_order_dict = _as_dict(close_order)
+                trade = Trade(
+                    strategy_id=strategy.id,
+                    symbol=symbol,
+                    side=p_side,
+                    action="close",
+                    price=current_price,
+                    quantity=p_contracts,
+                    order_id=close_order_dict.get("id", ""),
+                    client_order_id=close_cid,
+                    pnl=None,
+                    status="submitted",
+                    fee=_fee_cost(close_order_dict),
+                )
+                db.add(trade)
+
+    # 5. Calculate remaining contract capacity (prefer strict contracts.py when OKX metadata is available)
+    position_usdt = _to_float(getattr(strategy, 'position_usdt', None) or 0)
+    if position_usdt <= 0:
+        position_usdt = equity * (strategy.max_position_pct / 100) * max(strategy.leverage, 1)
+
+    held_contracts = 0.0
+    for p in all_positions:
+        if _normalize_symbol(p.get("symbol", "")) == norm_symbol and _normalize_side(p.get("side", "")) == side:
+            held_contracts += abs(_to_float(p.get("contracts", 0)))
+
+    pending_contracts = 0.0
+    for o in fetch_open_orders(symbol):
+        o_side = _normalize_side(o.get("side", ""))
+        if o_side == side:
+            pending_contracts += abs(_to_float(o.get("remaining") or o.get("amount"), 0.0))
+
+    market_meta = None
+    try:
+        market_meta = get_exchange().market(symbol)
+    except Exception:
+        market_meta = None
+
+    strict_qty, strict_contract = size_order_with_contract(
+        market_meta, position_usdt, current_price, held_contracts, pending_contracts
+    )
+    if strict_contract is not None and strict_qty is not None:
+        if strict_qty <= 0:
+            log.error_message = (
+                f"剩余可开额度不足（预算 {position_usdt:.2f}U，已有持仓 {held_contracts} 张，"
+                f"挂单 {pending_contracts} 张，最小下单 {strict_contract.minimum} 张）"
+            )
+            return
+        quantity = float(strict_qty)
+    else:
+        _, _, contract_size = _get_market_specs(symbol)
+        existing_pos_notional = (held_contracts + pending_contracts) * current_price * contract_size
+        remaining_notional = position_usdt - existing_pos_notional
+        if remaining_notional <= 0:
+            log.error_message = f"已达到最大名义仓位限制 ({position_usdt:.2f} USDT)"
+            return
+
+        trade_notional = min(remaining_notional, position_usdt)
+        trade_margin = trade_notional / max(strategy.leverage, 1)
+        denom = current_price * contract_size
+        if denom <= 0:
+            log.error_message = f"合约参数无效: price={current_price}, contract_size={contract_size}"
+            return
+
+        raw_quantity = trade_notional / denom
+        quantity, min_amount, precision = _normalize_order_amount(symbol, raw_quantity)
+
+        if quantity <= 0:
+            log.error_message = "计算开仓数量为0"
+            return
+
+        if min_amount > 0 and quantity < min_amount:
+            min_notional = min_amount * current_price * contract_size
+            log.error_message = (
+                f"下单数量过小: 名义金额={trade_notional:.2f}U, 预估保证金={trade_margin:.2f}U, "
+                f"计算张数={quantity}, 最小张数={min_amount}, 合约面值={contract_size}, "
+                f"最小名义约={min_notional:.2f}U, 精度={precision}; "
+                f"请提高开仓名义金额或更换价格更低/面值更小的交易对"
+            )
+            return
+
     logger.info(f"Using AI-determined TP={tp_price} SL={sl_price} for {symbol}")
 
-    # Place order (only reaches here if TP/SL validation passed)
-    order = place_order(symbol, side, quantity, strategy.leverage)
+    # 6. Place order with client_order_id (dispatch non-OKX via unified venues adapter)
+    venue = (getattr(strategy, "exchange", None) or "okx").strip().lower()
+    if venue == "okx":
+        order = place_order(symbol, side, quantity, strategy.leverage, client_order_id=client_order_id)
+    else:
+        from app.venues import place_order_venue
+        order = place_order_venue(venue, symbol, side, quantity, strategy.leverage, client_order_id=client_order_id)
     order_dict = _as_dict(order)
     log.order_placed = True
     log.order_id = order_dict.get("id", "")
 
-    # Place TP/SL orders
-    tpsl = place_tp_sl(symbol, side, quantity, tp_price, sl_price)
+    # 7. Place TP/SL orders
+    if venue == "okx":
+        tpsl = place_tp_sl(symbol, side, quantity, tp_price, sl_price)
+    else:
+        from app.venues import place_tp_sl_venue
+        tpsl = place_tp_sl_venue(venue, symbol, side, quantity, tp_price, sl_price)
     tpsl_dict = _as_dict(tpsl)
     protection_ok = bool(tpsl_dict.get("tp_order_id") and tpsl_dict.get("sl_order_id"))
     if not protection_ok:
         log.error_message = "已提交开仓订单，但止盈或止损保护单未确认成功，请立即在交易所检查"
         from app.runtime_status import record
         record('protection:' + symbol, False, log.error_message)
-
 
     # Record trade
     trade = Trade(
@@ -799,6 +943,7 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
         price=current_price,
         quantity=quantity,
         order_id=order_dict.get("id", ""),
+        client_order_id=client_order_id,
         tp_price=tp_price,
         sl_price=sl_price,
         tp_order_id=tpsl_dict.get("tp_order_id", ""),
@@ -865,7 +1010,16 @@ def _execute_close(db, strategy: Strategy, symbol: str, side: str,
         return
 
     amount = _pos_amount(target_pos)
-    order = close_position(symbol, side, amount)
+    close_cid = make_client_order_id("jxC", strategy.id, symbol, side)
+    venue = (getattr(strategy, "exchange", None) or "okx").strip().lower()
+    if venue == "okx":
+        order = close_position(symbol, side, amount, client_order_id=close_cid)
+        # 平仓后同步清理该仓位残留的止盈止损条件单
+        cancel_position_tpsl(symbol, side)
+    else:
+        from app.venues import cancel_position_tpsl_venue, close_position_venue
+        order = close_position_venue(venue, symbol, side, amount, client_order_id=close_cid)
+        cancel_position_tpsl_venue(venue, symbol, side)
     order_dict = _as_dict(order)
     log.order_placed = True
     log.order_id = order_dict.get("id", "")
@@ -880,6 +1034,7 @@ def _execute_close(db, strategy: Strategy, symbol: str, side: str,
         price=close_price,
         quantity=amount,
         order_id=order_dict.get("id", ""),
+        client_order_id=close_cid,
         pnl=None,
         status="submitted",
         fee=_fee_cost(order_dict),

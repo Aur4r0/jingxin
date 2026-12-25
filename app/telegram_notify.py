@@ -100,3 +100,24 @@ def test_notification(token: str, chat_id: str, proxy: str = "") -> tuple[bool, 
             return False, f"发送失败: {desc}"
     except Exception as e:
         return False, "请求异常：请检查 Telegram 网络、代理和机器人配置"
+
+
+def send_alert_notification(title: str, message: str, strategy_name: str = "") -> None:
+    """Send a risk/circuit-breaker alert via Telegram bot. Silently skips if not configured."""
+    cfg = _load_tg_config()
+    token = cfg.get("token", "")
+    chat_id = cfg.get("chat_id", "")
+    if not token or not chat_id:
+        return
+
+    header = f"⚠️ <b>{escape(title or '风控告警')}</b>\n"
+    body = f"<b>策略：</b>{escape(strategy_name)}\n" if strategy_name else ""
+    text = f"{header}━━━━━━━━━━━━━━━━\n{body}{escape(message or '-')}"
+    url = _TELEGRAM_SEND_URL.format(token=token)
+    proxy = cfg.get("proxy", "")
+    proxies = {"all://": proxy} if proxy else None
+    try:
+        with httpx.Client(proxies=proxies, timeout=10) as client:
+            client.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"})
+    except Exception:
+        logger.warning("Telegram 告警通知发送异常")

@@ -343,6 +343,11 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
     cv.binance_sim_api_key_set = bool(cfg.binance_sim_api_key_enc)
     cv.binance_sim_secret_key_set = bool(cfg.binance_sim_secret_key_enc)
     cv.binance_proxy = cfg.binance_proxy or ""
+    cv.bybit_live_api_key_set = bool(getattr(cfg, "bybit_live_api_key_enc", ""))
+    cv.bybit_live_secret_key_set = bool(getattr(cfg, "bybit_live_secret_key_enc", ""))
+    cv.bybit_sim_api_key_set = bool(getattr(cfg, "bybit_sim_api_key_enc", ""))
+    cv.bybit_sim_secret_key_set = bool(getattr(cfg, "bybit_sim_secret_key_enc", ""))
+    cv.bybit_proxy = getattr(cfg, "bybit_proxy", "") or ""
     cv.okx_simulated = cfg.okx_simulated
     cv.okx_proxy = cfg.okx_proxy or ""
     cv.tg_bot_token_set = bool(cfg.tg_bot_token_enc)
@@ -365,6 +370,46 @@ def prompt_templates_page(request: Request):
     return templates.TemplateResponse("prompt_templates.html", {
         "request": request,
         "active_page": "prompt_templates",
+    })
+
+
+@router.get("/research")
+def research_page(request: Request):
+    return templates.TemplateResponse("backtest.html", {
+        "request": request,
+        "active_page": "backtest",
+    })
+
+
+@router.get("/strategy-docs")
+def strategy_docs_page(request: Request):
+    return templates.TemplateResponse("strategy_docs.html", {
+        "request": request,
+        "active_page": "strategy_docs",
+    })
+
+
+@router.get("/backtest")
+def backtest_page(request: Request):
+    return templates.TemplateResponse("backtest.html", {
+        "request": request,
+        "active_page": "backtest",
+    })
+
+
+@router.get("/report")
+def report_page(request: Request):
+    return templates.TemplateResponse("report.html", {
+        "request": request,
+        "active_page": "report",
+    })
+
+
+@router.get("/risk")
+def risk_page(request: Request):
+    return templates.TemplateResponse("risk.html", {
+        "request": request,
+        "active_page": "risk",
     })
 
 

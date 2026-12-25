@@ -14,7 +14,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from app.config import settings
 from app.models import init_db
 from app.engine import start_scheduler, stop_scheduler
-from app.routers import strategies, trading, system, pages, prompt_templates
+from app.routers import strategies, trading, system, pages, prompt_templates, strategy_docs, research, risk
 
 # Logging
 logging.basicConfig(
@@ -126,6 +126,9 @@ templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 # API routes
 app.include_router(strategies.router)
+app.include_router(strategy_docs.router)
+app.include_router(research.router)
+app.include_router(risk.router)
 app.include_router(trading.router)
 app.include_router(system.router)
 app.include_router(prompt_templates.router)

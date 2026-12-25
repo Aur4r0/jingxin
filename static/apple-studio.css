@@ -1,0 +1,698 @@
+/* 静心 · 温润 Apple 个人工作台主题层
+ * 吸收 Apple 的字体秩序、克制留白、发丝线、毛玻璃顶栏与单一 Action Blue 交互色；
+ * 去商城化：采用温润浅米灰（日间）与 macOS 深炭灰（夜间），保持个人交易台的宁静密度。
+ */
+
+:root,
+html[data-theme="dark"] {
+  --bg-0: #1c1c1e;
+  --bg-1: #1c1c1e;
+  --bg-2: #252527;
+  --surface: #252527;
+  --surface-2: #2c2c2e;
+  --surface-solid: #252527;
+  --surface-glass: rgba(28, 28, 30, 0.80);
+  --text-0: #f2f2f4;
+  --text-1: #d6d6da;
+  --text-2: #98989f;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --accent: #2997ff;
+  --accent-focus: #40a3ff;
+  --accent-2: #2997ff;
+  --on-accent: #ffffff;
+  --success: #4cc38a;
+  --danger: #f16d7e;
+  --warning: #e2a94c;
+  --chart-grid: rgba(255, 255, 255, 0.08);
+  --chart-line: #2997ff;
+  --radius-card: 16px;
+  --radius-control: 10px;
+  --radius-pill: 9999px;
+  --font-display: "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-text: "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --bg-0: #f5f5f3;
+  --bg-1: #f5f5f3;
+  --bg-2: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #efefeb;
+  --surface-solid: #ffffff;
+  --surface-glass: rgba(245, 245, 243, 0.82);
+  --text-0: #1d1d1f;
+  --text-1: #333336;
+  --text-2: #6e6e73;
+  --border: rgba(29, 29, 31, 0.08);
+  --border-strong: rgba(29, 29, 31, 0.15);
+  --accent: #0066cc;
+  --accent-focus: #0071e3;
+  --accent-2: #0066cc;
+  --on-accent: #ffffff;
+  --success: #1f8a5b;
+  --danger: #c93b4b;
+  --warning: #b26b14;
+  --chart-grid: rgba(29, 29, 31, 0.08);
+  --chart-line: #0066cc;
+  color-scheme: light;
+}
+
+body {
+  background: var(--bg-0);
+  color: var(--text-1);
+  font-family: var(--font-text);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1, h2, h3, .jx h1, .tdb h1, .overview-heading h1 {
+  font-family: var(--font-display);
+  color: var(--text-0);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.jx h2, .tdb h2, .overview-panel h2 {
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+
+/* 侧栏：温润工作室导航 */
+.pp-sidebar {
+  width: 204px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 26px 14px 20px;
+}
+
+.pp-workspace {
+  margin-left: 204px;
+}
+
+.pp-brand {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-0);
+  padding: 4px 12px;
+  margin-bottom: 26px;
+}
+
+.pp-brand span {
+  color: var(--accent);
+}
+
+.pp-sidebar nav {
+  gap: 4px;
+}
+
+.pp-navlink {
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 400;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.pp-navlink:hover {
+  background: var(--surface-2);
+  color: var(--text-0);
+}
+
+.pp-navlink.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.pp-sidebar-footer {
+  border-top: 1px solid var(--border);
+  padding: 14px 12px 4px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.65;
+}
+
+/* 毛玻璃顶栏 */
+.pp-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 90;
+  height: 56px;
+  padding: 0 32px;
+  background: var(--surface-glass);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--border);
+}
+
+.pp-environment {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 5px 13px;
+}
+
+.pp-environment::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  flex-shrink: 0;
+}
+
+.pp-environment.pp-live {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+
+.pp-environment.pp-live::before {
+  background: var(--danger);
+}
+
+/* Apple HIG 流体弹簧分段切换器（模拟盘 / 实盘） */
+.pp-env-segmented {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  padding: 3px;
+  min-width: 158px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text-0) 7%, transparent);
+  border: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pp-env-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.10), 0 1px 1px rgba(0, 0, 0, 0.04);
+  z-index: 1;
+  will-change: transform;
+  transition:
+    transform 0.38s cubic-bezier(0.32, 1.24, 0.48, 1),
+    background-color 0.25s ease,
+    box-shadow 0.25s ease;
+}
+
+html[data-theme="dark"] .pp-env-thumb {
+  background: #36363a;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+}
+
+.pp-env-segmented[data-mode="sim"] .pp-env-thumb {
+  transform: translate3d(0, 0, 0);
+}
+
+.pp-env-segmented[data-mode="live"] .pp-env-thumb {
+  transform: translate3d(100%, 0, 0);
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+}
+
+html[data-theme="dark"] .pp-env-segmented[data-mode="live"] .pp-env-thumb {
+  background: color-mix(in srgb, var(--danger) 24%, #2c2c2e);
+}
+
+.pp-env-option {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-2);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: color 0.2s ease, transform 0.12s ease;
+}
+
+.pp-env-option:hover {
+  color: var(--text-0);
+}
+
+.pp-env-option:active {
+  transform: scale(0.95);
+}
+
+.pp-env-option[aria-checked="true"] {
+  color: var(--text-0);
+  font-weight: 600;
+}
+
+.pp-env-segmented[data-mode="live"] #envOptLive[aria-checked="true"] {
+  color: var(--danger);
+}
+
+.pp-env-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  transition: opacity 0.2s ease, transform 0.25s cubic-bezier(0.32, 1.24, 0.48, 1);
+  opacity: 0.4;
+  transform: scale(0.85);
+}
+
+.pp-dot-sim {
+  background: var(--success);
+}
+
+.pp-dot-live {
+  background: var(--danger);
+}
+
+.pp-env-option[aria-checked="true"] .pp-env-dot {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.pp-env-hint {
+  font-size: 12px;
+  color: var(--text-2);
+  transition: color 0.2s ease;
+}
+
+.pp-env-hint.pp-live {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+/* 实盘态顶栏极细微警示发丝线 */
+html[data-env="live"] .pp-topbar {
+  border-bottom-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+}
+
+/* 无白屏平滑内容过渡 */
+.pp-content {
+  transition: opacity 0.16s ease;
+}
+
+.pp-content.pp-content-fading {
+  opacity: 0.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pp-env-thumb,
+  .pp-env-option,
+  .pp-env-dot,
+  .pp-content {
+    transition: none !important;
+  }
+}
+
+.pp-content {
+  padding: 26px 32px 56px;
+  max-width: 1360px;
+}
+
+/* 卡片与容器：克制的 16px 圆角、发丝线、零杂阴影 */
+.card,
+.jx-panel,
+.jx-metrics,
+.jx-filter,
+.overview-stats,
+.tdb-metrics,
+.tdb-chart-panel,
+.tdb-details,
+.tdb-filters {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: none;
+}
+
+.jx-info-grid,
+.tdb-fill-info,
+.strategy-mode,
+.strategy-details,
+.jx-log-body pre {
+  border-radius: 12px;
+}
+
+.jx-metric-focus,
+.tdb-primary {
+  background: var(--surface-2);
+}
+
+.jx-metrics article > div,
+.tdb-metric > div,
+.overview-value {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
+}
+
+.jx {
+  --jx-profit: var(--success);
+  --jx-loss: var(--danger);
+}
+
+.tdb {
+  --tdb-profit: var(--success);
+  --tdb-loss: var(--danger);
+}
+
+/* 按钮体系：主操作胶囊 + 轻按压微交互 */
+.btn {
+  border-radius: var(--radius-pill);
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  transition: transform 0.12s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.btn-primary,
+.btn-info {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  padding-inline: 16px;
+}
+
+.btn-primary:hover,
+.btn-info:hover {
+  background: var(--accent-focus);
+  border-color: var(--accent-focus);
+  color: var(--on-accent);
+}
+
+.btn-outline-primary {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: transparent;
+}
+
+.btn-outline-primary:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn-outline-secondary {
+  color: var(--text-1);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+
+.btn-outline-secondary:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+
+.btn-sm {
+  padding: 5px 13px;
+  font-size: 12.5px;
+}
+
+.btn:focus-visible,
+.form-control:focus-visible,
+.form-select:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+/* 表单与筛选胶囊 */
+.form-control,
+.form-select {
+  background: var(--bg-0);
+  color: var(--text-0);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.form-control:focus,
+.form-select:focus {
+  background: var(--surface);
+  color: var(--text-0);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.tdb-periods span {
+  border-radius: var(--radius-pill);
+  padding: 6px 13px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tdb-periods input:checked + span {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  font-weight: 600;
+}
+
+.jx-status {
+  border-radius: var(--radius-pill);
+  padding: 3px 10px;
+  font-weight: 600;
+}
+
+.pp-section-tabs {
+  gap: 22px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pp-section-tabs a {
+  padding-bottom: 10px;
+  font-size: 13.5px;
+}
+
+.pp-section-tabs a[aria-current="page"] {
+  font-weight: 600;
+}
+
+/* 主题切换圆钮 */
+#themeToggleBtn {
+  border-radius: 50%;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-1);
+}
+
+#themeToggleBtn:hover {
+  background: var(--surface-2);
+  color: var(--text-0);
+}
+
+/* 登录页同步温润 Apple 质感 */
+.login-panel {
+  border-radius: 18px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--surface) !important;
+}
+
+.login-panel input {
+  border-radius: 10px !important;
+}
+
+.login-panel .submit {
+  border-radius: var(--radius-pill) !important;
+  background: var(--accent) !important;
+  color: var(--on-accent) !important;
+  padding: 12px 20px !important;
+}
+
+.login-panel .submit:active {
+  transform: scale(0.98);
+}
+
+/* 柔和的 Apple 内联状态提示条（替代生硬的粗黄框） */
+.monitor-error,
+.pp-runtime-banner {
+  margin-bottom: 18px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warning) 22%, transparent);
+  color: var(--text-1);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.monitor-error {
+  padding: 10px 14px;
+}
+
+.pp-runtime-banner {
+  padding: 0;
+  overflow: hidden;
+}
+
+.pp-rt-simple {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+}
+
+.pp-rt-details > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  transition: background-color 0.15s ease;
+}
+
+.pp-rt-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.pp-rt-details > summary:hover {
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
+}
+
+.pp-rt-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 18%, transparent);
+}
+
+.pp-rt-summary {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-0);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pp-rt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.pp-rt-link {
+  color: var(--accent);
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  transition: background-color 0.15s ease;
+}
+
+.pp-rt-link:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.pp-rt-toggle {
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pp-rt-toggle::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  margin-bottom: 2px;
+  transition: transform 0.2s ease;
+}
+
+.pp-rt-details[open] .pp-rt-toggle::after {
+  transform: rotate(225deg);
+  margin-bottom: -2px;
+}
+
+.pp-rt-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 14px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--warning) 16%, transparent);
+  display: grid;
+  gap: 8px;
+}
+
+.pp-rt-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding-top: 6px;
+  font-size: 12px;
+}
+
+.pp-rt-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-0);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 1px 8px;
+}
+
+.pp-rt-msg {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+}
+
+.pp-rt-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 768px) {
+  .pp-sidebar {
+    width: 60px;
+    padding: 20px 8px;
+  }
+  .pp-workspace {
+    margin-left: 60px;
+  }
+  .pp-topbar {
+    padding: 0 16px;
+  }
+  .pp-content {
+    padding: 20px 16px 40px;
+  }
+}

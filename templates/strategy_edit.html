@@ -14,6 +14,15 @@
           <label class="form-label" for="field-name">策略名称 *</label>
           <input id="field-name" name="name" class="form-control" required value="{{ strategy.name if not is_new else '' }}">
         </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-exchange">执行交易所</label>
+          {% set ex = (strategy.exchange if not is_new and strategy.exchange else 'okx') %}
+          <select id="field-exchange" name="exchange" class="form-select">
+            <option value="okx" {{ 'selected' if ex == 'okx' else '' }}>OKX</option>
+            <option value="binance" {{ 'selected' if ex == 'binance' else '' }}>Binance</option>
+            <option value="bybit" {{ 'selected' if ex == 'bybit' else '' }}>Bybit</option>
+          </select>
+        </div>
 
 <div class="col-md-3"><label class="form-label">状态</label><p class="form-text mt-2">{{ '已启用' if not is_new and strategy.enabled else '已暂停' }}</p><input name="enabled" type="hidden" value="{{ 'true' if not is_new and strategy.enabled else '' }}"></div></div>
 <p class="form-text">创建后默认暂停，请到策略列表单独启用。编辑已有策略不会改变启停状态。</p>
@@ -112,11 +121,52 @@
       </div>
       </div><!-- /promptSection -->
 
-</section><section class="strategy-section"><h2>执行与高级设置</h2><div class="row g-3 mb-4"><div class="col-md-3">
+</section><section class="strategy-section"><h2>执行、风控与高级设置</h2><div class="row g-3 mb-4">
+        <div class="col-md-3">
           <label class="form-label" for="field-interval_minutes">运行周期 (分钟)</label>
           <input id="field-interval_minutes" name="interval_minutes" type="number" class="form-control" min="1" max="1440"
                  value="{{ strategy.interval_minutes if not is_new else 15 }}">
-        </div></div>      <details id="aiConfigSection" class="strategy-details" {{ 'open' if not is_new and (strategy.ai_provider or strategy.ai_model or strategy.ai_base_url or strategy.has_api_key) else '' }}><summary>独立 AI 配置 <span>留空字段使用全局配置；已保存的独立密钥留空保留</span></summary>
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-timeframe">K 线周期</label>
+          {% set tf = (strategy.timeframe if not is_new and strategy.timeframe else '15m') %}
+          <select id="field-timeframe" name="timeframe" class="form-select">
+            {% for opt in ['1m','3m','5m','15m','30m','1h','2h','4h','1d'] %}
+            <option value="{{ opt }}" {{ 'selected' if tf == opt else '' }}>{{ opt }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-min_confidence">最低置信度 (0=关闭)</label>
+          <input id="field-min_confidence" name="min_confidence" type="number" class="form-control" min="0" max="100"
+                 value="{{ strategy.min_confidence if not is_new and strategy.min_confidence is not none else 0 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-cooldown_minutes">冷却时间 (分钟，0=关闭)</label>
+          <input id="field-cooldown_minutes" name="cooldown_minutes" type="number" class="form-control" min="0" max="10080"
+                 value="{{ strategy.cooldown_minutes if not is_new and strategy.cooldown_minutes is not none else 0 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-max_open_positions">最大同时持仓数 (0=不限)</label>
+          <input id="field-max_open_positions" name="max_open_positions" type="number" class="form-control" min="0" max="50"
+                 value="{{ strategy.max_open_positions if not is_new and strategy.max_open_positions is not none else 0 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-max_daily_loss_pct">日亏损熔断 % (0=关闭)</label>
+          <input id="field-max_daily_loss_pct" name="max_daily_loss_pct" type="number" class="form-control" min="0" max="100" step="0.5"
+                 value="{{ strategy.max_daily_loss_pct if not is_new and strategy.max_daily_loss_pct is not none else 0 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-min_rr_ratio">最低盈亏比 (0=关闭)</label>
+          <input id="field-min_rr_ratio" name="min_rr_ratio" type="number" class="form-control" min="0" max="20" step="0.1"
+                 value="{{ strategy.min_rr_ratio if not is_new and strategy.min_rr_ratio is not none else 0 }}">
+        </div>
+        <div class="col-md-3">
+          <label class="form-label" for="field-max_consecutive_errors">连续异常熔断次数</label>
+          <input id="field-max_consecutive_errors" name="max_consecutive_errors" type="number" class="form-control" min="1" max="50"
+                 value="{{ strategy.max_consecutive_errors if not is_new and strategy.max_consecutive_errors else 5 }}">
+        </div>
+        </div>      <details id="aiConfigSection" class="strategy-details" {{ 'open' if not is_new and (strategy.ai_provider or strategy.ai_model or strategy.ai_base_url or strategy.has_api_key) else '' }}><summary>独立 AI 配置 <span>留空字段使用全局配置；已保存的独立密钥留空保留</span></summary>
 
       <div class="row g-3 mb-3">
         <div class="col-md-3">
@@ -309,9 +359,10 @@ async function testScan(btn) {
     if (data.length === 0) {
       resultDiv.innerHTML = '<div class="alert alert-warning py-2">未找到符合条件的涨幅币种</div>';
     } else {
-      let html = '<table class="table table-sm table-bordered mb-0"><thead><tr><th>交易对</th><th>价格</th><th>涨幅</th><th>24h成交额(USDT)</th></tr></thead><tbody>';
+      let html = '<table class="table table-sm table-bordered mb-0"><thead><tr><th>交易对</th><th>价格</th><th>24h涨幅</th><th>24h成交额(USDT)</th></tr></thead><tbody>';
       data.forEach(g => {
-        html += `<tr><td>${escapeHtml(g.symbol)}</td><td>${g.price}</td><td class="text-danger fw-bold">+${g.change_pct_1h}%</td><td>${Number(g.volume_24h).toLocaleString()}</td></tr>`;
+        const pct = g.change_pct_24h ?? g.change_pct_1h ?? 0;
+        html += `<tr><td>${escapeHtml(g.symbol)}</td><td>${escapeHtml(g.price)}</td><td class="text-danger fw-bold">+${escapeHtml(pct)}%</td><td>${escapeHtml(Number(g.volume_24h).toLocaleString())}</td></tr>`;
       });
       html += '</tbody></table>';
       resultDiv.innerHTML = html;
@@ -365,6 +416,7 @@ async function saveStrategy(e) {
   const payload = {
     name: fd.get('name'),
     enabled: !!fd.get('enabled'),
+    exchange: fd.get('exchange') || 'okx',
     ai_provider: fd.get('ai_provider'),
     ai_api_key: fd.get('ai_api_key'),
     ai_base_url: fd.get('ai_base_url'),
@@ -372,8 +424,15 @@ async function saveStrategy(e) {
     prompt_template: fd.get('prompt_template'),
     symbols: getSymbols(),
     interval_minutes: parseInt(fd.get('interval_minutes')) || 15,
+    timeframe: fd.get('timeframe') || '15m',
     position_usdt: parseFloat(fd.get('position_usdt')) || 100,
     leverage: parseInt(fd.get('leverage')) || 3,
+    min_confidence: parseInt(fd.get('min_confidence')) || 0,
+    cooldown_minutes: parseInt(fd.get('cooldown_minutes')) || 0,
+    max_open_positions: parseInt(fd.get('max_open_positions')) || 0,
+    max_daily_loss_pct: parseFloat(fd.get('max_daily_loss_pct')) || 0.0,
+    min_rr_ratio: parseFloat(fd.get('min_rr_ratio')) || 0.0,
+    max_consecutive_errors: parseInt(fd.get('max_consecutive_errors')) || 5,
     scan_enabled: document.getElementById('scanEnabled').checked,
     scan_top_n: parseInt(fd.get('scan_top_n')) || 5,
     scan_min_change_pct: parseFloat(fd.get('scan_min_change_pct')) || 3.0,

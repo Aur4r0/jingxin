@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% from "components/workspace.html" import heading %}
+{% block title %}策略文档库 - 静心{% endblock %}
+{% block content %}
+<nav class="pp-section-tabs" aria-label="策略">
+  <a href="/strategies">交易策略</a>
+  <a href="/strategy-docs" aria-current="page">策略文档库</a>
+  <a href="/backtest">策略回测</a>
+  <a href="/prompt-templates">提示词模板</a>
+</nav>
+
+{% call heading('策略文档库', '以 strategies/*.md 管理策略蓝图；保存不会自动开单，导入后默认暂停', '策略 / 文档') %}
+  <button type="button" class="btn btn-sm btn-outline-secondary" onclick="loadDocList()">刷新</button>
+  <button type="button" class="btn btn-sm btn-primary" onclick="newDoc()">新建文档</button>
+{% endcall %}
+
+<div id="docGlobalError" class="jx-inline-feedback negative" role="alert"></div>
+
+<div class="row g-4">
+  <!-- 左侧：文档列表 -->
+  <div class="col-lg-4">
+    <section class="jx-panel h-100">
+      <div class="jx-section-head">
+        <h2>文档列表</h2>
+        <span id="docListCount">读取中…</span>
+      </div>
+      <div id="docList" class="d-grid gap-2"></div>
+    </section>
+  </div>
+
+  <!-- 右侧：在线编辑器 -->
+  <div class="col-lg-8">
+    <section class="jx-panel">
+      <div class="jx-section-head">
+        <h2 id="editorHeading">编辑策略文档</h2>
+        <div class="jx-actions">
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="rawDocBtn" onclick="toggleRawPreview()">查看 YAML 原文</button>
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="importDocBtn" onclick="importCurrentDoc()">导入为停用策略</button>
+          <button type="button" class="btn btn-sm btn-outline-danger" id="deleteDocBtn" onclick="deleteCurrentDoc()">删除</button>
+          <button type="button" class="btn btn-sm btn-primary" id="saveDocBtn" onclick="saveCurrentDoc()">保存文档</button>
+        </div>
+      </div>
+
+      <div id="docSaveError" class="jx-inline-feedback negative" role="alert"></div>
+      <div id="rawPreviewWrap" class="mb-3" style="display:none;">
+        <pre id="rawPreviewPre" class="p-3 rounded-3" style="background:var(--surface-2);max-height:320px;overflow:auto;font-size:12px;"></pre>
+      </div>
+
+      <form id="docForm" onsubmit="event.preventDefault(); saveCurrentDoc();">
+        <div class="row g-3 mb-3">
+          <div class="col-md-4">
+            <label class="form-label">文档标识 (slug) *</label>
+            <input class="form-control" name="slug" id="docSlug" placeholder="如 scalping-v2" pattern="[a-z0-9][a-z0-9_-]{0,63}" required>
+          </div>
+          <div class="col-md-5">
+            <label class="form-label">策略名称 *</label>
+            <input class="form-control" name="name" id="docName" required>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">目标交易所</label>
+            <select class="form-select" name="exchange" id="docExchange">
+              <option value="okx">OKX</option>
+              <option value="binance">Binance</option>
+              <option value="bybit">Bybit</option>
+            </select>
+          </div>
+          <div class="col-12">
+            <label class="form-label">简介说明</label>
+            <input class="form-control" name="description" id="docDesc" placeholder="一句话说明适用行情与核心逻辑">
+          </div>
+        </div>
+
+        <div class="row g-3 mb-3">
+          <div class="col-md-3">
+            <label class="form-label">决策模式</label>
+            <select class="form-select" name="mode" id="docMode">
+              <option value="ai">AI 决策</option>
+              <option value="rules">纯规则</option>
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">运行间隔 (分)</label>
+            <input class="form-control" type="number" name="interval_minutes" id="docInterval" min="1" max="1440" value="15">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">K 线周期</label>
+            <select class="form-select" name="timeframe" id="docTimeframe">
+              <option value="1m">1m</option>
+              <option value="3m">3m</option>
+              <option value="5m">5m</option>
+              <option value="15m" selected>15m</option>
+              <option value="30m">30m</option>
+              <option value="1h">1h</option>
+              <option value="2h">2h</option>
+              <option value="4h">4h</option>
+              <option value="1d">1d</option>
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">文档版本</label>
+            <input class="form-control" type="number" name="version" id="docVersion" min="1" value="1">
+          </div>
+          <div class="col-12">
+            <label class="form-label">固定交易对（逗号分隔，如 BTC-USDT-SWAP, ETH-USDT-SWAP）</label>
+            <input class="form-control" name="symbols" id="docSymbols" placeholder="BTC-USDT-SWAP, ETH-USDT-SWAP">
+          </div>
+        </div>
+
+        <details class="strategy-details mb-3" open>
+          <summary>风控与仓位参数 <span>导入策略时会同步到执行引擎</span></summary>
+          <div class="row g-3 mt-1">
+            <div class="col-md-4">
+              <label class="form-label">单笔名义仓位 (USDT)</label>
+              <input class="form-control" type="number" name="position_usdt" id="docPosUsdt" min="1" step="10" value="100">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label">杠杆 (1–20x)</label>
+              <input class="form-control" type="number" name="leverage" id="docLeverage" min="1" max="20" value="3">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label">最低置信度 (0–100)</label>
+              <input class="form-control" type="number" name="min_confidence" id="docMinConf" min="0" max="100" value="0">
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">最大持仓数</label>
+              <input class="form-control" type="number" name="max_open_positions" id="docMaxPos" min="0" max="50" value="0">
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">冷却时间 (分)</label>
+              <input class="form-control" type="number" name="cooldown_minutes" id="docCooldown" min="0" value="0">
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">日亏损熔断 %</label>
+              <input class="form-control" type="number" name="daily_loss_limit_pct" id="docDailyLoss" min="0" max="100" step="0.5" value="0">
+            </div>
+            <div class="col-md-3">
+              <label class="form-label">最低盈亏比</label>
+              <input class="form-control" type="number" name="min_rr_ratio" id="docMinRr" min="0" max="20" step="0.1" value="0">
+            </div>
+          </div>
+        </details>
+
+        <details class="strategy-details mb-3">
+          <summary>24h 涨幅榜自动扫描 <span>开启后自动筛选高流动性山寨币</span></summary>
+          <div class="row g-3 mt-1">
+            <div class="col-12">
+              <div class="form-check form-switch">
+                <input class="form-check-input" type="checkbox" id="docScanEnabled">
+                <label class="form-check-label" for="docScanEnabled">启用 24h 涨幅榜扫描</label>
+              </div>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label">扫描 Top N</label>
+              <input class="form-control" type="number" id="docScanTopN" min="1" max="50" value="5">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label">最低涨幅 %</label>
+              <input class="form-control" type="number" id="docScanMinChg" min="0" step="0.5" value="3">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label">最低 24h 成交额 (U)</label>
+              <input class="form-control" type="number" id="docScanMinVol" min="0" step="50000" value="500000">
+            </div>
+          </div>
+        </details>
+
+        <div class="mb-2">
+          <label class="form-label">提示词正文（Markdown）</label>
+          <textarea class="form-control" id="docPrompt" rows="13" style="font-family:monospace;font-size:13px;line-height:1.7;" placeholder="输入策略提示词正文（纯规则模式可留空）"></textarea>
+        </div>
+      </form>
+    </section>
+  </div>
+</div>
+
+<!-- GitHub 增量同步面板 -->
+<section class="jx-panel mt-4">
+  <div class="jx-section-head">
+    <h2>从 GitHub 同步策略文档 <small>只新增本地不存在的文档，绝不覆盖本地修改，也不会自动启用</small></h2>
+  </div>
+  <div class="row g-3 align-items-end">
+    <div class="col-md-5">
+      <label class="form-label">GitHub 仓库 (owner/repo)</label>
+      <input class="form-control" id="ghRepo" value="GhostWolfLab/PointPivot" placeholder="owner/repo">
+    </div>
+    <div class="col-md-3">
+      <label class="form-label">分支</label>
+      <input class="form-control" id="ghBranch" value="main">
+    </div>
+    <div class="col-md-4 d-flex gap-2">
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="ghCheckBtn" onclick="checkGithubDocs()">检查新增</button>
+      <button type="button" class="btn btn-sm btn-primary" id="ghApplyBtn" onclick="applyGithubDocs()">拉取新增文档</button>
+    </div>
+  </div>
+  <div id="ghFeedback" class="jx-caption mt-2"></div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/strategy_docs.js?v=20261225-1"></script>
+{% endblock %}

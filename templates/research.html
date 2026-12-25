@@ -1,0 +1,204 @@
+{% extends "base.html" %}
+{% from "components/workspace.html" import heading %}
+{% block title %}策略文档与回测 - 静心{% endblock %}
+{% block content %}
+<nav class="pp-section-tabs" aria-label="页面分类">
+  <a href="/strategies">交易策略</a>
+  <a href="/prompt-templates">提示词模板</a>
+  <a href="/research" aria-current="page">策略文档与回测</a>
+</nav>
+
+{% call heading('策略文档与回测', '以 Markdown 文档管理策略蓝图，并结合离线回测与真实成交账本复盘', '策略 / 研究') %}
+  <button type="button" class="btn btn-sm btn-outline-secondary" onclick="loadDocs(); loadReport();">刷新数据</button>
+{% endcall %}
+
+<!-- 1. 策略文档库 -->
+<section class="jx-panel">
+  <div class="jx-section-head">
+    <h2>策略文档库 <small>strategies/*.md · 导入后默认暂停，绝不自动下单</small></h2>
+    <span id="docsCount">读取中…</span>
+  </div>
+  <div id="docsError" class="jx-inline-feedback negative" role="alert"></div>
+  <div id="docsGrid" class="row g-3"></div>
+</section>
+
+<!-- 2. 离线规则回测 -->
+<section class="jx-panel">
+  <div class="jx-section-head">
+    <h2>离线规则回测 <small>使用公共历史 K 线 · 收盘决策、次根开盘成交、同 K 线先止损</small></h2>
+  </div>
+  <form id="backtestForm" class="row g-3 align-items-end" onsubmit="runBacktest(event)">
+    <div class="col-md-3">
+      <label class="form-label">交易对</label>
+      <input class="form-control" name="symbol" value="BTC-USDT-SWAP" required>
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">周期</label>
+      <select class="form-select" name="timeframe">
+        <option value="5m">5m</option>
+        <option value="15m" selected>15m</option>
+        <option value="30m">30m</option>
+        <option value="1h">1h</option>
+        <option value="4h">4h</option>
+      </select>
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">K 线根数</label>
+      <input class="form-control" type="number" name="limit" value="300" min="60" max="1000">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">单笔名义(U)</label>
+      <input class="form-control" type="number" name="position_usdt" value="100" min="1" step="10">
+    </div>
+    <div class="col-md-1">
+      <label class="form-label">杠杆</label>
+      <input class="form-control" type="number" name="leverage" value="3" min="1" max="20">
+    </div>
+    <div class="col-md-2">
+      <label class="form-label">最低盈亏比</label>
+      <input class="form-control" type="number" name="min_rr_ratio" value="1.2" min="0" max="20" step="0.1">
+    </div>
+    <div class="col-12 d-flex justify-content-end">
+      <button type="submit" class="btn btn-sm btn-primary" id="runBacktestBtn">运行离线回测</button>
+    </div>
+  </form>
+  <div id="backtestError" class="jx-inline-feedback negative mt-3" role="alert"></div>
+  <div id="backtestResult" class="mt-4" style="display:none;"></div>
+</section>
+
+<!-- 3. 真实成交账本复盘 -->
+<section class="jx-panel">
+  <div class="jx-section-head">
+    <h2>账本复盘摘要 <small>严格基于已同步成交记录（十进制精确计算）</small></h2>
+    <div class="d-flex align-items-center gap-2">
+      <select id="reportDays" class="form-select form-select-sm" style="width:auto;" onchange="loadReport()">
+        <option value="7">近 7 天</option>
+        <option value="30" selected>近 30 天</option>
+        <option value="90">近 90 天</option>
+      </select>
+    </div>
+  </div>
+  <div id="reportSummary">
+    <div class="jx-empty"><strong>正在读取账本摘要…</strong></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadDocs() {
+  const grid = document.getElementById('docsGrid');
+  const errEl = document.getElementById('docsError');
+  const countEl = document.getElementById('docsCount');
+  errEl.textContent = '';
+  try {
+    const data = await api('GET', '/strategy-docs');
+    const docs = data.docs || [];
+    countEl.textContent = `共 ${docs.length} 份文档`;
+    if (!docs.length) {
+      grid.innerHTML = '<div class="col-12"><div class="jx-empty"><strong>暂无策略文档</strong><p>可在 strategies/ 目录放置 Markdown 策略蓝图。</p></div></div>';
+      return;
+    }
+    grid.innerHTML = docs.map(d => `
+      <div class="col-md-6">
+        <article class="card h-100 p-3">
+          <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+            <div>
+              <h3 class="h6 mb-1">${escapeHtml(d.name)}</h3>
+              <span class="jx-muted" style="font-size:12px;">${escapeHtml(d.slug)}.md · ${escapeHtml(d.exchange.toUpperCase())} · ${escapeHtml(d.schedule.timeframe)} / ${escapeHtml(d.schedule.interval_minutes)}m</span>
+            </div>
+            <span class="jx-status">${escapeHtml(d.engine.mode === 'rules' ? '纯规则' : 'AI 决策')}</span>
+          </div>
+          <p class="jx-caption mt-0 mb-3">${escapeHtml(d.description || '无描述')}</p>
+          <div class="d-flex flex-wrap gap-2 mb-3" style="font-size:12px;">
+            <span class="jx-status">仓位 ${escapeHtml(d.risk.position_usdt)}U · ${escapeHtml(d.risk.leverage)}x</span>
+            ${d.risk.min_confidence ? `<span class="jx-status">置信度 ≥ ${escapeHtml(d.risk.min_confidence)}</span>` : ''}
+            ${d.risk.min_rr_ratio ? `<span class="jx-status">盈亏比 ≥ ${escapeHtml(d.risk.min_rr_ratio)}</span>` : ''}
+            ${d.scan.enabled ? `<span class="jx-status">24h涨幅榜 Top ${escapeHtml(d.scan.top_n)}</span>` : `<span class="jx-status">${escapeHtml((d.symbols || []).join(', ') || '无固定币种')}</span>`}
+          </div>
+          <div class="mt-auto d-flex justify-content-end gap-2">
+            <button type="button" class="btn btn-sm btn-primary" onclick="importDoc('${escapeHtml(d.slug)}', this)">导入为停用策略</button>
+          </div>
+        </article>
+      </div>
+    `).join('');
+  } catch (e) {
+    errEl.textContent = '读取策略文档失败：' + e.message;
+  }
+}
+
+async function importDoc(slug, btn) {
+  setLoading(btn, true);
+  try {
+    const created = await api('POST', `/strategy-docs/${encodeURIComponent(slug)}/import`);
+    showToast(`已导入策略「${created.name}」（默认已暂停）`);
+  } catch (e) {
+    showToast('导入失败：' + e.message, 'error');
+  } finally {
+    setLoading(btn, false);
+  }
+}
+
+async function runBacktest(ev) {
+  ev.preventDefault();
+  const form = ev.target;
+  const btn = document.getElementById('runBacktestBtn');
+  const errEl = document.getElementById('backtestError');
+  const outEl = document.getElementById('backtestResult');
+  errEl.textContent = '';
+  setLoading(btn, true);
+  try {
+    const payload = {
+      symbol: form.symbol.value.trim(),
+      timeframe: form.timeframe.value,
+      limit: parseInt(form.limit.value, 10) || 300,
+      position_usdt: parseFloat(form.position_usdt.value) || 100,
+      leverage: parseInt(form.leverage.value, 10) || 3,
+      min_rr_ratio: parseFloat(form.min_rr_ratio.value) || 0,
+    };
+    const r = await api('POST', '/backtest/run', payload);
+    const pnlCls = r.net_pnl > 0 ? 'positive' : (r.net_pnl < 0 ? 'negative' : 'neutral');
+    outEl.style.display = '';
+    outEl.innerHTML = `
+      <div class="jx-metrics jx-four">
+        <article class="jx-metric-focus"><span>净盈亏</span><div class="jx-number ${pnlCls}">${r.net_pnl >= 0 ? '+' : ''}${escapeHtml(r.net_pnl)} U</div><small>收益率 ${escapeHtml(r.return_pct)}%</small></article>
+        <article><span>成交笔数 / 胜率</span><div class="jx-number">${escapeHtml(r.total_trades)} 笔</div><small>胜率 ${escapeHtml(r.win_rate_pct)}%</small></article>
+        <article><span>最大回撤</span><div class="jx-number">${escapeHtml(r.max_drawdown_pct)}%</div><small>盈亏比因子 ${escapeHtml(r.profit_factor)}</small></article>
+        <article><span>夏普比率</span><div class="jx-number">${escapeHtml(r.sharpe_ratio)}</div><small>样本 ${escapeHtml(r.bars_tested)} 根 K 线</small></article>
+      </div>
+      <details class="jx-note"><summary>回测假设与口径说明</summary>
+        <ul class="mt-2 mb-0">${(r.assumptions || []).map(a => `<li>${escapeHtml(a)}</li>`).join('')}</ul>
+      </details>
+    `;
+  } catch (e) {
+    errEl.textContent = e.message;
+  } finally {
+    setLoading(btn, false);
+  }
+}
+
+async function loadReport() {
+  const days = document.getElementById('reportDays').value;
+  const el = document.getElementById('reportSummary');
+  try {
+    const r = await api('GET', `/reports/summary?days=${encodeURIComponent(days)}`);
+    const netNum = parseFloat(r.net_pnl_usdt || '0');
+    const pnlCls = netNum > 0 ? 'positive' : (netNum < 0 ? 'negative' : 'neutral');
+    el.innerHTML = `
+      <div class="jx-metrics jx-four">
+        <article class="jx-metric-focus"><span>近 ${escapeHtml(r.days)} 天净盈亏</span><div class="jx-number ${pnlCls}">${escapeHtml(r.net_pnl_usdt)} U</div><small>已实现 ${escapeHtml(r.realized_pnl_usdt)} · 费用 ${escapeHtml(r.usdt_fee_signed)}</small></article>
+        <article><span>已同步成交</span><div class="jx-number">${escapeHtml(r.fills_count)} 笔</div><small>盈 ${escapeHtml(r.win_count)} / 亏 ${escapeHtml(r.loss_count)}</small></article>
+        <article><span>平仓胜率</span><div class="jx-number">${r.win_rate_pct === null ? '—' : escapeHtml(r.win_rate_pct) + '%'}</div><small>盈亏因子 ${r.profit_factor === null ? '—' : escapeHtml(r.profit_factor)}</small></article>
+        <article><span>最大回撤</span><div class="jx-number">${escapeHtml(r.equity_max_drawdown_pct)}%</div><small>账本最大回撤 ${escapeHtml(r.max_realized_drawdown_usdt)} U</small></article>
+      </div>
+      <p class="jx-caption">${escapeHtml(r.note)}</p>
+    `;
+  } catch (e) {
+    el.innerHTML = `<div class="jx-alert">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+loadDocs();
+loadReport();
+</script>
+{% endblock %}

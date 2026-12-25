@@ -56,6 +56,12 @@ class SystemConfig(Base):
     binance_sim_secret_key_enc = Column(Text, default="")
     binance_proxy = Column(String(500), default="")
 
+    bybit_live_api_key_enc = Column(Text, default="")
+    bybit_live_secret_key_enc = Column(Text, default="")
+    bybit_sim_api_key_enc = Column(Text, default="")
+    bybit_sim_secret_key_enc = Column(Text, default="")
+    bybit_proxy = Column(String(500), default="")
+
     ai_default_provider = Column(String(50), default="deepseek")
     ai_default_api_key_enc = Column(Text, default="")
     ai_default_base_url = Column(String(500), default="https://api.deepseek.com/v1")
@@ -76,6 +82,7 @@ class Strategy(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(200), nullable=False)
     enabled = Column(Boolean, default=False)
+    exchange = Column(String(20), default="okx")
 
     # AI config (override global)
     ai_provider = Column(String(50), default="")  # empty = use global
@@ -91,6 +98,7 @@ class Strategy(Base):
 
     # Schedule
     interval_minutes = Column(Integer, default=15)
+    timeframe = Column(String(20), default="15m")
 
     # Risk parameters
     max_position_pct = Column(Float, default=10.0)  # % of equity per trade (legacy)
@@ -98,6 +106,14 @@ class Strategy(Base):
     leverage = Column(Integer, default=3)
     take_profit_pct = Column(Float, default=3.0)    # legacy, TP/SL now AI-determined
     stop_loss_pct = Column(Float, default=2.0)      # legacy
+    min_confidence = Column(Integer, default=0)     # 0 = off
+    cooldown_minutes = Column(Integer, default=0)   # 0 = off
+    max_open_positions = Column(Integer, default=0) # 0 = unlimited
+    max_daily_loss_pct = Column(Float, default=0.0) # 0 = off
+    min_rr_ratio = Column(Float, default=0.0)       # 0 = off
+    max_consecutive_errors = Column(Integer, default=5)
+    consecutive_errors = Column(Integer, default=0)
+    doc_slug = Column(String(120), default="")      # optional linked strategies/*.md slug
 
     # 涨幅榜自动扫描
     scan_enabled = Column(Boolean, default=False)         # 是否启用涨幅榜扫描
@@ -162,6 +178,7 @@ class Trade(Base):
     price = Column(Float, nullable=False)
     quantity = Column(Float, nullable=False)
     order_id = Column(String(100), default="")
+    client_order_id = Column(String(64), default="")
 
     # TP/SL
     tp_price = Column(Float, nullable=True)
@@ -243,6 +260,42 @@ class PromptTemplate(Base):
     is_default = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class BacktestRun(Base):
+    """Persisted offline backtest runs for comparison and K-line replay."""
+    __tablename__ = "backtest_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    doc_slug = Column(String(120), default="")
+    symbol = Column(String(50), nullable=False)
+    timeframe = Column(String(20), default="15m")
+    bars_tested = Column(Integer, default=0)
+    net_pnl = Column(Float, default=0.0)
+    return_pct = Column(Float, default=0.0)
+    win_rate_pct = Column(Float, default=0.0)
+    max_drawdown_pct = Column(Float, default=0.0)
+    total_trades = Column(Integer, default=0)
+    params_json = Column(Text, default="{}")
+    result_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CandleCache(Base):
+    """Cached public OHLCV bars for fast date-range backtesting."""
+    __tablename__ = "candle_cache"
+    __table_args__ = (UniqueConstraint("exchange", "symbol", "timeframe", "ts", name="uq_candle_cache"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    exchange = Column(String(20), nullable=False, default="okx")
+    symbol = Column(String(50), nullable=False, index=True)
+    timeframe = Column(String(20), nullable=False)
+    ts = Column(Integer, nullable=False, index=True)
+    o = Column(Float, nullable=False)
+    h = Column(Float, nullable=False)
+    l = Column(Float, nullable=False)
+    c = Column(Float, nullable=False)
+    v = Column(Float, nullable=False)
 
 
 def init_db():
@@ -361,6 +414,11 @@ def _migrate_add_columns():
         ("binance_sim_api_key_enc", "TEXT DEFAULT ''"),
         ("binance_sim_secret_key_enc", "TEXT DEFAULT ''"),
         ("binance_proxy", "TEXT DEFAULT ''"),
+        ("bybit_live_api_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_live_secret_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_sim_api_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_sim_secret_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_proxy", "TEXT DEFAULT ''"),
         ("okx_proxy", "TEXT DEFAULT ''"),
         ("okx_sim_api_key_enc", "TEXT DEFAULT ''"),
         ("okx_sim_secret_key_enc", "TEXT DEFAULT ''"),
@@ -384,10 +442,26 @@ def _migrate_add_columns():
         ("scan_exclude_symbols", "TEXT DEFAULT '[]'"),
         ("position_usdt", "REAL DEFAULT 100.0"),
         ("use_ai", "INTEGER DEFAULT 1"),
+        ("timeframe", "VARCHAR(20) DEFAULT '15m'"),
+        ("min_confidence", "INTEGER DEFAULT 0"),
+        ("cooldown_minutes", "INTEGER DEFAULT 0"),
+        ("max_open_positions", "INTEGER DEFAULT 0"),
+        ("max_daily_loss_pct", "REAL DEFAULT 0.0"),
+        ("min_rr_ratio", "REAL DEFAULT 0.0"),
+        ("max_consecutive_errors", "INTEGER DEFAULT 5"),
+        ("consecutive_errors", "INTEGER DEFAULT 0"),
+        ("doc_slug", "VARCHAR(120) DEFAULT ''"),
+        ("exchange", "VARCHAR(20) DEFAULT 'okx'"),
     ]
     for col_name, col_type in strat_migrations:
         if col_name not in existing_strat:
             cursor.execute(f"ALTER TABLE strategies ADD COLUMN {col_name} {col_type}")
+
+    # trades 迁移
+    cursor.execute("PRAGMA table_info(trades)")
+    existing_trades = {row[1] for row in cursor.fetchall()}
+    if "client_order_id" not in existing_trades:
+        cursor.execute("ALTER TABLE trades ADD COLUMN client_order_id VARCHAR(64) DEFAULT ''")
 
     conn.commit()
     conn.close()

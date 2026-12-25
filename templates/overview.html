@@ -10,7 +10,6 @@
 <article class="jx-metric-focus"><span>浮动盈亏 <small>USDT</small></span><div>{{ number(pnl,2,true) }}</div><small>持仓未实现盈亏，不是已结算收益</small></article>
 <article><span>启用策略</span><div>{{ number(enabled_count,0) }} <small>/ {{ strategy_count }}</small></div><small>启用不代表每轮执行成功</small></article>
 </div>
-{% if runtime is defined %}{% for key,label in [('balance','账户读取'),('positions','持仓同步'),('fills','成交同步')] %}{% set item=runtime.get(key) %}{% if item and not item.ok %}<p class="jx-alert" role="alert">{{ label }}异常 · {{ item.message }}。原有数据可能过期。</p>{% endif %}{% endfor %}{% endif %}
 <section class="jx-panel"><div class="jx-section-head"><h2>账户权益曲线</h2><span>最近 288 个数据库快照 · USDT</span></div>
 {% if chart_data %}<div class="overview-chart-summary" id="chartSummary"></div><div class="overview-chart"><canvas id="equityChart" role="img" aria-label="账户权益随时间变化"></canvas></div><p class="jx-caption">账户总权益变化，包含出入金影响，不代表策略收益。</p>{% else %}{{ empty('还没有权益数据','后台产生快照后将在此显示，不使用示例数值填充。') }}<a class="jx-link" href="/settings">前往账户配置</a>{% endif %}
 </section>
@@ -22,4 +21,4 @@
 <script type="application/json" id="monitorChartData">{{ chart_data|tojson }}</script>
 </div>
 {% endblock %}
-{% block scripts %}<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js"></script><script src="/static/overview.js?v=20261106-1"></script><script src="/static/monitor.js?v=20261213-1"></script>{% endblock %}
+{% block scripts %}<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js"></script><script src="/static/overview.js?v=20261106-1"></script><script src="/static/monitor.js?v=20261225-1"></script>{% endblock %}
