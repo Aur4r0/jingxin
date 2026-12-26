@@ -351,7 +351,7 @@ def run_preflight_check(
         detail="无缺失或未知保护单的仓位" if unprot_count == 0 else f"存在 {unprot_count} 笔保护单缺失、部分失败或状态未知的仓位，请先处理",
     ))
 
-    # 13b. Account recovery failure block (unified with account recovery, v2.1.2 P1-01)
+    # 13b. Account recovery failure block & live position TP/SL coverage (Round 3 Blocker E1)
     rec_blocked, rec_reason = account_risk_coordinator.is_account_recovery_blocked((ex, env, ctx.account_id))
     items.append(PreflightItem(
         key="account_recovery",
@@ -360,6 +360,18 @@ def run_preflight_check(
         level="blocker",
         detail="账户恢复正常" if not rec_blocked else rec_reason,
     ))
+    if adapter is not None:
+        from app.execution.order_service import order_service
+        cov_ok, cov_reason = order_service.verify_account_protection_coverage(
+            db, scope=(ex, env, ctx.account_id), adapter=adapter
+        )
+        items.append(PreflightItem(
+            key="position_protection_coverage",
+            label="剩余仓位 TP/SL 覆盖核对",
+            passed=cov_ok,
+            level="blocker",
+            detail="所有活跃仓位均具备足额有效 TP/SL 保护" if cov_ok else cov_reason,
+        ))
 
     # 14. Alert channel status (warning only)
     tg_ok = bool(cfg and getattr(cfg, "tg_bot_token_enc", "") and getattr(cfg, "tg_chat_id", ""))
@@ -396,6 +408,7 @@ def check_live_execution_gate(
     exchange: str | None = None,
     environment: str | None = None,
     require_credentials: bool = True,
+    adapter: ExchangeAdapter | None = None,
 ) -> tuple[bool, str]:
     """Enforce mandatory backend live trading authorization and critical Preflight blockers.
 
@@ -479,6 +492,15 @@ def check_live_execution_gate(
     rec_blocked, rec_reason = account_risk_coordinator.is_account_recovery_blocked((ex, "live", acct_id))
     if rec_blocked:
         return False, f"实盘前检查未通过：{rec_reason}"
+
+    # 7b. Live position vs effective TP/SL coverage check when adapter is provided (Round 3 Blocker E1)
+    if adapter is not None:
+        from app.execution.order_service import order_service
+        cov_ok, cov_reason = order_service.verify_account_protection_coverage(
+            db, scope=(ex, "live", acct_id), adapter=adapter
+        )
+        if not cov_ok:
+            return False, f"实盘前检查未通过：{cov_reason}"
 
     # 8. Daily loss protection contract (v2.1.2-rc3 Item A):
     #    Cannot bypass live ledger check merely because max_daily_loss_pct == 0;

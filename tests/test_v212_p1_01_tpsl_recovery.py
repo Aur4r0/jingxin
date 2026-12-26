@@ -97,7 +97,7 @@ class _StatefulTpSlFakeAdapter(ExchangeAdapter):
         with self.lock:
             return [dict(o) for o in self.protection_orders]
 
-    def place_tp_sl(self, symbol, side, size, tp_price, sl_price):
+    def place_tp_sl(self, symbol, side, size, tp_price, sl_price, *, tp_client_order_id="", sl_client_order_id=""):
         with self.lock:
             self._seq += 1
             n = self._seq
@@ -105,23 +105,23 @@ class _StatefulTpSlFakeAdapter(ExchangeAdapter):
             beh = self.next_tp_sl_behavior
             if beh == "both_ok":
                 tp_id, sl_id = f"tp-{n}", f"sl-{n}"
-                self.protection_orders.append({"order_id": tp_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
-                self.protection_orders.append({"order_id": sl_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
+                self.protection_orders.append({"order_id": tp_id, "client_order_id": tp_client_order_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
+                self.protection_orders.append({"order_id": sl_id, "client_order_id": sl_client_order_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
                 return {"tp_order_id": tp_id, "sl_order_id": sl_id, "errors": []}
             if beh == "tp_only":
                 tp_id = f"tp-{n}"
-                self.protection_orders.append({"order_id": tp_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
+                self.protection_orders.append({"order_id": tp_id, "client_order_id": tp_client_order_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
                 return {"tp_order_id": tp_id, "sl_order_id": "", "errors": ["SL rejected"]}
             if beh == "sl_only":
                 sl_id = f"sl-{n}"
-                self.protection_orders.append({"order_id": sl_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
+                self.protection_orders.append({"order_id": sl_id, "client_order_id": sl_client_order_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
                 return {"tp_order_id": "", "sl_order_id": sl_id, "errors": ["TP rejected"]}
             if beh == "both_fail":
                 return {"tp_order_id": "", "sl_order_id": "", "errors": ["TP failed", "SL failed"]}
             if beh == "timeout_accepted":
-                # Exchange actually accepted both orders, but response timed out!
-                self.protection_orders.append({"order_id": f"tp-acc-{n}", "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
-                self.protection_orders.append({"order_id": f"sl-acc-{n}", "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
+                # Exchange actually accepted both orders with verifiable client_order_ids, but response timed out!
+                self.protection_orders.append({"order_id": f"tp-acc-{n}", "client_order_id": tp_client_order_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
+                self.protection_orders.append({"order_id": f"sl-acc-{n}", "client_order_id": sl_client_order_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
                 raise OrderUnknownError("timeout after exchange accepted TP/SL")
             if beh == "timeout_unaccepted":
                 raise OrderUnknownError("timeout before exchange accepted TP/SL")
@@ -324,6 +324,8 @@ class TpSlRecoveryP101Tests(unittest.TestCase):
         ]
         intent2 = self._seed_intent(db, intent_id="int-already-exist")
         intent2.symbol = "ETH-USDT-SWAP"
+        intent2.tp_order_id = "eth-tp-exist"
+        intent2.sl_order_id = "eth-sl-exist"
         db.commit()
         st_ex = order_service.reconcile_protection(db, intent2, ad2)
         self.assertEqual(st_ex, ProtectionState.PROTECTED)

@@ -379,6 +379,9 @@ class Round2CounterexampleTests(unittest.TestCase):
             {"order_id": "dup-sl-1", "leg": "sl", "quantity": Decimal("1"), "trigger_price": "95", "status": "active"},
         ]
         intent = self._seed_intent(db, "e2-dup", filled="2", prot=ProtectionState.PENDING.value)
+        intent.tp_order_id = "dup-tp-1"
+        intent.sl_order_id = "dup-sl-1"
+        db.commit()
         st = order_service.reconcile_protection(db, intent, ad)
         self.assertEqual(st, ProtectionState.PROTECTED)
         # Actual existing protection was only 1 per leg -> MUST top up the missing gap of 1!

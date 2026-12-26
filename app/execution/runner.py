@@ -117,13 +117,14 @@ def execute_open_with_adapter(
         log.execution_status = ExecutionStatus.DATA_ERROR.value
         return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.DATA_ERROR, action=side, error_message=msg)
 
-    # 0. Mandatory live authorization & critical Preflight gate for risk-increasing opens (P0-03)
+    # 0. Mandatory live authorization & critical Preflight gate for risk-increasing opens (P0-03 & Round 3 E1)
     if context.is_live:
         live_ok, live_reason = check_live_execution_gate(
             db,
             strategy=strategy,
             context=context,
             require_credentials=False,
+            adapter=adapter,
         )
         if not live_ok:
             log.error_message = live_reason

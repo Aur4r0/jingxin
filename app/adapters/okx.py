@@ -281,6 +281,9 @@ class OKXAdapter(ExchangeAdapter):
         size: Decimal,
         tp_price: Decimal,
         sl_price: Decimal,
+        *,
+        tp_client_order_id: str = "",
+        sl_client_order_id: str = "",
     ) -> dict[str, Any]:
         self._ensure_markets()
         target = to_canonical_swap_symbol(symbol)
@@ -291,32 +294,25 @@ class OKXAdapter(ExchangeAdapter):
         result = {"tp_order_id": "", "sl_order_id": "", "errors": []}
 
         # TP
+        tp_params = {
+            "tdMode": "isolated",
+            "posSide": side,
+            "ordType": "conditional",
+            "tpTriggerPx": tp_str,
+            "tpOrdPx": "-1",
+            "triggerPxType": "last",
+        }
+        if tp_client_order_id:
+            tp_params["algoClOrdId"] = tp_client_order_id[:32]
         try:
-            tp_ord = self._client.create_order(
-                target, "market", close_side, qty,
-                params={
-                    "tdMode": "isolated",
-                    "posSide": side,
-                    "ordType": "conditional",
-                    "tpTriggerPx": tp_str,
-                    "tpOrdPx": "-1",
-                    "triggerPxType": "last",
-                },
-            )
+            tp_ord = self._client.create_order(target, "market", close_side, qty, params=tp_params)
             result["tp_order_id"] = str((tp_ord or {}).get("id") or "")
         except Exception as exc:
             if _is_pos_side_error(exc):
+                fb_tp = dict(tp_params)
+                fb_tp.pop("posSide", None)
                 try:
-                    tp_ord = self._client.create_order(
-                        target, "market", close_side, qty,
-                        params={
-                            "tdMode": "isolated",
-                            "ordType": "conditional",
-                            "tpTriggerPx": tp_str,
-                            "tpOrdPx": "-1",
-                            "triggerPxType": "last",
-                        },
-                    )
+                    tp_ord = self._client.create_order(target, "market", close_side, qty, params=fb_tp)
                     result["tp_order_id"] = str((tp_ord or {}).get("id") or "")
                 except Exception as exc2:
                     result["errors"].append(f"TP: {redact_sensitive(exc2)}")
@@ -324,32 +320,25 @@ class OKXAdapter(ExchangeAdapter):
                 result["errors"].append(f"TP: {redact_sensitive(exc)}")
 
         # SL
+        sl_params = {
+            "tdMode": "isolated",
+            "posSide": side,
+            "ordType": "conditional",
+            "slTriggerPx": sl_str,
+            "slOrdPx": "-1",
+            "triggerPxType": "last",
+        }
+        if sl_client_order_id:
+            sl_params["algoClOrdId"] = sl_client_order_id[:32]
         try:
-            sl_ord = self._client.create_order(
-                target, "market", close_side, qty,
-                params={
-                    "tdMode": "isolated",
-                    "posSide": side,
-                    "ordType": "conditional",
-                    "slTriggerPx": sl_str,
-                    "slOrdPx": "-1",
-                    "triggerPxType": "last",
-                },
-            )
+            sl_ord = self._client.create_order(target, "market", close_side, qty, params=sl_params)
             result["sl_order_id"] = str((sl_ord or {}).get("id") or "")
         except Exception as exc:
             if _is_pos_side_error(exc):
+                fb_sl = dict(sl_params)
+                fb_sl.pop("posSide", None)
                 try:
-                    sl_ord = self._client.create_order(
-                        target, "market", close_side, qty,
-                        params={
-                            "tdMode": "isolated",
-                            "ordType": "conditional",
-                            "slTriggerPx": sl_str,
-                            "slOrdPx": "-1",
-                            "triggerPxType": "last",
-                        },
-                    )
+                    sl_ord = self._client.create_order(target, "market", close_side, qty, params=fb_sl)
                     result["sl_order_id"] = str((sl_ord or {}).get("id") or "")
                 except Exception as exc2:
                     result["errors"].append(f"SL: {redact_sensitive(exc2)}")

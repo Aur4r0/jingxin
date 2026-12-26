@@ -214,24 +214,27 @@ class BinanceAdapter(ExchangeAdapter):
         size: Decimal,
         tp_price: Decimal,
         sl_price: Decimal,
+        *,
+        tp_client_order_id: str = "",
+        sl_client_order_id: str = "",
     ) -> dict[str, Any]:
         ccxt_sym = to_ccxt_swap_symbol(symbol)
         close_side = "sell" if side == "long" else "buy"
         qty = float(size)
         res: dict[str, Any] = {"tp_order_id": "", "sl_order_id": "", "errors": []}
         try:
-            tp_ord = self._client.create_order(
-                ccxt_sym, "TAKE_PROFIT_MARKET", close_side, qty,
-                params={"stopPrice": decimal_str(tp_price), "reduceOnly": True},
-            )
+            tp_p: dict[str, Any] = {"stopPrice": decimal_str(tp_price), "reduceOnly": True}
+            if tp_client_order_id:
+                tp_p["newClientOrderId"] = tp_client_order_id[:36]
+            tp_ord = self._client.create_order(ccxt_sym, "TAKE_PROFIT_MARKET", close_side, qty, params=tp_p)
             res["tp_order_id"] = str((tp_ord or {}).get("id") or "")
         except Exception as exc:
             res["errors"].append(f"TP: {redact_sensitive(exc)}")
         try:
-            sl_ord = self._client.create_order(
-                ccxt_sym, "STOP_MARKET", close_side, qty,
-                params={"stopPrice": decimal_str(sl_price), "reduceOnly": True},
-            )
+            sl_p: dict[str, Any] = {"stopPrice": decimal_str(sl_price), "reduceOnly": True}
+            if sl_client_order_id:
+                sl_p["newClientOrderId"] = sl_client_order_id[:36]
+            sl_ord = self._client.create_order(ccxt_sym, "STOP_MARKET", close_side, qty, params=sl_p)
             res["sl_order_id"] = str((sl_ord or {}).get("id") or "")
         except Exception as exc:
             res["errors"].append(f"SL: {redact_sensitive(exc)}")

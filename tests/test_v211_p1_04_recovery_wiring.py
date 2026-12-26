@@ -79,7 +79,11 @@ class _RecoveryFakeAdapter(ExchangeAdapter):
         return {"id": "c1", "status": "closed", "filled": float(amount)}
 
     def fetch_protection_orders(self, symbol, side):
-        return []
+        out = []
+        for idx, c in enumerate(self.tpsl_calls, 1):
+            out.append({"order_id": f"tp-{idx}", "leg": "tp", "quantity": c["size"], "trigger_price": str(c["tp"]), "status": "active"})
+            out.append({"order_id": f"sl-{idx}", "leg": "sl", "quantity": c["size"], "trigger_price": str(c["sl"]), "status": "active"})
+        return out
 
     def place_tp_sl(self, symbol, side, size, tp_price, sl_price):
         self.tpsl_calls.append({"size": size, "tp": tp_price, "sl": sl_price})

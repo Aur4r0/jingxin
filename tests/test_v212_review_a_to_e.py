@@ -93,17 +93,17 @@ class _FakeReviewAdapter(ExchangeAdapter):
             return []
         return [dict(o) for o in self.protection_orders]
 
-    def place_tp_sl(self, symbol, side, size, tp_price, sl_price):
+    def place_tp_sl(self, symbol, side, size, tp_price, sl_price, *, tp_client_order_id="", sl_client_order_id=""):
         self._seq += 1
         n = self._seq
         self.place_tp_sl_calls.append({"size": size, "tp": tp_price, "sl": sl_price})
         if self.next_tp_sl_behavior == "timeout_accepted":
-            self.protection_orders.append({"order_id": f"tp-acc-{n}", "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
-            self.protection_orders.append({"order_id": f"sl-acc-{n}", "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
+            self.protection_orders.append({"order_id": f"tp-acc-{n}", "client_order_id": tp_client_order_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
+            self.protection_orders.append({"order_id": f"sl-acc-{n}", "client_order_id": sl_client_order_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
             raise OrderUnknownError("timeout after exchange accepted TP/SL")
         tp_id, sl_id = f"tp-{n}", f"sl-{n}"
-        self.protection_orders.append({"order_id": tp_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
-        self.protection_orders.append({"order_id": sl_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
+        self.protection_orders.append({"order_id": tp_id, "client_order_id": tp_client_order_id, "leg": "tp", "quantity": size, "trigger_price": str(tp_price), "status": "active"})
+        self.protection_orders.append({"order_id": sl_id, "client_order_id": sl_client_order_id, "leg": "sl", "quantity": size, "trigger_price": str(sl_price), "status": "active"})
         return {"tp_order_id": tp_id, "sl_order_id": sl_id, "errors": []}
 
     def place_single_protection(self, symbol, side, leg, size, trigger_price, *, client_order_id=""):
