@@ -258,6 +258,8 @@ class SystemConfigOut(BaseModel):
     okx_sim_api_key_set: bool
     okx_sim_secret_key_set: bool
     okx_sim_passphrase_set: bool
+    okx_live_credentials_status: str = "unconfigured"
+    okx_sim_credentials_status: str = "unconfigured"
     okx_simulated: bool
     okx_proxy: str
     ai_default_provider: str

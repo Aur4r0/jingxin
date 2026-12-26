@@ -50,6 +50,31 @@ def _secret_is_readable(encrypted: str | None) -> tuple[bool, bool]:
         return False, True
 
 
+def okx_credentials_status(cfg) -> tuple[str, str]:
+    """Return read-only (sim_status, live_status) in {'configured', 'unconfigured', 'decrypt_failed'}."""
+    if cfg is None:
+        return "unconfigured", "unconfigured"
+    sim_checks = [
+        _secret_is_readable(cfg.okx_sim_api_key_enc),
+        _secret_is_readable(cfg.okx_sim_secret_key_enc),
+        _secret_is_readable(cfg.okx_sim_passphrase_enc),
+    ]
+    live_checks = [
+        _secret_is_readable(cfg.okx_api_key_enc),
+        _secret_is_readable(cfg.okx_secret_key_enc),
+        _secret_is_readable(cfg.okx_passphrase_enc),
+    ]
+
+    def _side_status(side_checks):
+        if any(failed for _, failed in side_checks):
+            return "decrypt_failed"
+        if all(ok for ok, _ in side_checks):
+            return "configured"
+        return "unconfigured"
+
+    return _side_status(sim_checks), _side_status(live_checks)
+
+
 def _build_config_out(cfg) -> SystemConfigOut:
     checks = {
         "binance_live_api_key": _secret_is_readable(cfg.binance_live_api_key_enc),
@@ -75,6 +100,7 @@ def _build_config_out(cfg) -> SystemConfigOut:
         if broken
         else ""
     )
+    sim_cred_status, live_cred_status = okx_credentials_status(cfg)
     return SystemConfigOut(
         binance_live_api_key_set=checks["binance_live_api_key"][0],
         binance_live_secret_key_set=checks["binance_live_secret_key"][0],
@@ -92,6 +118,8 @@ def _build_config_out(cfg) -> SystemConfigOut:
         okx_sim_api_key_set=checks["okx_sim_api_key"][0],
         okx_sim_secret_key_set=checks["okx_sim_secret_key"][0],
         okx_sim_passphrase_set=checks["okx_sim_passphrase"][0],
+        okx_live_credentials_status=live_cred_status,
+        okx_sim_credentials_status=sim_cred_status,
         okx_simulated=cfg.okx_simulated,
         okx_proxy=cfg.okx_proxy or "",
         ai_default_provider=cfg.ai_default_provider or "deepseek",

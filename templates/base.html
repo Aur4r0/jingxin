@@ -15,7 +15,7 @@
   <link href="/static/app.css?v=20261106-1" rel="stylesheet">
   <link href="/static/minimal.css?v=20261106-1" rel="stylesheet">
   {% if active_page != 'trades' %}<link href="/static/workspace.css?v=20261109-1" rel="stylesheet">{% endif %}
-  <link href="/static/apple-studio.css?v=20261225-3" rel="stylesheet">
+  <link href="/static/apple-studio.css?v=20261226-1" rel="stylesheet">
   {% block head %}{% endblock %}
 </head>
 <body>
@@ -27,21 +27,21 @@
       <a href="{{ path }}" class="pp-navlink {{ 'active' if nav_page == key else '' }}" aria-label="{{ label }}" title="{{ label }}" {% if nav_page == key %}aria-current="page"{% endif %}><i class="bi bi-{{ icon }}" aria-hidden="true"></i><span>{{ label }}</span></a>
       {% endfor %}
     </nav>
-    <div class="pp-sidebar-footer">个人交易工作台<br>静心 · v2.0</div>
+    <div class="pp-sidebar-footer">个人交易工作台<br>静心 · v{{ app_version }}</div>
   </aside>
   <div class="pp-workspace">
     <header class="pp-topbar">
       <div class="d-flex align-items-center gap-3">
         <div class="pp-env-segmented" id="envSegmented" role="radiogroup" aria-label="交易环境切换" data-mode="loading">
           <div class="pp-env-thumb" aria-hidden="true"></div>
-          <button type="button" class="pp-env-option" id="envOptSim" role="radio" aria-checked="true" onclick="switchEnvironment(true)">
+          <button type="button" class="pp-env-option" id="envOptSim" role="radio" aria-checked="false" onclick="switchEnvironment(true)">
             <span class="pp-env-dot pp-dot-sim" aria-hidden="true"></span>模拟盘
           </button>
           <button type="button" class="pp-env-option" id="envOptLive" role="radio" aria-checked="false" onclick="switchEnvironment(false)">
             <span class="pp-env-dot pp-dot-live" aria-hidden="true"></span>实盘
           </button>
         </div>
-        <span class="pp-env-hint d-none d-sm-inline" id="environmentLabel">OKX · 读取中</span>
+        <span class="pp-env-hint" id="environmentLabel">OKX · 读取中</span>
       </div>
       <div class="d-flex align-items-center gap-3"><button class="btn btn-sm btn-outline-secondary" id="themeToggleBtn" aria-label="切换主题" type="button" onclick="toggleTheme()">主题</button><a href="/logout" class="text-secondary small">退出</a></div>
     </header>
@@ -49,7 +49,7 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-  <script src="/static/app.js?v=20261106-1"></script>
+  <script src="/static/app.js?v=20261226-1"></script>
   <script src="/static/interactions.js?v=20261106-1"></script>
   <script>
     function applyThemeLabel() {
@@ -73,36 +73,163 @@
     }
 
     let _currentSimulated = null;
+    let _rawOkxSimulated = null;
+    let _confirmedConfig = null;
+    let _envDisplayState = { mode: 'loading', unknownText: '', liveCredStatus: 'configured' };
     let _envSwitchSeq = 0;
+    let _envInitController = null;
+    let _envWriteQueue = [];
+    let _envWriteRunning = false;
+    let _softRefreshSeq = 0;
+    let _softRefreshController = null;
 
-    function renderEnvironmentPill(isSim) {
-      _currentSimulated = !!isSim;
+    function syncEnvironmentBadges() {
+      const badges = document.querySelectorAll('[data-okx-env-badge]');
+      if (!badges.length || _envDisplayState.mode === 'loading') return;
+      let text, cls;
+      if (_envDisplayState.mode === 'switching') {
+        text = 'OKX 切换：切换中…';
+        cls = 'jx-status neutral';
+      } else if (_envDisplayState.mode === 'sim') {
+        text = 'OKX 切换：模拟盘';
+        cls = 'jx-status neutral';
+      } else if (_envDisplayState.mode === 'live') {
+        text = _envDisplayState.liveCredStatus === 'decrypt_failed'
+          ? 'OKX 切换：实盘（凭据解密异常）'
+          : _envDisplayState.liveCredStatus === 'unconfigured'
+            ? 'OKX 切换：实盘（未配置凭据）'
+            : 'OKX 切换：实盘 · 真实资金';
+        cls = 'jx-status negative';
+      } else if (_envDisplayState.unknownText === '交易环境 · 模拟盘（凭据解密异常）') {
+        text = 'OKX 切换：模拟盘（凭据解密异常）';
+        cls = 'jx-status warning';
+      } else if (_envDisplayState.unknownText === '交易环境 · 未配置（默认模拟）') {
+        text = 'OKX 切换：未配置（默认模拟）';
+        cls = 'jx-status warning';
+      } else {
+        text = 'OKX 切换：未知';
+        cls = 'jx-status warning';
+      }
+      badges.forEach(el => {
+        el.textContent = text;
+        el.className = cls;
+      });
+    }
+    window.syncEnvironmentBadges = syncEnvironmentBadges;
+
+    function renderEnvironmentPill(isSim, unknownText, opts) {
       const seg = document.getElementById('envSegmented');
       const optSim = document.getElementById('envOptSim');
       const optLive = document.getElementById('envOptLive');
       const label = document.getElementById('environmentLabel');
+      const liveCredStatus = (opts && opts.liveCredStatus) || 'configured';
+      if (isSim === 'switching') {
+        _envDisplayState = { mode: 'switching', unknownText: unknownText || 'OKX · 切换中…', liveCredStatus: 'configured' };
+        if (seg) seg.dataset.mode = 'loading';
+        if (optSim) optSim.setAttribute('aria-checked', 'false');
+        if (optLive) optLive.setAttribute('aria-checked', 'false');
+        if (label) {
+          label.textContent = _envDisplayState.unknownText;
+          label.classList.remove('pp-live', 'pp-unknown');
+        }
+        syncEnvironmentBadges();
+        return;
+      }
+      if (isSim !== true && isSim !== false) {
+        _currentSimulated = null;
+        _envDisplayState = { mode: 'unknown', unknownText: unknownText || '交易环境 · 未知', liveCredStatus: 'configured' };
+        if (seg) seg.dataset.mode = 'unknown';
+        if (optSim) optSim.setAttribute('aria-checked', 'false');
+        if (optLive) optLive.setAttribute('aria-checked', 'false');
+        if (label) {
+          label.textContent = _envDisplayState.unknownText;
+          label.classList.remove('pp-live');
+          label.classList.add('pp-unknown');
+        }
+        document.documentElement.dataset.env = 'unknown';
+        syncEnvironmentBadges();
+        return;
+      }
+      _currentSimulated = isSim;
+      _envDisplayState = { mode: _currentSimulated ? 'sim' : 'live', unknownText: '', liveCredStatus };
       if (seg) seg.dataset.mode = _currentSimulated ? 'sim' : 'live';
       if (optSim) optSim.setAttribute('aria-checked', String(_currentSimulated));
       if (optLive) optLive.setAttribute('aria-checked', String(!_currentSimulated));
       if (label) {
-        label.textContent = _currentSimulated ? 'OKX · 模拟盘' : 'OKX · 实盘';
+        label.textContent = _currentSimulated
+          ? 'OKX · 模拟盘'
+          : (liveCredStatus === 'decrypt_failed'
+            ? 'OKX · 实盘（凭据解密异常）'
+            : liveCredStatus === 'unconfigured'
+              ? 'OKX · 实盘（未配置凭据）'
+              : 'OKX · 实盘（真实资金）');
         label.classList.toggle('pp-live', !_currentSimulated);
+        label.classList.remove('pp-unknown');
       }
       document.documentElement.dataset.env = _currentSimulated ? 'sim' : 'live';
+      syncEnvironmentBadges();
     }
+
+    function applyConfigToPill(config) {
+      if (!config || typeof config.okx_simulated !== 'boolean') {
+        _confirmedConfig = null;
+        _rawOkxSimulated = null;
+        renderEnvironmentPill(null, '交易环境 · 未知');
+        return;
+      }
+      _confirmedConfig = config;
+      _rawOkxSimulated = config.okx_simulated;
+      const hasSimCreds = !!(config.okx_sim_api_key_set && config.okx_sim_secret_key_set && config.okx_sim_passphrase_set);
+      const hasLiveCreds = !!(config.okx_live_api_key_set && config.okx_live_secret_key_set && config.okx_live_passphrase_set);
+      const simStatus = config.okx_sim_credentials_status || (hasSimCreds ? 'configured' : 'unconfigured');
+      const liveStatus = config.okx_live_credentials_status || (hasLiveCreds ? 'configured' : 'unconfigured');
+      if (config.okx_simulated === false) {
+        renderEnvironmentPill(false, '', { liveCredStatus: liveStatus });
+      } else if (simStatus === 'decrypt_failed') {
+        renderEnvironmentPill(null, '交易环境 · 模拟盘（凭据解密异常）');
+      } else if (simStatus !== 'configured') {
+        renderEnvironmentPill(null, '交易环境 · 未配置（默认模拟）');
+      } else {
+        renderEnvironmentPill(true);
+      }
+    }
+    window.applySystemConfigState = function(config) {
+      applyConfigToPill(config);
+      _syncSettingsEnvUI(config);
+    };
 
     async function _softRefreshMainContent() {
       const container = document.querySelector('.pp-content');
       if (!container) return;
+      if (_softRefreshController) _softRefreshController.abort();
+      const controller = new AbortController();
+      _softRefreshController = controller;
+      const seq = ++_softRefreshSeq;
       try {
-        const resp = await fetch(location.href, { headers: { 'X-Requested-With': 'fetch' } });
-        if (!resp.ok) return;
+        const resp = await fetch(location.href, {
+          headers: { 'X-Requested-With': 'fetch' },
+          signal: controller.signal,
+        });
+        if (seq !== _softRefreshSeq || !resp.ok) return;
         const html = await resp.text();
+        if (seq !== _softRefreshSeq) return;
         const doc = new DOMParser().parseFromString(html, 'text/html');
         const nextContent = doc.querySelector('.pp-content');
         if (!nextContent) return;
         const swap = () => {
+          if (seq !== _softRefreshSeq) return;
+          // 在替换前读取当前最新的下拉选择，避免覆盖软刷新期间用户刚做的新选择
+          const liveRiskEx = document.getElementById('riskExchange')?.value || null;
+          const liveRiskEnv = document.getElementById('riskEnv')?.value || null;
+          if (window.disposeOverviewChart) window.disposeOverviewChart();
           container.innerHTML = nextContent.innerHTML;
+          const nextRiskEx = document.getElementById('riskExchange');
+          const nextRiskEnv = document.getElementById('riskEnv');
+          if (nextRiskEx && liveRiskEx) nextRiskEx.value = liveRiskEx;
+          if (nextRiskEnv && liveRiskEnv) nextRiskEnv.value = liveRiskEnv;
+          syncEnvironmentBadges();
+          if (typeof window.renderManualAttention === 'function') window.renderManualAttention();
+          if (typeof window.rebindMonitor === 'function') window.rebindMonitor();
           // Re-trigger page-level loaders if defined
           if (typeof loadRisk === 'function') loadRisk();
           if (typeof loadFullReport === 'function') loadFullReport();
@@ -119,46 +246,158 @@
             requestAnimationFrame(() => container.classList.remove('pp-content-fading'));
           }, 90);
         }
-      } catch (_) {}
-    }
-
-    async function switchEnvironment(targetSim) {
-      if (_currentSimulated === targetSim) return;
-      const prevSim = _currentSimulated;
-      const seq = ++_envSwitchSeq;
-      // 乐观即时响应：滑块立刻按物理弹簧曲线滑向目标位
-      renderEnvironmentPill(targetSim);
-      try {
-        const updated = await api('PUT', '/system/config', { okx_simulated: targetSim });
-        if (seq !== _envSwitchSeq) return; // 支持连续快速点击打断
-        renderEnvironmentPill(updated.okx_simulated);
-        // 若在设置页，同步勾选框与提示条
-        const simChk = document.getElementById('simSwitch');
-        if (simChk) {
-          simChk.checked = updated.okx_simulated;
-          if (typeof toggleSimWarning === 'function') toggleSimWarning();
-        }
-        const savedWarn = document.getElementById('savedLiveWarning');
-        if (savedWarn) savedWarn.classList.toggle('d-none', updated.okx_simulated);
-        showToast(updated.okx_simulated ? '已切换到模拟盘' : '已切换到实盘（下单将涉及真实资金）');
-        if (location.pathname !== '/settings') {
-          await _softRefreshMainContent();
-        }
       } catch (e) {
-        if (seq !== _envSwitchSeq) return;
-        // 失败时弹簧自动回弹
-        renderEnvironmentPill(prevSim);
-        showToast('切换环境失败：' + e.message, 'error');
+        if (e && e.name === 'AbortError') return;
+      } finally {
+        if (_softRefreshController === controller) _softRefreshController = null;
       }
     }
 
+    function _syncSettingsEnvUI(config) {
+      if (typeof window.syncSavedEnvironmentFromConfig === 'function') {
+        window.syncSavedEnvironmentFromConfig(config);
+        return;
+      }
+      if (!config || typeof config.okx_simulated !== 'boolean') return;
+      const simChk = document.getElementById('simSwitch');
+      if (simChk) {
+        simChk.checked = config.okx_simulated;
+        if (typeof toggleSimWarning === 'function') toggleSimWarning();
+      }
+      const savedWarn = document.getElementById('savedLiveWarning');
+      if (savedWarn) savedWarn.classList.toggle('d-none', config.okx_simulated);
+    }
+
+    function _notifyCrossTabEnvChange() {
+      try { localStorage.setItem('jx-env-sync', String(Date.now())); } catch (_) {}
+    }
+
+    async function refreshSystemConfigReadOnly() {
+      if (_envWriteRunning) return;
+      if (_envInitController) {
+        _envInitController.abort();
+        _envInitController = null;
+      }
+      const readSeq = ++_envSwitchSeq;
+      const controller = new AbortController();
+      _envInitController = controller;
+      try {
+        const config = await api('GET', '/system/config', undefined, { signal: controller.signal });
+        if (readSeq !== _envSwitchSeq || _envWriteRunning) return;
+        applyConfigToPill(config);
+        _syncSettingsEnvUI(config);
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        if (readSeq !== _envSwitchSeq || _envWriteRunning) return;
+        applyConfigToPill(null);
+        _syncSettingsEnvUI(null);
+      } finally {
+        if (_envInitController === controller) _envInitController = null;
+      }
+    }
+    window.refreshSystemConfigReadOnly = refreshSystemConfigReadOnly;
+
+    async function _drainEnvironmentSwitches() {
+      if (_envWriteRunning) return;
+      _envWriteRunning = true;
+      let anyTopbarCommitted = false;
+      try {
+        while (_envWriteQueue.length > 0) {
+          const job = _envWriteQueue.shift();
+          if (job.source === 'topbar') {
+            // 若未确认状态，绝不因缓存相等跳过写入
+            if (_confirmedConfig && _rawOkxSimulated === job.payload.okx_simulated) {
+              job.resolve(_confirmedConfig);
+              continue;
+            }
+            renderEnvironmentPill('switching', job.payload.okx_simulated ? 'OKX · 切换模拟盘中…' : 'OKX · 切换实盘中…');
+          } else if (job.payload && typeof job.payload.okx_simulated === 'boolean') {
+            renderEnvironmentPill('switching', job.payload.okx_simulated ? 'OKX · 保存模拟盘中…' : 'OKX · 保存实盘中…');
+          }
+          try {
+            // 顶栏与设置页共用串行写队列，绝不以取消请求代替撤销服务端写入
+            const updated = await api('PUT', '/system/config', job.payload);
+            applyConfigToPill(updated);
+            _syncSettingsEnvUI(updated);
+            _notifyCrossTabEnvChange();
+            if (job.source === 'topbar') anyTopbarCommitted = true;
+            job.resolve(updated);
+          } catch (e) {
+            // 写入失败时清空后续排队切换并重查服务端真实状态；重查亦失败则统一显示未知
+            while (_envWriteQueue.length > 0) {
+              const dropped = _envWriteQueue.shift();
+              dropped.reject(e);
+            }
+            if (job.source === 'topbar') {
+              showToast('切换环境失败：' + e.message, 'error');
+            }
+            try {
+              const fresh = await api('GET', '/system/config');
+              applyConfigToPill(fresh);
+              _syncSettingsEnvUI(fresh);
+              if (job.source === 'topbar' && location.pathname !== '/settings') {
+                await _softRefreshMainContent();
+              }
+            } catch (_) {
+              applyConfigToPill(null);
+              _syncSettingsEnvUI(null);
+            }
+            job.reject(e);
+            return;
+          }
+        }
+        if (anyTopbarCommitted && _confirmedConfig) {
+          showToast(_confirmedConfig.okx_simulated ? '已切换到模拟盘' : '已切换到实盘（下单将涉及真实资金）');
+          if (location.pathname !== '/settings') {
+            await _softRefreshMainContent();
+          }
+        }
+      } finally {
+        _envWriteRunning = false;
+        if (_envWriteQueue.length > 0) {
+          _drainEnvironmentSwitches();
+        }
+      }
+    }
+
+    window.submitSystemConfigUpdate = function(payload, source = 'settings') {
+      if (_envInitController) {
+        _envInitController.abort();
+        _envInitController = null;
+      }
+      _envSwitchSeq++;
+      return new Promise((resolve, reject) => {
+        if (source === 'topbar') {
+          // 合并同源尾部待执行顶栏意图，仅保留最新目标且不丢失反向意图
+          const last = _envWriteQueue[_envWriteQueue.length - 1];
+          if (last && last.source === 'topbar') {
+            last.payload = payload;
+            const prevResolve = last.resolve;
+            const prevReject = last.reject;
+            last.resolve = v => { prevResolve(v); resolve(v); };
+            last.reject = err => { prevReject(err); reject(err); };
+          } else {
+            _envWriteQueue.push({ payload, source, resolve, reject });
+          }
+        } else {
+          _envWriteQueue.push({ payload, source, resolve, reject });
+        }
+        _drainEnvironmentSwitches();
+      });
+    };
+
+    async function switchEnvironment(targetSim) {
+      if (!_envWriteRunning && _confirmedConfig && _rawOkxSimulated === targetSim) return;
+      try {
+        await window.submitSystemConfigUpdate({ okx_simulated: targetSim }, 'topbar');
+      } catch (_) {}
+    }
+
     applyThemeLabel();
-    api('GET', '/system/config').then(config => {
-      renderEnvironmentPill(config.okx_simulated);
-    }).catch(() => {
-      const el = document.getElementById('environmentLabel');
-      if (el) el.textContent = '交易环境 · 未知';
-    });
+    refreshSystemConfigReadOnly();
+    window.addEventListener('focus', () => { refreshSystemConfigReadOnly(); });
+    window.addEventListener('pageshow', (e) => { if (e && e.persisted) refreshSystemConfigReadOnly(); });
+    window.addEventListener('storage', (e) => { if (e && e.key === 'jx-env-sync') refreshSystemConfigReadOnly(); });
   </script>
   {% if active_page != 'trades' %}<script src="/static/workspace.js?v=20261109-1"></script>{% endif %}
   {% block scripts %}{% endblock %}

@@ -1378,12 +1378,26 @@ def _execute_close(db, strategy: Strategy, symbol: str, side: str,
 
 def sync_positions():
     """Sync positions from OKX to local database with explicit account scope."""
-    from app.exchange import fetch_position_tpsl
-    from app.runtime_status import record
+    import uuid
+    from app.exchange import (
+        clear_last_fetched_positions_scope,
+        consume_last_fetched_positions_scope,
+        fetch_position_tpsl,
+    )
+    from app.runtime_status import (
+        has_explicit_finite_number,
+        invalidate_position_sync_provenance,
+        record,
+        record_position_sync_provenance,
+    )
     db = SessionLocal()
+    resolved_scope = None
+    fetched_scope = None
     try:
         # Fetch from exchange BEFORE touching DB so failed fetch never mutates or queries DB
+        clear_last_fetched_positions_scope()
         exchange_positions = fetch_positions()
+        fetched_scope = consume_last_fetched_positions_scope()
 
         env = "demo"
         account_id = "LEGACY"
@@ -1395,6 +1409,7 @@ def sync_positions():
                 account_id = ctx.account_id
         except Exception:
             env, account_id = "demo", "LEGACY"
+        resolved_scope = ("okx", env, account_id)
 
         # Clear old positions for this scope (and legacy rows)
         if account_id == "LEGACY":
@@ -1405,6 +1420,7 @@ def sync_positions():
                 | (Position.account_id == "LEGACY")
             ).delete(synchronize_session=False)
 
+        synced_rows = []
         for p in exchange_positions:
             raw_symbol = p.get("symbol", "")
             symbol = _normalize_symbol(raw_symbol) or raw_symbol
@@ -1415,6 +1431,7 @@ def sync_positions():
 
             # Fetch current TP/SL directly from OKX for this position
             tp_price, sl_price = fetch_position_tpsl(symbol, side)
+            pnl_explicit = has_explicit_finite_number(p.get("unrealizedPnl"))
 
             pos = Position(
                 symbol=symbol,
@@ -1441,14 +1458,43 @@ def sync_positions():
                 pos.strategy_id = matched_trade.strategy_id
 
             db.add(pos)
+            synced_rows.append((pos, pnl_explicit))
+
+        positions_meta = {}
+        if synced_rows:
+            db.flush()
+            for pos, pnl_explicit in synced_rows:
+                positions_meta[(pos.id, pos.symbol, pos.side)] = {
+                    "unrealized_pnl_explicit": pnl_explicit,
+                    "updated_at": pos.updated_at,
+                }
 
         db.commit()
+        try:
+            record_position_sync_provenance(
+                resolved_scope,
+                ok=True,
+                batch_id=uuid.uuid4().hex,
+                positions_meta=positions_meta,
+                source_scope=fetched_scope,
+            )
+        except Exception:
+            logger.warning("记录持仓展示来源标记失败（不影响已提交同步结果）", exc_info=True)
+            try:
+                invalidate_position_sync_provenance(resolved_scope)
+            except Exception:
+                pass
         record("positions", True)
         return True
     except Exception as e:
         logger.error("持仓同步失败，保留原记录")
         db.rollback()
-        record("positions", False, str(e) if isinstance(e, RuntimeError) else "持仓保存失败，原记录已保留")
+        err_msg = str(e) if isinstance(e, RuntimeError) else "持仓保存失败，原记录已保留"
+        try:
+            record_position_sync_provenance(resolved_scope, ok=False, message=err_msg, exchange_fallback="okx")
+        except Exception:
+            logger.warning("记录持仓失败展示来源标记异常", exc_info=True)
+        record("positions", False, err_msg)
         return False
     finally:
         db.close()

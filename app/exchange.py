@@ -2,7 +2,7 @@
 
 import hashlib
 import logging
-from threading import Lock
+from threading import Lock, local
 import urllib3
 import ccxt
 from app.config import decrypt_value
@@ -11,6 +11,17 @@ from app.models import SessionLocal, SystemConfig
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
+_fetch_positions_scope_tls = local()
+
+
+def clear_last_fetched_positions_scope() -> None:
+    _fetch_positions_scope_tls.scope = None
+
+
+def consume_last_fetched_positions_scope() -> tuple[str, str, str] | None:
+    scope = getattr(_fetch_positions_scope_tls, "scope", None)
+    _fetch_positions_scope_tls.scope = None
+    return scope
 
 
 def _is_pos_side_error(error: Exception) -> bool:
@@ -99,7 +110,12 @@ def get_exchange(load_markets: bool = True, simulated: bool | None = None) -> cc
         "enableRateLimit": True,
     }
 
+    from app.execution.context import compute_account_id
+    env_name = "demo" if use_sim else "live"
+    exchange_scope = ("okx", env_name, compute_account_id("okx", env_name, api_key))
+
     exchange = ccxt.okx(config)
+    exchange._jx_scope = exchange_scope
     # 跳过私有 currencies 端点，避免无 API Key 时 load_markets 失败
     exchange.has["fetchCurrencies"] = False
 
@@ -219,6 +235,7 @@ def fetch_positions() -> list:
     from app.exchange_errors import explain
     try:
         exchange = get_exchange()
+        _fetch_positions_scope_tls.scope = getattr(exchange, "_jx_scope", None)
         positions = exchange.fetch_positions()
         if not isinstance(positions, list):
             raise RuntimeError("持仓返回格式错误")

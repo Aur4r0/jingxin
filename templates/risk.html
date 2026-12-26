@@ -26,10 +26,12 @@
 {% endcall %}
 
 <div id="riskError" class="jx-inline-feedback negative" role="alert"></div>
+<div id="manualAttentionBox" class="jx-alert" role="alert" style="display:none;margin-bottom:16px;"></div>
 <div id="emergencyBanner" class="jx-inline-feedback negative" style="display:none;align-items:center;justify-content:space-between;gap:12px;">
   <span id="emergencyBannerText">全局紧急停止已激活</span>
   <button type="button" class="btn btn-sm btn-outline-danger" onclick="resumeTrading()">手动解除紧急停止</button>
 </div>
+<div id="dailyLossWarningBanner" class="jx-alert" role="alert" style="display:none;margin-bottom:16px;"></div>
 <div id="preflightBox" class="jx-panel" style="display:none;margin-bottom:16px;"></div>
 
 <section class="jx-metrics jx-four" id="riskMetrics">
@@ -86,13 +88,128 @@
 
 {% block scripts %}
 <script>
+let _riskLoadSeq = 0;
+let _riskAbortController = null;
+let _preflightSeq = 0;
+let _preflightAbortController = null;
+let _lastRiskScopeKey = '';
+window._jxManualAttention = window._jxManualAttention || null;
+
+function renderManualAttention() {
+  const box = document.getElementById('manualAttentionBox');
+  if (!box) return;
+  const item = window._jxManualAttention;
+  if (!item || !item.text) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'flex';
+  box.style.alignItems = 'center';
+  box.style.justifyContent = 'space-between';
+  box.style.gap = '12px';
+  box.innerHTML = `<span><strong>[${escapeHtml(item.scopeLabel)}] 需人工核对事项：</strong>${escapeHtml(item.text)}</span><button type="button" class="btn btn-sm btn-outline-secondary" onclick="dismissManualAttention()">我已核对</button>`;
+}
+window.renderManualAttention = renderManualAttention;
+
+function dismissManualAttention() {
+  window._jxManualAttention = null;
+  renderManualAttention();
+}
+
+function resetRiskViewState(ex, env, mode) {
+  const isErr = mode === 'error';
+  const em = document.getElementById('emergencyBanner');
+  if (em) em.style.display = 'none';
+  const dl = document.getElementById('dailyLossWarningBanner');
+  if (dl) { dl.style.display = 'none'; dl.textContent = ''; }
+  document.getElementById('mTodayPnl').textContent = isErr ? '未知' : '—';
+  document.getElementById('mTodayPnl').className = 'jx-number ' + (isErr ? 'negative' : 'neutral');
+  document.getElementById('mTodayPnlPct').textContent = isErr ? '读取失败，状态未知' : '读取中…';
+  document.getElementById('mHealth').textContent = isErr ? '读取失败' : '—';
+  document.getElementById('mHealth').className = 'jx-number ' + (isErr ? 'negative' : 'neutral');
+  document.getElementById('mScope').textContent = `${ex.toUpperCase()} · ${formatEnvLabel(env)} · ${isErr ? '读取失败' : '读取中…'}`;
+  document.getElementById('mPositions').textContent = isErr ? '未知' : '—';
+  document.getElementById('mUnprotected').textContent = isErr ? '读取失败，不按空仓或零风险计' : '读取中…';
+  document.getElementById('mStrategies').textContent = isErr ? '未知' : '—';
+  document.getElementById('mTripped').textContent = isErr ? '读取失败' : '读取中…';
+  document.getElementById('snapTime').textContent = '—';
+  document.getElementById('concentrationBox').innerHTML = isErr
+    ? '<div class="jx-empty"><strong>读取失败（状态未知）</strong><p>请核对网络或登录状态后重试，不按空仓或零风险计。</p></div>'
+    : '<div class="jx-empty"><strong>读取中…</strong></div>';
+  document.getElementById('alertsBox').innerHTML = isErr
+    ? '<div class="jx-empty"><strong>读取失败</strong></div>'
+    : '<div class="jx-empty"><strong>读取中…</strong></div>';
+  document.getElementById('guardsBody').innerHTML = `<tr><td colspan="8" class="text-center text-muted py-4">${isErr ? '读取失败，未显示旧域策略' : '读取中…'}</td></tr>`;
+}
+
+function formatEnvLabel(env) {
+  const v = String(env || '').trim().toLowerCase();
+  if (v === 'live') return '实盘';
+  if (v === 'demo' || v === 'sim') return '模拟盘';
+  return '未知环境';
+}
+
+function envStatusKind(env) {
+  const v = String(env || '').trim().toLowerCase();
+  if (v === 'live') return 'negative';
+  if (v === 'demo' || v === 'sim') return 'neutral';
+  return 'warning';
+}
+
+function syncRiskControlsFromUrl() {
+  const params = new URLSearchParams(location.search);
+  const exEl = document.getElementById('riskExchange');
+  const envEl = document.getElementById('riskEnv');
+  const qEx = (params.get('exchange') || '').trim().toLowerCase();
+  const qEnv = (params.get('environment') || '').trim().toLowerCase();
+  if (exEl && ['okx', 'binance', 'bybit'].includes(qEx)) exEl.value = qEx;
+  if (envEl && ['demo', 'live'].includes(qEnv)) envEl.value = qEnv;
+}
+
+function persistRiskParamsToUrl(ex, env) {
+  try {
+    const url = new URL(location.href);
+    url.searchParams.set('exchange', ex);
+    url.searchParams.set('environment', env);
+    history.replaceState(null, '', url.pathname + '?' + url.searchParams.toString());
+  } catch (_) {}
+}
+
 async function loadRisk() {
   const errEl = document.getElementById('riskError');
-  errEl.textContent = '';
-  const ex = document.getElementById('riskExchange').value;
-  const env = document.getElementById('riskEnv').value;
+  const exEl = document.getElementById('riskExchange');
+  const envEl = document.getElementById('riskEnv');
+  if (!exEl || !envEl) return;
+  if (errEl) errEl.textContent = '';
+  const ex = exEl.value;
+  const env = envEl.value;
+  const scopeKey = `${ex}:${env}`;
+  persistRiskParamsToUrl(ex, env);
+
+  // 切换作用域时中止过期预检并完整清空旧作用域全部指标、横幅与表格
+  if (_lastRiskScopeKey && _lastRiskScopeKey !== scopeKey) {
+    _preflightSeq++;
+    if (_preflightAbortController) { _preflightAbortController.abort(); _preflightAbortController = null; }
+    const pfBox = document.getElementById('preflightBox');
+    if (pfBox) { pfBox.style.display = 'none'; pfBox.innerHTML = ''; }
+    resetRiskViewState(ex, env, 'loading');
+  }
+  _lastRiskScopeKey = scopeKey;
+  renderManualAttention();
+
+  if (_riskAbortController) _riskAbortController.abort();
+  const controller = new AbortController();
+  _riskAbortController = controller;
+  const seq = ++_riskLoadSeq;
   try {
-    const r = await api('GET', `/risk/overview?exchange=${encodeURIComponent(ex)}&environment=${encodeURIComponent(env)}`);
+    const r = await api(
+      'GET',
+      `/risk/overview?exchange=${encodeURIComponent(ex)}&environment=${encodeURIComponent(env)}`,
+      undefined,
+      { signal: controller.signal }
+    );
+    if (seq !== _riskLoadSeq) return;
     const banner = document.getElementById('emergencyBanner');
     if (r.emergency_stop_active) {
       banner.style.display = 'flex';
@@ -101,25 +218,50 @@ async function loadRisk() {
       banner.style.display = 'none';
     }
 
+    const dlBanner = document.getElementById('dailyLossWarningBanner');
+    const disabledCount = Number(r.daily_loss_protection_disabled_count || 0);
+    const otherDisabledCount = Number(r.other_scope_daily_loss_disabled_count || 0);
+    const unknownEnvCount = Number(r.unknown_environment_strategies_count || 0);
+    const warnings = [];
+    if (disabledCount > 0) {
+      const names = (r.daily_loss_protection_disabled_names || []).join('、');
+      warnings.push(`高风险提示：当前作用域有 ${disabledCount} 个运行中策略已关闭日亏损保护${names ? `（${names}）` : ''}，连续亏损时不会自动触发日亏熔断，请谨慎核对阈值。`);
+    } else if (otherDisabledCount > 0) {
+      warnings.push(`其他作用域/已暂停提示：另有 ${otherDisabledCount} 个非当前运行作用域策略关闭了日亏损保护（不计入当前作用域高危数），请在下方策略风控护栏中核对。`);
+    }
+    if (unknownEnvCount > 0) {
+      warnings.push(`环境提示：有 ${unknownEnvCount} 个策略的声明环境未知，未归属为模拟盘，请在下方核对。`);
+    }
+    if (warnings.length) {
+      dlBanner.style.display = 'block';
+      dlBanner.textContent = warnings.join(' ');
+    } else {
+      dlBanner.style.display = 'none';
+      dlBanner.textContent = '';
+    }
+
     const pnlEl = document.getElementById('mTodayPnl');
     if (!r.today_pnl_confirmed) {
-      pnlEl.textContent = '未知';
+      pnlEl.textContent = '未同步';
       pnlEl.className = 'jx-number negative';
-      document.getElementById('mTodayPnlPct').textContent = r.today_pnl_unknown_reason || '数据未确认（Fail Closed）';
+      document.getElementById('mTodayPnlPct').textContent = r.today_pnl_unknown_reason || '账本未同步或不可信（不显示为零，Fail Closed）';
     } else {
-      pnlEl.textContent = `${r.today_net_pnl >= 0 ? '+' : ''}${r.today_net_pnl} U`;
-      pnlEl.className = 'jx-number ' + (r.today_net_pnl > 0 ? 'positive' : r.today_net_pnl < 0 ? 'negative' : 'neutral');
+      const pnlVal = Number(r.today_net_pnl || 0);
+      pnlEl.textContent = `${pnlVal > 0 ? '+' : ''}${pnlVal} U`;
+      pnlEl.className = 'jx-number ' + (pnlVal > 0 ? 'positive' : pnlVal < 0 ? 'negative' : 'neutral');
+      const pctText = r.today_pnl_pct_confirmed ? `${r.today_pnl_pct}%` : '—';
       document.getElementById('mTodayPnlPct').textContent = r.equity_known
-        ? `占账户权益 ${r.today_pnl_pct}% · 权益 ${r.equity} U · 杠杆 ${r.effective_leverage}x`
+        ? `占账户权益 ${pctText} · 权益 ${r.equity} U · 杠杆 ${r.effective_leverage}x`
         : '权益快照未知（请先同步账户）';
     }
 
     const healthEl = document.getElementById('mHealth');
     healthEl.textContent = r.health_label || r.health_status || '—';
     healthEl.className = 'jx-number ' + (r.health_status === 'NORMAL' ? 'positive' : (['CIRCUIT_BROKEN', 'MANUAL_REQUIRED', 'UNKNOWN'].includes(r.health_status) ? 'negative' : 'neutral'));
-    document.getElementById('mScope').textContent = `${(r.exchange || ex).toUpperCase()} · ${r.environment === 'live' ? '实盘' : '模拟盘'} · ${r.account_id_masked || 'UNKNOWN'} · 数据:${r.data_validity}`;
+    document.getElementById('mScope').textContent = `${(r.exchange || ex).toUpperCase()} · ${formatEnvLabel(r.environment)} · ${r.account_id_masked || 'UNKNOWN'} · 数据:${r.data_validity}`;
 
-    document.getElementById('mPositions').textContent = `${r.open_positions_count} / ${r.unknown_orders_count || 0} / ${r.unprotected_positions_count}`;
+    const posCountText = r.positions_source_confirmed === true ? String(r.open_positions_count) : '未知';
+    document.getElementById('mPositions').textContent = `${posCountText} / ${r.unknown_orders_count || 0} / ${r.unprotected_positions_count}`;
     document.getElementById('mUnprotected').textContent = `挂单 ${r.pending_entry_orders_count || 0} · 硬杠杆上限 ${r.hard_leverage_cap}x · 对账:${(r.last_reconciliation && r.last_reconciliation.time) || '—'}`;
 
     document.getElementById('mStrategies').textContent = `${r.enabled_strategies_count} / ${r.total_strategies_count}`;
@@ -129,20 +271,38 @@ async function loadRisk() {
 
     const concEl = document.getElementById('concentrationBox');
     if (!r.concentration.length) {
-      concEl.innerHTML = '<div class="jx-empty"><strong>当前无持仓敞口</strong><p>空仓状态下风险敞口为 0。</p></div>';
+      if (r.positions_source_confirmed === true && r.positions_source_status === 'NO_POSITIONS') {
+        concEl.innerHTML = '<div class="jx-empty"><strong>当前已确认空仓</strong><p>本批次持仓同步已确认无持仓，风险敞口为 0。</p></div>';
+      } else if (r.positions_source_status === 'SCOPE_MISMATCH') {
+        concEl.innerHTML = '<div class="jx-empty"><strong>持仓来源不匹配（未知）</strong><p>检测到跨环境同步来源不匹配，已隐藏不可信明细与敞口，不按空仓或零风险计。</p></div>';
+      } else if (r.positions_source_status === 'SYNC_FAILED') {
+        concEl.innerHTML = '<div class="jx-empty"><strong>持仓同步失败（保留旧记录）</strong><p>最近一次持仓同步失败，不按空仓或零风险计，请核对交易所实际仓位。</p></div>';
+      } else if (r.positions_source_status === 'STALE') {
+        concEl.innerHTML = '<div class="jx-empty"><strong>持仓数据已过期（超过新鲜期）</strong><p>本进程上次持仓同步已超过有效时间窗，不按空仓或零风险计。</p></div>';
+      } else {
+        concEl.innerHTML = '<div class="jx-empty"><strong>持仓状态未知（未确认）</strong><p>当前作用域尚无本进程有效持仓同步证据，不能确认空仓，不按零风险计。</p></div>';
+      }
     } else {
-      concEl.innerHTML = r.concentration.map(p => `
+      concEl.innerHTML = r.concentration.map(p => {
+        const pnlKnown = p.unrealized_pnl_known === true;
+        const pnlVal = Number(p.unrealized_pnl || 0);
+        const unknownLabel = p.unrealized_pnl_status === 'STALE' ? '已过期' : '未确认';
+        const pnlHtml = pnlKnown
+          ? `<span class="jx-number ${pnlVal > 0 ? 'positive' : pnlVal < 0 ? 'negative' : 'neutral'}">${pnlVal > 0 ? '+' : ''}${escapeHtml(pnlVal)} U</span>`
+          : `<span class="jx-number neutral">${unknownLabel}</span>`;
+        return `
         <div class="jx-compact-row">
           <div>
             <strong>${escapeHtml(p.symbol)} · ${p.side === 'long' ? '多' : '空'} ${escapeHtml(p.leverage)}x</strong>
-            <small>估算名义 ${escapeHtml(p.notional_est)} U（占比 ${escapeHtml(p.share_pct)}%）· 保证金 ${escapeHtml(p.margin)} U</small>
+            <small>${escapeHtml((p.exchange || '').toUpperCase())} · ${escapeHtml(formatEnvLabel(p.environment))} · 估算名义 ${escapeHtml(p.notional_est)} U（占比 ${escapeHtml(p.share_pct)}%）· 保证金 ${escapeHtml(p.margin)} U</small>
           </div>
           <div>
-            <span class="jx-number ${p.unrealized_pnl >= 0 ? 'positive' : 'negative'}">${p.unrealized_pnl >= 0 ? '+' : ''}${escapeHtml(p.unrealized_pnl)} U</span>
+            ${pnlHtml}
             <small>${p.has_tpsl ? '已挂 TP/SL' : '<span class="negative">待核实保护单</span>'}</small>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     const alertsEl = document.getElementById('alertsBox');
@@ -166,14 +326,22 @@ async function loadRisk() {
     } else {
       tbody.innerHTML = r.strategy_guards.map(g => {
         const tripped = g.consecutive_errors >= g.max_consecutive_errors;
+        let dailyLossHtml;
+        if (g.daily_loss_protection_active === false) {
+          dailyLossHtml = '<span class="jx-status warning">已关闭 · 无日亏保护</span>';
+        } else if (g.max_daily_loss_pct > 0) {
+          dailyLossHtml = `${escapeHtml(g.max_daily_loss_pct)}%`;
+        } else {
+          dailyLossHtml = '<span class="jx-status neutral">已启用（账本校验生效）</span>';
+        }
         return `
           <tr>
-            <td><strong>${escapeHtml(g.name)}</strong><br><small class="jx-muted">${escapeHtml(g.mode)} · ${escapeHtml(g.timeframe)}</small></td>
+            <td><strong>${escapeHtml(g.name)}</strong><br><small class="jx-muted">${escapeHtml(g.mode)} · ${escapeHtml(g.timeframe)} · <span class="jx-status ${envStatusKind(g.execution_environment)}">${escapeHtml((g.exchange || 'okx').toUpperCase())} · ${escapeHtml(formatEnvLabel(g.execution_environment))}</span></small></td>
             <td><span class="jx-status ${g.enabled ? 'positive' : 'neutral'}">${g.enabled ? '运行中' : '已暂停'}</span></td>
             <td>${escapeHtml(g.position_usdt)} U · ${escapeHtml(g.leverage)}x</td>
             <td>${g.min_confidence ? '≥ ' + escapeHtml(g.min_confidence) : '不限'} / ${g.min_rr_ratio ? '≥ ' + escapeHtml(g.min_rr_ratio) : '不限'}</td>
             <td>${g.cooldown_minutes ? escapeHtml(g.cooldown_minutes) + 'm' : '不限'} / ${g.max_open_positions ? escapeHtml(g.max_open_positions) + '仓' : '不限'}</td>
-            <td>${g.max_daily_loss_pct ? escapeHtml(g.max_daily_loss_pct) + '%' : '不限'}</td>
+            <td>${dailyLossHtml}</td>
             <td><span class="${tripped ? 'negative fw-semibold' : ''}">${escapeHtml(g.consecutive_errors)} / ${escapeHtml(g.max_consecutive_errors)}</span></td>
             <td class="text-end">
               ${g.consecutive_errors > 0 ? `<button type="button" class="btn btn-sm btn-outline-secondary" onclick="resetErrors(${g.id}, this)">重置异常</button>` : ''}
@@ -184,7 +352,12 @@ async function loadRisk() {
       }).join('');
     }
   } catch (e) {
-    errEl.textContent = '读取风控数据失败：' + e.message;
+    if (e && e.name === 'AbortError') return;
+    if (seq !== _riskLoadSeq) return;
+    if (errEl) errEl.textContent = '读取风控数据失败：' + e.message;
+    resetRiskViewState(ex, env, 'error');
+  } finally {
+    if (_riskAbortController === controller) _riskAbortController = null;
   }
 }
 
@@ -239,7 +412,11 @@ async function closeAllPositions() {
     const res = await api('POST', '/risk/close-all', { exchanges: [ex], environment: env, all_configured_accounts: false });
     showToast(res.message, res.ok ? 'success' : 'error');
     if (res.manual_attention_items && res.manual_attention_items.length) {
-      document.getElementById('riskError').textContent = '需人工核对事项：' + res.manual_attention_items.map(i => `${i.exchange || ex} ${i.symbol || ''}: ${i.reason}`).join('；');
+      window._jxManualAttention = {
+        scopeLabel: `${ex.toUpperCase()} · ${formatEnvLabel(env)}`,
+        text: res.manual_attention_items.map(i => `${i.exchange || ex} ${i.symbol || ''}: ${i.reason}`).join('；'),
+      };
+      renderManualAttention();
     }
     await loadRisk();
   } catch (e) {
@@ -254,13 +431,23 @@ async function runPreflight() {
   const env = document.getElementById('riskEnv').value;
   const btn = document.getElementById('preflightBtn');
   const box = document.getElementById('preflightBox');
+  if (_preflightAbortController) _preflightAbortController.abort();
+  const controller = new AbortController();
+  _preflightAbortController = controller;
+  const seq = ++_preflightSeq;
   setLoading(btn, true);
   try {
-    const r = await api('GET', `/risk/preflight?exchange=${encodeURIComponent(ex)}&environment=${encodeURIComponent(env)}`);
+    const r = await api(
+      'GET',
+      `/risk/preflight?exchange=${encodeURIComponent(ex)}&environment=${encodeURIComponent(env)}`,
+      undefined,
+      { signal: controller.signal }
+    );
+    if (seq !== _preflightSeq) return;
     box.style.display = 'block';
     box.innerHTML = `
       <div class="jx-section-head">
-        <h2>实盘/环境只读健康检查 (${escapeHtml(r.exchange.toUpperCase())} · ${r.environment === 'live' ? '实盘' : '模拟盘'})</h2>
+        <h2>实盘/环境只读健康检查 (${escapeHtml(r.exchange.toUpperCase())} · ${escapeHtml(formatEnvLabel(r.environment))})</h2>
         <span class="jx-status ${r.ok ? 'positive' : 'negative'}">${r.ok ? '阻断项全部通过' : '阻断失败 ' + r.blocker_failures + ' 项'}</span>
       </div>
       ${r.items.map(it => `
@@ -271,8 +458,11 @@ async function runPreflight() {
       `).join('')}
     `;
   } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== _preflightSeq) return;
     showToast('健康检查失败：' + e.message, 'error');
   } finally {
+    if (_preflightAbortController === controller) _preflightAbortController = null;
     setLoading(btn, false);
   }
 }
@@ -290,6 +480,7 @@ async function resetErrors(id, btn) {
   }
 }
 
+syncRiskControlsFromUrl();
 loadRisk();
 </script>
 {% endblock %}

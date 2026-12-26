@@ -3,10 +3,11 @@
  */
 
 // ─── API helper ────────────────────────────────────
-async function api(method, path, body) {
+async function api(method, path, body, extraOpts) {
   const opts = {
     method,
     headers: { 'Content-Type': 'application/json' },
+    ...(extraOpts || {}),
   };
   if (body !== undefined) opts.body = JSON.stringify(body);
   const resp = await fetch('/api' + path, opts);
@@ -39,9 +40,14 @@ function showToast(message, type = 'success') {
     <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button></div></div>`;
   container.insertAdjacentHTML('beforeend', html);
   const el = container.lastElementChild;
-  const toast = new bootstrap.Toast(el, { delay: 4000 });
-  toast.show();
-  el.addEventListener('hidden.bs.toast', () => el.remove());
+  if (typeof bootstrap !== 'undefined' && bootstrap.Toast) {
+    const toast = new bootstrap.Toast(el, { delay: 4000 });
+    toast.show();
+    el.addEventListener('hidden.bs.toast', () => el.remove());
+  } else {
+    el.classList.add('show');
+    setTimeout(() => el.remove(), 4000);
+  }
 }
 
 function escapeHtml(str) {

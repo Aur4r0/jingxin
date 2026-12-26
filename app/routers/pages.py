@@ -19,6 +19,7 @@ from app.routers.strategies import DEFAULT_PROMPT_TEMPLATE
 
 router = APIRouter(tags=["pages"])
 
+from app import __version__ as APP_VERSION
 from app.config import settings
 from app.security import verify_password
 
@@ -82,6 +83,7 @@ from app.ui_views import ui_number, ui_tone, utc_iso, position_pnl, execution_st
 
 templates.env.filters.update(ui_number=ui_number, ui_tone=ui_tone, utc_iso=utc_iso)
 templates.env.globals['execution_state'] = execution_state
+templates.env.globals['app_version'] = APP_VERSION
 
 
 # ─── Page Routes ─────────────────────────────────────
@@ -409,15 +411,59 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
     positions = db.query(Position).all()
     strategies = db.query(Strategy).all()
     logs = db.query(StrategyLog).order_by(StrategyLog.created_at.desc()).limit(5).all()
+    cfg = db.query(SystemConfig).first()
+    from app.routers.system import okx_credentials_status
+    if cfg is None or cfg.okx_simulated is None:
+        okx_env_mode = "unknown"
+    else:
+        sim_cred_status, live_cred_status = okx_credentials_status(cfg)
+        if not bool(cfg.okx_simulated):
+            okx_env_mode = (
+                "live_decrypt_failed" if live_cred_status == "decrypt_failed"
+                else "live" if live_cred_status == "configured"
+                else "live_unconfigured"
+            )
+        else:
+            okx_env_mode = (
+                "sim_decrypt_failed" if sim_cred_status == "decrypt_failed"
+                else "demo" if sim_cred_status == "configured"
+                else "unconfigured_default_demo"
+            )
+
+    seen_envs = set()
+    for p in positions:
+        e = (getattr(p, "environment", None) or "").strip().lower()
+        seen_envs.add(e if e in ("demo", "live") else "unknown")
+    snap_scopes = set()
+    for s in snapshots:
+        e = (getattr(s, "environment", None) or "").strip().lower()
+        seen_envs.add(e if e in ("demo", "live") else "unknown")
+        snap_scopes.add((
+            (getattr(s, "exchange", None) or "").strip().lower() or "unknown",
+            e if e in ("demo", "live") else "unknown",
+            (getattr(s, "account_id", None) or "").strip() or "LEGACY",
+        ))
+    for st in strategies:
+        e = (getattr(st, "execution_environment", None) or "").strip().lower()
+        seen_envs.add(e if e in ("demo", "live") else "unknown")
+    overview_scope = "mixed" if (len(seen_envs) > 1 or "unknown" in seen_envs) else "all"
+    chart_mixed = len(snap_scopes) > 1 or any(sc[1] == "unknown" or sc[2] == "LEGACY" for sc in snap_scopes)
+
     latest = snapshots[-1] if snapshots else None
-    from app.runtime_status import snapshot
+    from app.runtime_status import evaluate_positions_pnl_trust, snapshot
+    pnl_trust = evaluate_positions_pnl_trust(positions)
+    position_pnl_trust = {p.id: pnl_trust["per_position"][id(p)] for p in positions}
     return templates.TemplateResponse(request, "overview.html", {
         "active_page": "overview", "latest": latest,
+        "okx_env_mode": okx_env_mode, "overview_scope": overview_scope,
+        "chart_mixed": chart_mixed,
         "positions": positions, "strategy_count": len(strategies),
         "enabled_count": sum(bool(s.enabled) for s in strategies),
-        "pnl": position_pnl(positions),
+        "pnl": pnl_trust["total_pnl"],
+        "pnl_status": pnl_trust["status"],
+        "position_pnl_trust": position_pnl_trust,
         "runtime": snapshot(),
         "logs": logs, "strategy_names": {s.id: s.name for s in strategies},
-        "chart_data": [{"time": s.timestamp.isoformat() + "Z", "equity": s.total_equity} for s in snapshots],
+        "chart_data": [] if chart_mixed else [{"time": s.timestamp.isoformat() + "Z", "equity": s.total_equity} for s in snapshots],
         "position_time": max((p.updated_at for p in positions if p.updated_at), default=None),
     })
