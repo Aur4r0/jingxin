@@ -50,6 +50,8 @@ class OrderLifecycleAndIdempotencyTests(unittest.TestCase):
         self.assertEqual(adapter.place_order.call_count, 1)
 
         # Attempt 2 at 10:01:01 (same signal candle): MUST NOT call place_order again; MUST fetch_order & protect!
+        adapter.fetch_positions.return_value = [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}]
+        adapter.fetch_protection_orders.return_value = None
         adapter.fetch_order.return_value = {"id": "ex-ord-99", "status": "closed", "filled": 2, "average": 100.5, "fee": {"cost": 0.1}}
         adapter.place_tp_sl.return_value = {"tp_order_id": "tp-99", "sl_order_id": "sl-99"}
         out2 = self.svc.execute_open_order(
@@ -123,12 +125,17 @@ class OrderLifecycleAndIdempotencyTests(unittest.TestCase):
         self.assertEqual(db.query(Trade).count(), 1)
         self.assertEqual(db.query(RiskEvent).filter(RiskEvent.event_type == "protection_failed").count(), 1)
 
-        # Restart recovery reconciles and attaches full protection
+        # Restart recovery reconciles and fills ONLY the missing SL gap without overwriting tp-only!
+        adapter.fetch_positions.return_value = [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 3.0}]
+        adapter.fetch_protection_orders.return_value = [
+            {"order_id": "tp-only", "leg": "tp", "quantity": Decimal("3"), "trigger_price": "110", "status": "active"}
+        ]
         adapter.fetch_order.return_value = {"id": "ex-pf1", "status": "closed", "filled": 3, "average": 100.0}
-        adapter.place_tp_sl.return_value = {"tp_order_id": "tp-rec", "sl_order_id": "sl-rec"}
+        adapter.place_single_protection.return_value = {"order_id": "sl-rec", "status": "active", "error": ""}
         reports = self.svc.recover_unfinished_intents(db, lambda ex, env, acct: adapter)
         self.assertEqual(len(reports), 1)
         self.assertEqual(reports[0]["protection_state"], ProtectionState.PROTECTED.value)
+        adapter.place_single_protection.assert_called_once()
         db.close()
 
 

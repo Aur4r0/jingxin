@@ -1483,13 +1483,32 @@ def record_equity_snapshot():
 
 
 def sync_fills_job():
+    from app.accounting.pnl_service import LedgerSyncStatus, record_ledger_sync_state
+    from app.execution.context import load_venue_credentials
     from app.fill_ledger import sync_demo_fills
     from app.runtime_status import record
     db = SessionLocal()
     try:
         from app.models import SystemConfig
         cfg = db.query(SystemConfig).first()
-        if cfg is None or not cfg.okx_simulated:
+        if cfg is None:
+            record('fills', False, '系统配置未初始化，成交同步未运行')
+            return
+        if not cfg.okx_simulated:
+            # UI switched to live view: mark okx/live as UNSUPPORTED if configured,
+            # and NEVER overwrite okx/demo's persisted LedgerSyncState!
+            live_creds = load_venue_credentials(cfg, 'okx', 'live')
+            if live_creds.is_complete:
+                record_ledger_sync_state(
+                    db,
+                    exchange='okx',
+                    environment='live',
+                    account_id=live_creds.account_id,
+                    status=LedgerSyncStatus.UNSUPPORTED,
+                    is_complete=False,
+                    error_message='OKX 实盘自动成交同步尚未启用（UNSUPPORTED）',
+                    commit=True,
+                )
             record('fills', False, '成交同步仅支持模拟盘，当前未运行')
             return
         result = sync_demo_fills(db)

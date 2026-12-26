@@ -231,6 +231,61 @@ class BybitAdapter(ExchangeAdapter):
             res["errors"].append(f"Bybit TPSL: {redact_sensitive(exc)}")
         return res
 
+    def place_single_protection(
+        self,
+        symbol: str,
+        side: str,
+        leg: str,
+        size: Decimal,
+        trigger_price: Decimal,
+        *,
+        client_order_id: str = "",
+    ) -> dict[str, Any]:
+        ccxt_sym = to_ccxt_swap_symbol(symbol)
+        leg_norm = str(leg or "").strip().lower()
+        if leg_norm not in ("tp", "sl"):
+            raise ValueError(f"无效保护单类型: {leg!r}")
+        params: dict[str, Any] = {"tpslMode": "Partial", "tpSize": decimal_str(size)} if leg_norm == "tp" else {"tpslMode": "Partial", "slSize": decimal_str(size)}
+        if leg_norm == "tp":
+            params["takeProfit"] = decimal_str(trigger_price)
+        else:
+            params["stopLoss"] = decimal_str(trigger_price)
+        try:
+            self._client.set_trading_stop(ccxt_sym, params=params)
+            oid = client_order_id or f"bybit-{leg_norm}"
+            return {"order_id": oid, "status": "active", "error": ""}
+        except Exception as exc:
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                raise classified from None
+            return {"order_id": "", "status": "failed", "error": f"Bybit {leg_norm.upper()}: {redact_sensitive(exc)}"}
+
+    def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]]:
+        close_side = "sell" if side == "long" else "buy"
+        orders = self.fetch_open_orders(symbol)
+        items: list[dict[str, Any]] = []
+        for o in orders:
+            info = o.get("info") if isinstance(o.get("info"), dict) else {}
+            stop_type = str(info.get("stopOrderType") or "").lower()
+            oside = str(o.get("side") or "").lower()
+            if oside and oside != close_side:
+                continue
+            if "takeprofit" in stop_type:
+                leg = "tp"
+            elif "stoploss" in stop_type:
+                leg = "sl"
+            else:
+                continue
+            items.append({
+                "order_id": str(o.get("id") or ""),
+                "client_order_id": str(o.get("clientOrderId") or info.get("orderLinkId") or ""),
+                "leg": leg,
+                "quantity": to_decimal(o.get("remaining") or o.get("amount"), default=Decimal("0")),
+                "trigger_price": str(info.get("triggerPrice") or o.get("stopPrice") or ""),
+                "status": "active",
+            })
+        return items
+
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         ccxt_sym = to_ccxt_swap_symbol(symbol)
         try:

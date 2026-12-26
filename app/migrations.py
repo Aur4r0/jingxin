@@ -17,7 +17,7 @@ from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "2.1.0"
+SCHEMA_VERSION = "2.1.2"
 
 _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "system_config": [
@@ -108,6 +108,29 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
         ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
     ],
+    "execution_intents": [
+        ("tp_protected_quantity", "VARCHAR(80) DEFAULT '0'"),
+        ("sl_protected_quantity", "VARCHAR(80) DEFAULT '0'"),
+    ],
+    "ledger_sync_states": [
+        ("status", "VARCHAR(20) NOT NULL DEFAULT 'NEVER_SYNCED'"),
+        ("last_attempt_at", "DATETIME"),
+        ("last_success_at", "DATETIME"),
+        ("covered_utc_day_start", "DATETIME"),
+        ("covered_utc_day_end", "DATETIME"),
+        ("is_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("error_message", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "DATETIME"),
+    ],
+    "protection_orders": [
+        ("exchange_order_id", "VARCHAR(100) NOT NULL DEFAULT ''"),
+        ("client_order_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("trigger_price", "VARCHAR(80) NOT NULL DEFAULT ''"),
+        ("quantity", "VARCHAR(80) NOT NULL DEFAULT '0'"),
+        ("status", "VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'"),
+        ("error_message", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "DATETIME"),
+    ],
 }
 
 _INDEX_STATEMENTS: tuple[str, ...] = (
@@ -121,6 +144,9 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_intents_scope_state ON execution_intents (exchange, environment, account_id, order_state)",
     "CREATE INDEX IF NOT EXISTS ix_intents_client_order_id ON execution_intents (client_order_id)",
     "CREATE INDEX IF NOT EXISTS ix_risk_events_scope_time ON risk_events (exchange, environment, account_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_ledger_sync_scope ON ledger_sync_states (exchange, environment, account_id)",
+    "CREATE INDEX IF NOT EXISTS ix_protection_orders_intent ON protection_orders (intent_id, leg, status)",
+    "CREATE INDEX IF NOT EXISTS ix_protection_orders_scope ON protection_orders (exchange, environment, account_id, symbol, side)",
 )
 
 
@@ -153,6 +179,49 @@ def run_sqlite_migrations(db_path: str | Path) -> dict[str, object]:
                 if col_name not in existing:
                     cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
                     added_columns.append(f"{table}.{col_name}")
+
+        # Ensure v2.1.2 tables exist on upgraded legacy SQLite databases
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ledger_sync_states (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                exchange VARCHAR(20) NOT NULL,
+                environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'NEVER_SYNCED',
+                last_attempt_at DATETIME,
+                last_success_at DATETIME,
+                covered_utc_day_start DATETIME,
+                covered_utc_day_end DATETIME,
+                is_complete INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT NOT NULL DEFAULT '',
+                updated_at DATETIME,
+                CONSTRAINT uq_ledger_sync_state_scope UNIQUE (exchange, environment, account_id)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS protection_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                intent_id VARCHAR(64) NOT NULL,
+                exchange VARCHAR(20) NOT NULL,
+                environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL,
+                symbol VARCHAR(50) NOT NULL,
+                side VARCHAR(10) NOT NULL,
+                leg VARCHAR(10) NOT NULL,
+                exchange_order_id VARCHAR(100) NOT NULL DEFAULT '',
+                client_order_id VARCHAR(64) NOT NULL DEFAULT '',
+                trigger_price VARCHAR(80) NOT NULL DEFAULT '',
+                quantity VARCHAR(80) NOT NULL DEFAULT '0',
+                status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at DATETIME,
+                updated_at DATETIME
+            )
+            """
+        )
 
         # Ensure schema_migrations tracking table exists
         cursor.execute(

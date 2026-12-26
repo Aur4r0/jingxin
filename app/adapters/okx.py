@@ -357,6 +357,101 @@ class OKXAdapter(ExchangeAdapter):
 
         return result
 
+    def place_single_protection(
+        self,
+        symbol: str,
+        side: str,
+        leg: str,
+        size: Decimal,
+        trigger_price: Decimal,
+        *,
+        client_order_id: str = "",
+    ) -> dict[str, Any]:
+        self._ensure_markets()
+        target = to_canonical_swap_symbol(symbol)
+        close_side = "sell" if side == "long" else "buy"
+        qty = float(size)
+        px_str = decimal_str(trigger_price)
+        leg_norm = str(leg or "").strip().lower()
+        if leg_norm not in ("tp", "sl"):
+            raise ValueError(f"无效保护单类型: {leg!r}")
+
+        params: dict[str, Any] = {
+            "tdMode": "isolated",
+            "posSide": side,
+            "ordType": "conditional",
+            "triggerPxType": "last",
+        }
+        if leg_norm == "tp":
+            params["tpTriggerPx"] = px_str
+            params["tpOrdPx"] = "-1"
+        else:
+            params["slTriggerPx"] = px_str
+            params["slOrdPx"] = "-1"
+        if client_order_id:
+            params["algoClOrdId"] = client_order_id[:32]
+
+        try:
+            ord_res = self._client.create_order(target, "market", close_side, qty, params=params)
+            oid = str((ord_res or {}).get("id") or "")
+            return {"order_id": oid, "status": "active" if oid else "failed", "error": "" if oid else "交易所未返回保护单 ID"}
+        except Exception as exc:
+            if _is_pos_side_error(exc):
+                fallback = dict(params)
+                fallback.pop("posSide", None)
+                try:
+                    ord_res = self._client.create_order(target, "market", close_side, qty, params=fallback)
+                    oid = str((ord_res or {}).get("id") or "")
+                    return {"order_id": oid, "status": "active" if oid else "failed", "error": "" if oid else "交易所未返回保护单 ID"}
+                except Exception as exc2:
+                    classified = classify_ccxt_error(exc2, operation="place_order")
+                    if isinstance(classified, OrderUnknownError):
+                        raise classified from None
+                    return {"order_id": "", "status": "failed", "error": f"{leg_norm.upper()}: {redact_sensitive(exc2)}"}
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                raise classified from None
+            return {"order_id": "", "status": "failed", "error": f"{leg_norm.upper()}: {redact_sensitive(exc)}"}
+
+    def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]]:
+        target = to_canonical_swap_symbol(symbol)
+        items: list[dict[str, Any]] = []
+        for ord_type in ("conditional", "oco"):
+            try:
+                resp = self._client.privateGetTradePendingAlgoOrders({
+                    "instType": "SWAP",
+                    "instId": target,
+                    "ordType": ord_type,
+                })
+            except Exception as exc:
+                raise classify_ccxt_error(exc, operation="fetch_protection_orders") from None
+            for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
+                pos_side = str(order.get("posSide", "")).lower()
+                if pos_side and pos_side != side.lower() and pos_side != "net":
+                    continue
+                algo_id = str(order.get("algoId") or "")
+                cl_id = str(order.get("algoClOrdId") or "")
+                sz = to_decimal(order.get("sz"), default=Decimal("0"))
+                if order.get("tpTriggerPx"):
+                    items.append({
+                        "order_id": algo_id,
+                        "client_order_id": cl_id,
+                        "leg": "tp",
+                        "quantity": sz,
+                        "trigger_price": str(order.get("tpTriggerPx")),
+                        "status": "active",
+                    })
+                if order.get("slTriggerPx"):
+                    items.append({
+                        "order_id": algo_id,
+                        "client_order_id": cl_id,
+                        "leg": "sl",
+                        "quantity": sz,
+                        "trigger_price": str(order.get("slTriggerPx")),
+                        "status": "active",
+                    })
+        return items
+
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         target = to_canonical_swap_symbol(symbol)
         to_cancel = []

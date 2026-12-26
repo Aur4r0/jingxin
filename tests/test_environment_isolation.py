@@ -112,16 +112,26 @@ class EnvironmentIsolationTests(unittest.TestCase):
     def test_concurrent_demo_and_live_adapter_access_isolated(self):
         cfg = self._make_cfg()
         results: dict[str, tuple[str, str | None]] = {}
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
 
         def worker(env: str):
-            ctx, creds = build_execution_context(cfg, exchange="okx", environment=env)
-            adapter = get_adapter(ctx, creds)
-            results[env] = (adapter.client.apiKey, adapter.client.headers.get("x-simulated-trading"))
+            try:
+                barrier.wait(timeout=5.0)
+                ctx, creds = build_execution_context(cfg, exchange="okx", environment=env)
+                adapter = get_adapter(ctx, creds)
+                results[env] = (adapter.client.apiKey, adapter.client.headers.get("x-simulated-trading"))
+            except BaseException as exc:
+                errors.append(exc)
+                barrier.abort()
 
         t1 = threading.Thread(target=worker, args=("demo",))
         t2 = threading.Thread(target=worker, args=("live",))
-        t1.start(); t2.start(); t1.join(); t2.join()
+        t1.start(); t2.start(); t1.join(timeout=10.0); t2.join(timeout=10.0)
 
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
         self.assertEqual(results["demo"], ("sim-key-1", "1"))
         self.assertEqual(results["live"], ("live-key-1", None))
 

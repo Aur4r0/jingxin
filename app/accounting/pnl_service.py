@@ -1,41 +1,423 @@
-"""Single Source of Truth for scoped PnL, fees, and daily loss checks (P0-03)."""
+"""Single Source of Truth for scoped PnL, fees, daily loss checks, and persistent LedgerSyncState (v2.1.2 P0-01)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError, OperationalError
+
 from app.decimal_utils import to_decimal
-from app.models import ExecutionFill, Position, Trade
-from app.runtime_status import snapshot as runtime_snapshot
+from app.models import ExecutionFill, LedgerSyncState, Position, Trade
 from app.time_utils import utc_day_start_naive, utc_now_naive
 
 DEFAULT_MAX_SYNC_AGE_MINUTES = 15
 
 
-def get_runtime_ledger_sync_state() -> tuple[bool | None, datetime | None, str]:
-    """Unified ledger sync state reader from runtime_status for execution, risk overview, and reports."""
-    rt = runtime_snapshot()
-    fills_rt = rt.get("fills") or {}
-    if not fills_rt:
-        return None, None, ""
-    ok = fills_rt.get("ok")
-    msg = str(fills_rt.get("message") or "")
-    last_sync_at: datetime | None = None
-    ts_raw = fills_rt.get("last_success") or fills_rt.get("checked_at")
-    if ts_raw:
+class LedgerSyncStatus(str, Enum):
+    """Seven explicit persisted ledger sync states (v2.1.2 P0-01)."""
+    NEVER_SYNCED = "NEVER_SYNCED"
+    SYNCING = "SYNCING"
+    OK = "OK"
+    STALE = "STALE"
+    PARTIAL = "PARTIAL"
+    FAILED = "FAILED"
+    UNSUPPORTED = "UNSUPPORTED"
+
+
+VALID_LEDGER_SYNC_STATUSES = frozenset(s.value for s in LedgerSyncStatus)
+
+
+@dataclass(frozen=True)
+class ScopedLedgerSyncInfo:
+    exchange: str
+    environment: str
+    account_id: str
+    status: LedgerSyncStatus
+    stored_status: str
+    trusted: bool
+    is_complete: bool
+    last_attempt_at: datetime | None = None
+    last_success_at: datetime | None = None
+    covered_utc_day_start: datetime | None = None
+    covered_utc_day_end: datetime | None = None
+    error_message: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "exchange": self.exchange,
+            "environment": self.environment,
+            "account_id": self.account_id,
+            "status": self.status.value,
+            "stored_status": self.stored_status,
+            "trusted": self.trusted,
+            "is_complete": self.is_complete,
+            "last_attempt_at": self.last_attempt_at.isoformat() + "Z" if self.last_attempt_at else None,
+            "last_success_at": self.last_success_at.isoformat() + "Z" if self.last_success_at else None,
+            "covered_utc_day_start": self.covered_utc_day_start.isoformat() + "Z" if self.covered_utc_day_start else None,
+            "covered_utc_day_end": self.covered_utc_day_end.isoformat() + "Z" if self.covered_utc_day_end else None,
+            "error_message": self.error_message,
+            "reason": self.reason,
+        }
+
+
+def _normalize_scope(exchange: str, environment: str, account_id: str) -> tuple[str, str, str]:
+    ex = (exchange or "").strip().lower()
+    env = (environment or "").strip().lower()
+    acct = (account_id or "").strip()
+    return ex, env, acct
+
+
+def _is_valid_scope(ex: str, env: str, acct: str) -> bool:
+    if not ex or not env or not acct:
+        return False
+    if acct.startswith("UNCONFIGURED:") or acct in ("LEGACY", "UNKNOWN"):
+        return False
+    return True
+
+
+def record_ledger_sync_state(
+    db,
+    *,
+    exchange: str,
+    environment: str,
+    account_id: str,
+    status: LedgerSyncStatus | str,
+    attempt_at: datetime | None = None,
+    success_at: datetime | None = None,
+    covered_utc_day_start: datetime | None = None,
+    covered_utc_day_end: datetime | None = None,
+    is_complete: bool | None = None,
+    error_message: str = "",
+    commit: bool = True,
+) -> LedgerSyncState:
+    """Persistently upsert LedgerSyncState strictly scoped by (exchange, environment, account_id)."""
+    ex, env, acct = _normalize_scope(exchange, environment, account_id)
+    if not _is_valid_scope(ex, env, acct):
+        raise ValueError(f"无效的账本同步作用域: ({ex!r}, {env!r}, {acct!r})")
+
+    st = LedgerSyncStatus(status) if not isinstance(status, LedgerSyncStatus) else status
+    now = attempt_at or utc_now_naive()
+
+    row = (
+        db.query(LedgerSyncState)
+        .filter(
+            LedgerSyncState.exchange == ex,
+            LedgerSyncState.environment == env,
+            LedgerSyncState.account_id == acct,
+        )
+        .first()
+    )
+    if row is None:
+        row = LedgerSyncState(
+            exchange=ex,
+            environment=env,
+            account_id=acct,
+            status=st.value,
+            is_complete=False,
+            error_message="",
+        )
+        db.add(row)
+
+    row.status = st.value
+    if attempt_at is not None or st in (
+        LedgerSyncStatus.SYNCING,
+        LedgerSyncStatus.OK,
+        LedgerSyncStatus.PARTIAL,
+        LedgerSyncStatus.FAILED,
+        LedgerSyncStatus.UNSUPPORTED,
+    ):
+        row.last_attempt_at = now
+
+    if st == LedgerSyncStatus.OK:
+        eff_success = success_at or now
+        row.last_success_at = eff_success
+        row.covered_utc_day_start = covered_utc_day_start or utc_day_start_naive(eff_success)
+        row.covered_utc_day_end = covered_utc_day_end or eff_success
+        row.is_complete = True if is_complete is None else bool(is_complete)
+        row.error_message = ""
+    else:
+        if success_at is not None:
+            row.last_success_at = success_at
+        if covered_utc_day_start is not None:
+            row.covered_utc_day_start = covered_utc_day_start
+        if covered_utc_day_end is not None:
+            row.covered_utc_day_end = covered_utc_day_end
+        if is_complete is not None:
+            row.is_complete = bool(is_complete)
+        elif st in (
+            LedgerSyncStatus.NEVER_SYNCED,
+            LedgerSyncStatus.PARTIAL,
+            LedgerSyncStatus.FAILED,
+            LedgerSyncStatus.UNSUPPORTED,
+        ):
+            row.is_complete = False
+        if error_message or st != LedgerSyncStatus.SYNCING:
+            row.error_message = str(error_message or "")
+
+    row.updated_at = utc_now_naive()
+    if commit:
         try:
-            dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
-            last_sync_at = dt.replace(tzinfo=None)
-        except Exception:
-            last_sync_at = None
-    if ok is True:
-        return True, last_sync_at, msg
-    if ok is False:
-        return False, last_sync_at, msg
-    return None, last_sync_at, msg
+            db.commit()
+            db.refresh(row)
+        except IntegrityError:
+            db.rollback()
+            existing = (
+                db.query(LedgerSyncState)
+                .filter(
+                    LedgerSyncState.exchange == ex,
+                    LedgerSyncState.environment == env,
+                    LedgerSyncState.account_id == acct,
+                )
+                .one()
+            )
+            existing.status = row.status
+            existing.last_attempt_at = row.last_attempt_at
+            if row.last_success_at is not None:
+                existing.last_success_at = row.last_success_at
+            if row.covered_utc_day_start is not None:
+                existing.covered_utc_day_start = row.covered_utc_day_start
+            if row.covered_utc_day_end is not None:
+                existing.covered_utc_day_end = row.covered_utc_day_end
+            existing.is_complete = row.is_complete
+            existing.error_message = row.error_message
+            existing.updated_at = utc_now_naive()
+            db.commit()
+            db.refresh(existing)
+            return existing
+    return row
+
+
+def get_scoped_ledger_sync_state(
+    db,
+    *,
+    exchange: str,
+    environment: str,
+    account_id: str,
+    now_utc: datetime | None = None,
+    max_sync_age_minutes: int = DEFAULT_MAX_SYNC_AGE_MINUTES,
+    required_utc_day_start: datetime | None = None,
+) -> ScopedLedgerSyncInfo:
+    """Read persisted LedgerSyncState strictly for (exchange, environment, account_id).
+
+    NEVER reads global runtime_status['fills'] and NEVER infers trust from historical fills.
+    """
+    ex, env, acct = _normalize_scope(exchange, environment, account_id)
+    now_ref = now_utc or utc_now_naive()
+    req_day_start = required_utc_day_start or utc_day_start_naive(now_ref)
+
+    if not _is_valid_scope(ex, env, acct):
+        return ScopedLedgerSyncInfo(
+            exchange=ex or "UNKNOWN",
+            environment=env or "UNKNOWN",
+            account_id=acct or "UNKNOWN",
+            status=LedgerSyncStatus.NEVER_SYNCED,
+            stored_status=LedgerSyncStatus.NEVER_SYNCED.value,
+            trusted=False,
+            is_complete=False,
+            reason="账户作用域无效或未配置，无法确认账本同步状态",
+        )
+
+    try:
+        row = (
+            db.query(LedgerSyncState)
+            .filter(
+                LedgerSyncState.exchange == ex,
+                LedgerSyncState.environment == env,
+                LedgerSyncState.account_id == acct,
+            )
+            .first()
+        )
+    except OperationalError:
+        # Backward-compatibility safety if called against an unmigrated legacy DB
+        row = None
+
+    if row is None:
+        return ScopedLedgerSyncInfo(
+            exchange=ex,
+            environment=env,
+            account_id=acct,
+            status=LedgerSyncStatus.NEVER_SYNCED,
+            stored_status=LedgerSyncStatus.NEVER_SYNCED.value,
+            trusted=False,
+            is_complete=False,
+            reason=f"账户 {ex}/{env} 从未完成持久化成交账本同步（NEVER_SYNCED，Fail Closed）",
+        )
+
+    try:
+        stored = LedgerSyncStatus(str(row.status or LedgerSyncStatus.NEVER_SYNCED.value))
+    except ValueError:
+        stored = LedgerSyncStatus.FAILED
+
+    err_msg = str(row.error_message or "")
+
+    if stored == LedgerSyncStatus.NEVER_SYNCED:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.NEVER_SYNCED, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=err_msg or f"账户 {ex}/{env} 尚未完成成交账本同步（NEVER_SYNCED）",
+        )
+
+    if stored == LedgerSyncStatus.SYNCING:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.SYNCING, stored_status=stored.value,
+            trusted=False, is_complete=bool(row.is_complete),
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=f"账户 {ex}/{env} 成交账本正在同步中（SYNCING），同步完成前不可信",
+        )
+
+    if stored == LedgerSyncStatus.FAILED:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.FAILED, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=err_msg or f"账户 {ex}/{env} 成交账本同步失败（FAILED，Fail Closed）",
+        )
+
+    if stored == LedgerSyncStatus.PARTIAL:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.PARTIAL, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=err_msg or f"账户 {ex}/{env} 成交账本同步不完整（PARTIAL，Fail Closed）",
+        )
+
+    if stored == LedgerSyncStatus.UNSUPPORTED:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.UNSUPPORTED, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=err_msg or f"账户 {ex}/{env} 当前不支持成交账本自动同步（UNSUPPORTED，Fail Closed）",
+        )
+
+    if stored == LedgerSyncStatus.STALE:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.STALE, stored_status=stored.value,
+            trusted=False, is_complete=bool(row.is_complete),
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=err_msg or f"账户 {ex}/{env} 成交账本同步已过期（STALE，Fail Closed）",
+        )
+
+    # stored == OK: verify completeness, freshness, and UTC day window coverage!
+    if not bool(row.is_complete):
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.PARTIAL, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason="成交账本完整性标记为 False（PARTIAL，Fail Closed）",
+        )
+
+    if row.last_success_at is None:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.NEVER_SYNCED, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=None,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason="成交账本缺少有效成功同步时间（NEVER_SYNCED）",
+        )
+
+    age = now_ref - row.last_success_at
+    if age > timedelta(minutes=max(1, int(max_sync_age_minutes))):
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.STALE, stored_status=stored.value,
+            trusted=False, is_complete=True,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason=f"成交账本同步已过期（超过 {max_sync_age_minutes} 分钟，STALE，Fail Closed）",
+        )
+
+    if (
+        row.covered_utc_day_start is None
+        or row.covered_utc_day_end is None
+        or row.covered_utc_day_start > req_day_start
+        or row.covered_utc_day_end < req_day_start
+    ):
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.STALE, stored_status=stored.value,
+            trusted=False, is_complete=True,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason="成交账本未覆盖当前 UTC 日窗口（STALE，Fail Closed）",
+        )
+
+    return ScopedLedgerSyncInfo(
+        exchange=ex, environment=env, account_id=acct,
+        status=LedgerSyncStatus.OK, stored_status=stored.value,
+        trusted=True, is_complete=True,
+        last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+        covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+        error_message="",
+        reason="",
+    )
+
+
+def get_runtime_ledger_sync_state(
+    db=None,
+    *,
+    exchange: str = "",
+    environment: str = "",
+    account_id: str = "",
+    now_utc: datetime | None = None,
+    max_sync_age_minutes: int = DEFAULT_MAX_SYNC_AGE_MINUTES,
+) -> tuple[bool | None, datetime | None, str]:
+    """Scoped ledger sync state reader backed strictly by persisted LedgerSyncState.
+
+    NEVER falls back to process-global runtime_status['fills'].
+    """
+    if db is None or not _is_valid_scope(*_normalize_scope(exchange, environment, account_id)):
+        return None, None, ""
+    info = get_scoped_ledger_sync_state(
+        db,
+        exchange=exchange,
+        environment=environment,
+        account_id=account_id,
+        now_utc=now_utc,
+        max_sync_age_minutes=max_sync_age_minutes,
+    )
+    if info.trusted:
+        return True, info.last_success_at, info.reason
+    if info.status in (
+        LedgerSyncStatus.FAILED,
+        LedgerSyncStatus.PARTIAL,
+        LedgerSyncStatus.UNSUPPORTED,
+        LedgerSyncStatus.STALE,
+        LedgerSyncStatus.SYNCING,
+        LedgerSyncStatus.NEVER_SYNCED,
+    ):
+        return False, info.last_success_at, info.reason
+    return None, info.last_success_at, info.reason
 
 
 @dataclass(frozen=True)
@@ -43,7 +425,7 @@ class ScopedPnLSummary:
     exchange: str
     environment: str
     account_id: str
-    data_status: str  # "OK" | "STALE" | "PARTIAL" | "UNKNOWN" | "SYNC_FAILED"
+    data_status: str  # 7-state: NEVER_SYNCED | SYNCING | OK | STALE | PARTIAL | FAILED | UNSUPPORTED
     confirmed: bool
     realized_pnl: Decimal
     unrealized_pnl: Decimal
@@ -56,6 +438,8 @@ class ScopedPnLSummary:
     cutoff_timezone: str = "UTC"
     missing_fields_count: int = 0
     non_usdt_fees: dict[str, str] = field(default_factory=dict)
+    sync_status: str = LedgerSyncStatus.NEVER_SYNCED.value
+    ledger_sync_state: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +447,7 @@ class ScopedPnLSummary:
             "environment": self.environment,
             "account_id": self.account_id,
             "data_status": self.data_status,
+            "sync_status": self.sync_status,
             "confirmed": self.confirmed,
             "realized_pnl": float(self.realized_pnl),
             "unrealized_pnl": float(self.unrealized_pnl),
@@ -75,6 +460,7 @@ class ScopedPnLSummary:
             "cutoff_timezone": self.cutoff_timezone,
             "missing_fields_count": self.missing_fields_count,
             "non_usdt_fees": dict(self.non_usdt_fees),
+            "ledger_sync_state": dict(self.ledger_sync_state),
         }
 
 
@@ -94,24 +480,21 @@ def compute_scoped_pnl(
 ) -> ScopedPnLSummary:
     """Compute strictly scoped PnL for a single (exchange, environment, account_id).
 
-    Trust statuses:
-    - OK: valid scope, sync not failed/stale, required fill fields present, no unconverted non-USDT fees.
-    - SYNC_FAILED: explicit ledger_sync_confirmed=False (NEVER confirmed=True even if fills exist).
-    - STALE: last_sync_at older than max_sync_age_minutes (confirmed=False).
-    - PARTIAL: unconverted non-USDT fees or missing required fill fields (confirmed=False).
-    - UNKNOWN: invalid/unconfigured scope or live account with no fills and unconfirmed sync (confirmed=False).
+    Trust is determined EXCLUSIVELY by persisted scoped LedgerSyncState (unless explicitly
+    overridden via `ledger_sync_confirmed=True/False` in targeted unit tests), plus fill
+    completeness checks. NEVER trusts global runtime_status['fills'] or historical fills/trades!
     """
-    ex = (exchange or "").strip().lower()
-    env = (environment or "").strip().lower()
-    acct = (account_id or "").strip()
+    ex, env, acct = _normalize_scope(exchange, environment, account_id)
     now_ref = now_utc or utc_now_naive()
+    req_day_start = since_utc or utc_day_start_naive(now_ref)
 
-    if not ex or not env or not acct or acct.startswith("UNCONFIGURED:") or acct in ("LEGACY", "UNKNOWN"):
+    if not _is_valid_scope(ex, env, acct):
         return ScopedPnLSummary(
             exchange=ex or "UNKNOWN",
             environment=env or "UNKNOWN",
             account_id=acct or "UNKNOWN",
-            data_status="UNKNOWN",
+            data_status=LedgerSyncStatus.NEVER_SYNCED.value,
+            sync_status=LedgerSyncStatus.NEVER_SYNCED.value,
             confirmed=False,
             realized_pnl=Decimal("0"),
             unrealized_pnl=Decimal("0"),
@@ -134,7 +517,6 @@ def compute_scoped_pnl(
         q = q.filter(ExecutionFill.strategy_id == strategy_id)
     fills = q.all()
 
-    # Count legacy/unattributed rows separately for transparency without contaminating current scope
     legacy_q = db.query(Trade).filter(
         (Trade.account_id == "LEGACY") | (Trade.account_id == "UNKNOWN") | (Trade.account_id == "")
     )
@@ -142,7 +524,6 @@ def compute_scoped_pnl(
         legacy_q = legacy_q.filter(Trade.created_at >= since_utc)
     legacy_excluded_count = legacy_q.count()
 
-    # Unrealized PnL strictly from scoped positions
     pos_q = db.query(Position).filter(
         Position.exchange == ex,
         Position.environment == env,
@@ -189,124 +570,121 @@ def compute_scoped_pnl(
     net_pnl = realized + trading_fee + funding_fee
     non_usdt_fees_str = {k: str(v) for k, v in non_usdt_fee_totals.items()}
 
-    # Evaluate sync failure & staleness BEFORE trusting any historical rows!
-    sync_failed = ledger_sync_confirmed is False
-    sync_stale = (
-        last_sync_at is not None
-        and (now_ref - last_sync_at) > timedelta(minutes=max(1, int(max_sync_age_minutes)))
-    )
-
-    if fills:
-        if sync_failed:
+    # Determine sync trust state BEFORE trusting any historical rows!
+    if ledger_sync_confirmed is None:
+        sync_info = get_scoped_ledger_sync_state(
+            db,
+            exchange=ex,
+            environment=env,
+            account_id=acct,
+            now_utc=now_ref,
+            max_sync_age_minutes=max_sync_age_minutes,
+            required_utc_day_start=req_day_start,
+        )
+        sync_dict = sync_info.to_dict()
+        if not sync_info.trusted:
+            return ScopedPnLSummary(
+                exchange=ex,
+                environment=env,
+                account_id=acct,
+                data_status=sync_info.status.value,
+                sync_status=sync_info.status.value,
+                confirmed=False,
+                realized_pnl=realized,
+                unrealized_pnl=unrealized,
+                trading_fee=trading_fee,
+                funding_fee=funding_fee,
+                net_pnl=net_pnl,
+                fills_count=len(fills),
+                legacy_excluded_count=legacy_excluded_count,
+                unknown_reason=sync_info.reason,
+                missing_fields_count=missing_fields_count,
+                non_usdt_fees=non_usdt_fees_str,
+                ledger_sync_state=sync_dict,
+            )
+    else:
+        # Explicit caller override (used by targeted unit tests)
+        sync_stale = (
+            last_sync_at is not None
+            and (now_ref - last_sync_at) > timedelta(minutes=max(1, int(max_sync_age_minutes)))
+        )
+        if ledger_sync_confirmed is False:
+            sync_dict = {
+                "exchange": ex, "environment": env, "account_id": acct,
+                "status": LedgerSyncStatus.FAILED.value, "trusted": False,
+                "is_complete": False, "reason": "成交账本同步失败（Fail Closed）",
+            }
             return ScopedPnLSummary(
                 exchange=ex, environment=env, account_id=acct,
-                data_status="SYNC_FAILED", confirmed=False,
+                data_status=LedgerSyncStatus.FAILED.value,
+                sync_status=LedgerSyncStatus.FAILED.value,
+                confirmed=False,
                 realized_pnl=realized, unrealized_pnl=unrealized,
                 trading_fee=trading_fee, funding_fee=funding_fee, net_pnl=net_pnl,
                 fills_count=len(fills), legacy_excluded_count=legacy_excluded_count,
                 unknown_reason="成交账本同步失败，历史成交可能不完整（Fail Closed）",
                 missing_fields_count=missing_fields_count,
                 non_usdt_fees=non_usdt_fees_str,
+                ledger_sync_state=sync_dict,
             )
         if sync_stale:
+            sync_dict = {
+                "exchange": ex, "environment": env, "account_id": acct,
+                "status": LedgerSyncStatus.STALE.value, "trusted": False,
+                "is_complete": True, "reason": f"成交账本同步已过期（超过 {max_sync_age_minutes} 分钟）",
+            }
             return ScopedPnLSummary(
                 exchange=ex, environment=env, account_id=acct,
-                data_status="STALE", confirmed=False,
+                data_status=LedgerSyncStatus.STALE.value,
+                sync_status=LedgerSyncStatus.STALE.value,
+                confirmed=False,
                 realized_pnl=realized, unrealized_pnl=unrealized,
                 trading_fee=trading_fee, funding_fee=funding_fee, net_pnl=net_pnl,
                 fills_count=len(fills), legacy_excluded_count=legacy_excluded_count,
                 unknown_reason=f"成交账本同步已过期（超过 {max_sync_age_minutes} 分钟），无法确认最新净盈亏",
                 missing_fields_count=missing_fields_count,
                 non_usdt_fees=non_usdt_fees_str,
+                ledger_sync_state=sync_dict,
             )
-        if non_usdt_fee_totals or missing_fields_count > 0:
-            reasons = []
-            if non_usdt_fee_totals:
-                reasons.append(f"存在未折算的非 USDT 手续费: {', '.join(sorted(non_usdt_fee_totals.keys()))}")
-            if missing_fields_count > 0:
-                reasons.append(f"存在 {missing_fields_count} 处缺失必要成交字段")
-            return ScopedPnLSummary(
-                exchange=ex, environment=env, account_id=acct,
-                data_status="PARTIAL", confirmed=False,
-                realized_pnl=realized, unrealized_pnl=unrealized,
-                trading_fee=trading_fee, funding_fee=funding_fee, net_pnl=net_pnl,
-                fills_count=len(fills), legacy_excluded_count=legacy_excluded_count,
-                unknown_reason="；".join(reasons),
-                missing_fields_count=missing_fields_count,
-                non_usdt_fees=non_usdt_fees_str,
-            )
+        sync_dict = {
+            "exchange": ex, "environment": env, "account_id": acct,
+            "status": LedgerSyncStatus.OK.value, "trusted": True,
+            "is_complete": True, "reason": "",
+        }
+
+    # Ledger sync itself is OK & covers the UTC window; now check fill-level completeness
+    if non_usdt_fee_totals or missing_fields_count > 0:
+        reasons = []
+        if non_usdt_fee_totals:
+            reasons.append(f"存在未折算的非 USDT 手续费: {', '.join(sorted(non_usdt_fee_totals.keys()))}")
+        if missing_fields_count > 0:
+            reasons.append(f"存在 {missing_fields_count} 处缺失必要成交字段")
         return ScopedPnLSummary(
             exchange=ex, environment=env, account_id=acct,
-            data_status="OK", confirmed=True,
+            data_status=LedgerSyncStatus.PARTIAL.value,
+            sync_status=LedgerSyncStatus.PARTIAL.value,
+            confirmed=False,
             realized_pnl=realized, unrealized_pnl=unrealized,
             trading_fee=trading_fee, funding_fee=funding_fee, net_pnl=net_pnl,
             fills_count=len(fills), legacy_excluded_count=legacy_excluded_count,
-            missing_fields_count=0,
-            non_usdt_fees={},
+            unknown_reason="；".join(reasons),
+            missing_fields_count=missing_fields_count,
+            non_usdt_fees=non_usdt_fees_str,
+            ledger_sync_state=sync_dict,
         )
 
-    # No ExecutionFill rows in this scope for the window.
-    if sync_failed:
-        return ScopedPnLSummary(
-            exchange=ex, environment=env, account_id=acct,
-            data_status="SYNC_FAILED", confirmed=False,
-            realized_pnl=Decimal("0"), unrealized_pnl=unrealized,
-            trading_fee=Decimal("0"), funding_fee=Decimal("0"), net_pnl=Decimal("0"),
-            fills_count=0, legacy_excluded_count=legacy_excluded_count,
-            unknown_reason="成交账本同步失败，无法确认当日盈亏（Fail Closed）",
-        )
-    if sync_stale:
-        return ScopedPnLSummary(
-            exchange=ex, environment=env, account_id=acct,
-            data_status="STALE", confirmed=False,
-            realized_pnl=Decimal("0"), unrealized_pnl=unrealized,
-            trading_fee=Decimal("0"), funding_fee=Decimal("0"), net_pnl=Decimal("0"),
-            fills_count=0, legacy_excluded_count=legacy_excluded_count,
-            unknown_reason=f"成交账本同步已过期（超过 {max_sync_age_minutes} 分钟），无法确认当日盈亏",
-        )
-
-    # Check strictly scoped closed trades (same exchange, environment, account_id) if any.
-    trade_q = db.query(Trade).filter(
-        Trade.exchange == ex,
-        Trade.environment == env,
-        Trade.account_id == acct,
-        Trade.action == "close",
-        Trade.pnl.isnot(None),
-    )
-    if since_utc is not None:
-        trade_q = trade_q.filter(Trade.created_at >= since_utc)
-    if strategy_id is not None:
-        trade_q = trade_q.filter(Trade.strategy_id == strategy_id)
-    scoped_trades = trade_q.all()
-
-    if scoped_trades:
-        t_realized = sum((to_decimal(t.pnl, default=Decimal("0")) for t in scoped_trades), Decimal("0"))
-        t_fee = -sum((abs(to_decimal(t.fee, default=Decimal("0"))) for t in scoped_trades), Decimal("0"))
-        return ScopedPnLSummary(
-            exchange=ex, environment=env, account_id=acct,
-            data_status="OK", confirmed=True,
-            realized_pnl=t_realized, unrealized_pnl=unrealized,
-            trading_fee=t_fee, funding_fee=Decimal("0"), net_pnl=t_realized + t_fee,
-            fills_count=len(scoped_trades), legacy_excluded_count=legacy_excluded_count,
-        )
-
-    # Zero fills and zero scoped closed trades in window:
-    if require_confirmed_for_risk and env == "live" and ledger_sync_confirmed is not True:
-        return ScopedPnLSummary(
-            exchange=ex, environment=env, account_id=acct,
-            data_status="UNKNOWN", confirmed=False,
-            realized_pnl=Decimal("0"), unrealized_pnl=unrealized,
-            trading_fee=Decimal("0"), funding_fee=Decimal("0"), net_pnl=Decimal("0"),
-            fills_count=0, legacy_excluded_count=legacy_excluded_count,
-            unknown_reason="实盘缺少已确认的成交账本数据，无法确认当日盈亏（Fail Closed）",
-        )
-
+    # Zero fills or all valid fills with verified OK LedgerSyncState -> confirmed=True!
     return ScopedPnLSummary(
         exchange=ex, environment=env, account_id=acct,
-        data_status="OK", confirmed=True,
-        realized_pnl=Decimal("0"), unrealized_pnl=unrealized,
-        trading_fee=Decimal("0"), funding_fee=Decimal("0"), net_pnl=Decimal("0"),
-        fills_count=0, legacy_excluded_count=legacy_excluded_count,
+        data_status=LedgerSyncStatus.OK.value,
+        sync_status=LedgerSyncStatus.OK.value,
+        confirmed=True,
+        realized_pnl=realized, unrealized_pnl=unrealized,
+        trading_fee=trading_fee, funding_fee=funding_fee, net_pnl=net_pnl,
+        fills_count=len(fills), legacy_excluded_count=legacy_excluded_count,
+        missing_fields_count=0,
+        non_usdt_fees={},
+        ledger_sync_state=sync_dict,
     )
 
 

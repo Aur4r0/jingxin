@@ -25,7 +25,7 @@ from app.execution.order_state import (
     ProtectionState,
     assert_order_transition,
 )
-from app.models import ExecutionIntent, RiskEvent, Trade
+from app.models import ExecutionIntent, ProtectionOrder, RiskEvent, Trade
 from app.risk.account_limits import account_risk_coordinator
 from app.time_utils import utc_now_naive
 
@@ -201,6 +201,8 @@ class OrderService:
             requested_quantity=decimal_str(quantity),
             filled_quantity="0",
             protected_quantity="0",
+            tp_protected_quantity="0",
+            sl_protected_quantity="0",
             planned_price=decimal_str(planned_price),
             tp_price=decimal_str(tp_price) if tp_price is not None else "",
             sl_price=decimal_str(sl_price) if sl_price is not None else "",
@@ -255,6 +257,380 @@ class OrderService:
             for rid in res_ids:
                 account_risk_coordinator.mark_unknown(rid)
 
+    def _norm_pos_side(self, side: Any) -> str:
+        s = str(side or "").strip().lower()
+        if s in ("buy", "long"):
+            return "long"
+        if s in ("sell", "short"):
+            return "short"
+        return s
+
+    def _compute_local_protection_totals(self, db, intent: ExecutionIntent) -> tuple[Decimal, Decimal, bool]:
+        """Return (active_tp_qty, active_sl_qty, has_unknown) from ProtectionOrder rows (or legacy fields)."""
+        rows = (
+            db.query(ProtectionOrder)
+            .filter(ProtectionOrder.intent_id == intent.intent_id)
+            .all()
+        )
+        if rows:
+            tp_qty = sum(
+                (to_decimal(r.quantity, default=Decimal("0")) for r in rows if r.leg == "tp" and r.status == "ACTIVE"),
+                Decimal("0"),
+            )
+            sl_qty = sum(
+                (to_decimal(r.quantity, default=Decimal("0")) for r in rows if r.leg == "sl" and r.status == "ACTIVE"),
+                Decimal("0"),
+            )
+            has_unknown = any(r.status == "UNKNOWN" for r in rows)
+            return tp_qty, sl_qty, has_unknown
+        # Backward-compatible fallback for legacy intents created before protection_orders existed
+        prot_legacy = to_decimal(getattr(intent, "protected_quantity", "0"), default=Decimal("0"))
+        tp_qty = to_decimal(getattr(intent, "tp_protected_quantity", "0"), default=Decimal("0"))
+        sl_qty = to_decimal(getattr(intent, "sl_protected_quantity", "0"), default=Decimal("0"))
+        if tp_qty <= 0 and prot_legacy > 0:
+            tp_qty = prot_legacy
+        if sl_qty <= 0 and prot_legacy > 0:
+            sl_qty = prot_legacy
+        has_unknown = intent.protection_state == ProtectionState.UNKNOWN.value
+        return tp_qty, sl_qty, has_unknown
+
+    def _sync_intent_protection_summary(
+        self,
+        db,
+        intent: ExecutionIntent,
+        *,
+        target_qty: Decimal,
+        errors: list[str] | None = None,
+    ) -> ProtectionState:
+        """Update intent's independent TP/SL protected quantities & ProtectionState without overwriting historical IDs."""
+        tp_qty, sl_qty, has_unknown = self._compute_local_protection_totals(db, intent)
+        intent.tp_protected_quantity = decimal_str(tp_qty)
+        intent.sl_protected_quantity = decimal_str(sl_qty)
+        intent.protected_quantity = decimal_str(min(tp_qty, sl_qty))
+
+        err_list = [str(e) for e in (errors or []) if e]
+        if has_unknown:
+            intent.protection_state = ProtectionState.UNKNOWN.value
+            if err_list:
+                intent.error_message = "止盈止损保护单状态未知（已阻断）: " + "; ".join(err_list)
+            elif not intent.error_message:
+                intent.error_message = "止盈止损保护单存在未知状态订单，已阻断恢复与开仓"
+        elif target_qty <= 0:
+            intent.protection_state = ProtectionState.CANCELLED.value
+            intent.error_message = ""
+        elif tp_qty >= target_qty and sl_qty >= target_qty:
+            intent.protection_state = ProtectionState.PROTECTED.value
+            intent.error_message = ""
+        elif tp_qty > 0 or sl_qty > 0:
+            intent.protection_state = ProtectionState.PARTIAL.value
+            if err_list:
+                intent.error_message = "止盈止损保护单仅部分创建成功: " + "; ".join(err_list)
+            elif not intent.error_message:
+                intent.error_message = f"保护单数量不足（目标 {target_qty}，TP={tp_qty}，SL={sl_qty}）"
+        else:
+            intent.protection_state = ProtectionState.UNPROTECTED.value
+            intent.error_message = "止盈止损保护单创建失败: " + ("; ".join(err_list) or "交易所未返回保护单 ID")
+        intent.updated_at = utc_now_naive()
+        return ProtectionState(intent.protection_state)
+
+    def _record_protection_order(
+        self,
+        db,
+        intent: ExecutionIntent,
+        *,
+        leg: str,
+        order_id: str,
+        quantity: Decimal,
+        trigger_price: Decimal | str,
+        status: str = "ACTIVE",
+        client_order_id: str = "",
+        error_message: str = "",
+    ) -> ProtectionOrder:
+        """Persist a ProtectionOrder row and backfill intent historical tp/sl_order_id ONLY if empty."""
+        po = ProtectionOrder(
+            intent_id=intent.intent_id,
+            exchange=intent.exchange,
+            environment=intent.environment,
+            account_id=intent.account_id,
+            symbol=intent.symbol,
+            side=intent.side,
+            leg=leg,
+            exchange_order_id=str(order_id or ""),
+            client_order_id=str(client_order_id or ""),
+            trigger_price=decimal_str(trigger_price) if isinstance(trigger_price, Decimal) else str(trigger_price or ""),
+            quantity=decimal_str(quantity),
+            status=status,
+            error_message=str(error_message or ""),
+        )
+        db.add(po)
+        # Preserve historical IDs: NEVER overwrite non-empty intent.tp_order_id / sl_order_id!
+        if status == "ACTIVE" and order_id:
+            if leg == "tp" and not intent.tp_order_id:
+                intent.tp_order_id = str(order_id)
+            elif leg == "sl" and not intent.sl_order_id:
+                intent.sl_order_id = str(order_id)
+        return po
+
+    def _make_protection_client_order_id(self, intent: ExecutionIntent, leg: str, seq: int) -> str:
+        prefix = "jT" if leg == "tp" else "jS"
+        digest = hashlib.sha256(f"{intent.intent_id}:{leg}:{seq}".encode("utf-8")).hexdigest()[:22]
+        return f"{prefix}{digest}"[:32]
+
+    def reconcile_protection(self, db, intent: ExecutionIntent, adapter: ExchangeAdapter) -> ProtectionState:
+        """Verify live remaining position & exchange protection orders before filling ONLY the missing TP/SL gap (v2.1.2 P1-01)."""
+        scope = (intent.exchange, intent.environment, intent.account_id)
+        with account_risk_coordinator.account_lock(scope):
+            db.refresh(intent)
+            if not intent.action.startswith("open"):
+                return ProtectionState(intent.protection_state)
+
+            filled_qty = to_decimal(intent.filled_quantity, default=Decimal("0"))
+            if filled_qty <= 0:
+                return ProtectionState(intent.protection_state)
+
+            # 1. Verify current remaining position on exchange BEFORE placing any recovery protection!
+            try:
+                live_positions = adapter.fetch_positions(intent.symbol)
+            except Exception as exc:
+                intent.protection_state = ProtectionState.UNKNOWN.value
+                intent.error_message = f"恢复前核实剩余仓位失败（未知状态已阻断）: {redact_sensitive(exc)}"
+                intent.updated_at = utc_now_naive()
+                self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
+                db.commit()
+                return ProtectionState.UNKNOWN
+
+            remaining_pos = sum(
+                (
+                    abs(to_decimal(p.get("contracts"), default=Decimal("0")))
+                    for p in (live_positions or [])
+                    if to_canonical_swap_symbol(p.get("symbol", "")) == to_canonical_swap_symbol(intent.symbol)
+                    and self._norm_pos_side(p.get("side", "")) == self._norm_pos_side(intent.side)
+                ),
+                Decimal("0"),
+            )
+            if remaining_pos <= 0:
+                # Position is already closed on exchange -> DO NOT place any protection orders!
+                for po in db.query(ProtectionOrder).filter(
+                    ProtectionOrder.intent_id == intent.intent_id,
+                    ProtectionOrder.status.in_(["ACTIVE", "UNKNOWN"]),
+                ).all():
+                    po.status = "CANCELLED"
+                    po.updated_at = utc_now_naive()
+                intent.protection_state = ProtectionState.CANCELLED.value
+                intent.error_message = ""
+                intent.updated_at = utc_now_naive()
+                db.commit()
+                return ProtectionState.CANCELLED
+
+            target_qty = min(filled_qty, remaining_pos)
+
+            # 2. Verify existing exchange protection orders BEFORE placing any recovery protection!
+            try:
+                ex_orders = adapter.fetch_protection_orders(intent.symbol, intent.side)
+            except Exception as exc:
+                intent.protection_state = ProtectionState.UNKNOWN.value
+                intent.error_message = f"恢复前核实交易所保护单失败（未知状态已阻断）: {redact_sensitive(exc)}"
+                intent.updated_at = utc_now_naive()
+                self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
+                db.commit()
+                return ProtectionState.UNKNOWN
+
+            if isinstance(ex_orders, list):
+                local_rows = (
+                    db.query(ProtectionOrder)
+                    .filter(ProtectionOrder.intent_id == intent.intent_id)
+                    .all()
+                )
+                # Normalize exchange orders
+                norm_ex: list[dict[str, Any]] = []
+                for eo in ex_orders:
+                    if not isinstance(eo, dict):
+                        continue
+                    leg = str(eo.get("leg") or "").strip().lower()
+                    if leg not in ("tp", "sl"):
+                        continue
+                    qty_val = to_decimal(eo.get("quantity"), default=Decimal("0"))
+                    if qty_val <= 0:
+                        continue
+                    norm_ex.append({
+                        "order_id": str(eo.get("order_id") or ""),
+                        "client_order_id": str(eo.get("client_order_id") or ""),
+                        "leg": leg,
+                        "quantity": qty_val,
+                        "trigger_price": str(eo.get("trigger_price") or ""),
+                        "matched": False,
+                    })
+
+                # First pass: match existing local ACTIVE/UNKNOWN rows by exchange_order_id or client_order_id
+                for po in local_rows:
+                    if po.status not in ("ACTIVE", "UNKNOWN"):
+                        continue
+                    matched_eo = None
+                    for eo in norm_ex:
+                        if eo["matched"] or eo["leg"] != po.leg:
+                            continue
+                        if po.exchange_order_id and eo["order_id"] and po.exchange_order_id == eo["order_id"]:
+                            matched_eo = eo
+                            break
+                        if po.client_order_id and eo["client_order_id"] and po.client_order_id == eo["client_order_id"]:
+                            matched_eo = eo
+                            break
+                    if matched_eo is not None:
+                        matched_eo["matched"] = True
+                        po.status = "ACTIVE"
+                        if matched_eo["order_id"] and not po.exchange_order_id:
+                            po.exchange_order_id = matched_eo["order_id"]
+                        po.quantity = decimal_str(matched_eo["quantity"])
+                        po.error_message = ""
+                        po.updated_at = utc_now_naive()
+                        if po.leg == "tp" and not intent.tp_order_id and po.exchange_order_id:
+                            intent.tp_order_id = po.exchange_order_id
+                        elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
+                            intent.sl_order_id = po.exchange_order_id
+                    elif po.status == "UNKNOWN":
+                        # Check for timeout-but-accepted order on exchange matching same leg
+                        adopted = None
+                        for eo in norm_ex:
+                            if not eo["matched"] and eo["leg"] == po.leg:
+                                adopted = eo
+                                break
+                        if adopted is not None:
+                            adopted["matched"] = True
+                            po.status = "ACTIVE"
+                            po.exchange_order_id = adopted["order_id"]
+                            if adopted["client_order_id"] and not po.client_order_id:
+                                po.client_order_id = adopted["client_order_id"]
+                            po.quantity = decimal_str(adopted["quantity"])
+                            po.error_message = ""
+                            po.updated_at = utc_now_naive()
+                            if po.leg == "tp" and not intent.tp_order_id and po.exchange_order_id:
+                                intent.tp_order_id = po.exchange_order_id
+                            elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
+                                intent.sl_order_id = po.exchange_order_id
+                        else:
+                            # Confirmed absent on exchange after timeout -> mark CANCELLED so gap can be safely filled
+                            po.status = "CANCELLED"
+                            po.updated_at = utc_now_naive()
+                    else:
+                        # Local ACTIVE order no longer exists on exchange
+                        po.status = "CANCELLED"
+                        po.updated_at = utc_now_naive()
+
+                # Second pass: import any remaining active exchange orders not yet tracked locally
+                for eo in norm_ex:
+                    if eo["matched"]:
+                        continue
+                    self._record_protection_order(
+                        db,
+                        intent,
+                        leg=eo["leg"],
+                        order_id=eo["order_id"],
+                        quantity=eo["quantity"],
+                        trigger_price=eo["trigger_price"] or (intent.tp_price if eo["leg"] == "tp" else intent.sl_price),
+                        status="ACTIVE",
+                        client_order_id=eo["client_order_id"],
+                    )
+                db.flush()
+
+            # 3. Compute independent TP & SL gaps
+            active_tp_qty, active_sl_qty, has_unknown = self._compute_local_protection_totals(db, intent)
+            if has_unknown:
+                intent.protection_state = ProtectionState.UNKNOWN.value
+                intent.error_message = "存在状态未知的保护单且无法核实，已阻断重复下单"
+                intent.updated_at = utc_now_naive()
+                self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
+                db.commit()
+                return ProtectionState.UNKNOWN
+
+            tp_gap = max(Decimal("0"), target_qty - active_tp_qty)
+            sl_gap = max(Decimal("0"), target_qty - active_sl_qty)
+
+            if tp_gap <= 0 and sl_gap <= 0:
+                st = self._sync_intent_protection_summary(db, intent, target_qty=target_qty)
+                db.commit()
+                return st
+
+            if not intent.tp_price or not intent.sl_price:
+                st = self._sync_intent_protection_summary(
+                    db, intent, target_qty=target_qty, errors=["缺少 TP/SL 触发价格配置"]
+                )
+                db.commit()
+                return st
+
+            tp_px = to_decimal(intent.tp_price)
+            sl_px = to_decimal(intent.sl_price)
+
+            # 4. Fill ONLY the missing gap!
+            if tp_gap > 0 and sl_gap > 0 and tp_gap == sl_gap:
+                return self.attach_protection(
+                    db,
+                    intent,
+                    adapter,
+                    size=tp_gap,
+                    tp_price=tp_px,
+                    sl_price=sl_px,
+                    target_qty=target_qty,
+                )
+
+            # Single-sided gap or unequal gaps: place ONLY the missing leg(s) independently!
+            intent.protection_state = ProtectionState.PROTECTING.value
+            db.commit()
+            errors: list[str] = []
+            existing_count = db.query(ProtectionOrder).filter(ProtectionOrder.intent_id == intent.intent_id).count()
+            seq = existing_count
+
+            for leg, gap, trig_px in (("tp", tp_gap, tp_px), ("sl", sl_gap, sl_px)):
+                if gap <= 0:
+                    continue
+                seq += 1
+                cid = self._make_protection_client_order_id(intent, leg, seq)
+                try:
+                    res = adapter.place_single_protection(
+                        intent.symbol,
+                        intent.side,
+                        leg,
+                        gap,
+                        trig_px,
+                        client_order_id=cid,
+                    )
+                    oid = str((res or {}).get("order_id") or "")
+                    r_status = str((res or {}).get("status") or "").strip().lower()
+                    r_err = str((res or {}).get("error") or "")
+                    if r_status == "unknown":
+                        self._record_protection_order(
+                            db, intent, leg=leg, order_id=oid, quantity=gap,
+                            trigger_price=trig_px, status="UNKNOWN", client_order_id=cid,
+                            error_message=r_err or f"{leg.upper()} 保护单状态未知",
+                        )
+                        errors.append(r_err or f"{leg.upper()} 状态未知")
+                        self._record_risk_event(db, intent, "protection_unknown", "critical", f"{leg.upper()} 保护单状态未知: {r_err}")
+                    elif oid:
+                        self._record_protection_order(
+                            db, intent, leg=leg, order_id=oid, quantity=gap,
+                            trigger_price=trig_px, status="ACTIVE", client_order_id=cid,
+                        )
+                    else:
+                        errors.append(r_err or f"{leg.upper()} 未返回保护单 ID")
+                        self._record_risk_event(db, intent, "protection_failed", "critical", f"{leg.upper()} 补单失败: {r_err}")
+                except OrderUnknownError as exc:
+                    err_s = redact_sensitive(exc)
+                    self._record_protection_order(
+                        db, intent, leg=leg, order_id="", quantity=gap,
+                        trigger_price=trig_px, status="UNKNOWN", client_order_id=cid,
+                        error_message=err_s,
+                    )
+                    errors.append(f"{leg.upper()} 超时未知: {err_s}")
+                    self._record_risk_event(db, intent, "protection_unknown", "critical", f"{leg.upper()} 保护单超时未知: {err_s}")
+                except Exception as exc:
+                    err_s = redact_sensitive(exc)
+                    errors.append(f"{leg.upper()} 异常: {err_s}")
+                    self._record_risk_event(db, intent, "protection_failed", "critical", f"{leg.upper()} 保护单异常: {err_s}")
+
+            db.flush()
+            st = self._sync_intent_protection_summary(db, intent, target_qty=target_qty, errors=errors)
+            db.commit()
+            return st
+
     def reconcile_intent(self, db, intent: ExecutionIntent, adapter: ExchangeAdapter) -> ExecutionIntent:
         """Query exchange as source of truth to reconcile an existing/unknown/partial intent."""
         req_qty = to_decimal(intent.requested_quantity, default=Decimal("0"))
@@ -296,20 +672,11 @@ class OrderService:
             db.commit()
             return intent
 
-        # If open intent has unfilled protection for confirmed filled quantity, attach protection now
+        # If open intent has confirmed filled quantity, reconcile protection against live position & exchange orders!
         if intent.action.startswith("open"):
             filled_qty = to_decimal(intent.filled_quantity, default=Decimal("0"))
-            protected_qty = to_decimal(intent.protected_quantity, default=Decimal("0"))
-            unprotected_qty = filled_qty - protected_qty
-            if unprotected_qty > 0 and intent.tp_price and intent.sl_price:
-                self.attach_protection(
-                    db,
-                    intent,
-                    adapter,
-                    size=unprotected_qty,
-                    tp_price=to_decimal(intent.tp_price),
-                    sl_price=to_decimal(intent.sl_price),
-                )
+            if filled_qty > 0 and intent.tp_price and intent.sl_price:
+                self.reconcile_protection(db, intent, adapter)
         return intent
 
     def attach_protection(
@@ -321,11 +688,13 @@ class OrderService:
         size: Decimal,
         tp_price: Decimal,
         sl_price: Decimal,
+        target_qty: Decimal | None = None,
     ) -> ProtectionState:
-        """Attach TP/SL strictly for actual filled (unprotected) quantity."""
+        """Attach TP/SL strictly for actual filled (unprotected) quantity, tracking each leg independently."""
         if size <= 0:
             return ProtectionState(intent.protection_state)
 
+        eff_target = target_qty if target_qty is not None else to_decimal(intent.filled_quantity, default=size)
         intent.protection_state = ProtectionState.PROTECTING.value
         db.commit()
 
@@ -333,30 +702,57 @@ class OrderService:
             tpsl = adapter.place_tp_sl(intent.symbol, intent.side, size, tp_price, sl_price)
             tp_id = str((tpsl or {}).get("tp_order_id") or "")
             sl_id = str((tpsl or {}).get("sl_order_id") or "")
-            errors = (tpsl or {}).get("errors") or []
-            if tp_id:
-                intent.tp_order_id = tp_id
-            if sl_id:
-                intent.sl_order_id = sl_id
+            tp_unknown = bool((tpsl or {}).get("tp_unknown"))
+            sl_unknown = bool((tpsl or {}).get("sl_unknown"))
+            errors = [str(e) for e in ((tpsl or {}).get("errors") or []) if e]
 
-            if tp_id and sl_id:
-                prev_prot = to_decimal(intent.protected_quantity, default=Decimal("0"))
-                new_prot = prev_prot + size
-                intent.protected_quantity = decimal_str(new_prot)
-                filled = to_decimal(intent.filled_quantity, default=Decimal("0"))
-                intent.protection_state = (
-                    ProtectionState.PROTECTED.value if new_prot >= filled else ProtectionState.PARTIAL.value
+            if tp_id:
+                self._record_protection_order(
+                    db, intent, leg="tp", order_id=tp_id, quantity=size,
+                    trigger_price=tp_price, status="ACTIVE",
                 )
-            elif tp_id or sl_id:
-                intent.protection_state = ProtectionState.PARTIAL.value
-                intent.error_message = "止盈止损保护单仅部分创建成功: " + "; ".join(str(e) for e in errors)
-                self._record_risk_event(db, intent, "protection_failed", "critical", intent.error_message)
-            else:
-                intent.protection_state = ProtectionState.UNPROTECTED.value
-                intent.error_message = "止盈止损保护单创建失败: " + ("; ".join(str(e) for e in errors) or "交易所未返回保护单 ID")
+            elif tp_unknown:
+                self._record_protection_order(
+                    db, intent, leg="tp", order_id="", quantity=size,
+                    trigger_price=tp_price, status="UNKNOWN",
+                    error_message="; ".join(errors) or "TP 保护单超时状态未知",
+                )
+                self._record_risk_event(db, intent, "protection_unknown", "critical", "TP 保护单超时状态未知")
+
+            if sl_id:
+                self._record_protection_order(
+                    db, intent, leg="sl", order_id=sl_id, quantity=size,
+                    trigger_price=sl_price, status="ACTIVE",
+                )
+            elif sl_unknown:
+                self._record_protection_order(
+                    db, intent, leg="sl", order_id="", quantity=size,
+                    trigger_price=sl_price, status="UNKNOWN",
+                    error_message="; ".join(errors) or "SL 保护单超时状态未知",
+                )
+                self._record_risk_event(db, intent, "protection_unknown", "critical", "SL 保护单超时状态未知")
+
+            db.flush()
+            st = self._sync_intent_protection_summary(db, intent, target_qty=eff_target, errors=errors)
+            if st in (ProtectionState.PARTIAL, ProtectionState.UNPROTECTED):
                 self._record_risk_event(db, intent, "protection_failed", "critical", intent.error_message)
             db.commit()
-            return ProtectionState(intent.protection_state)
+            return st
+        except OrderUnknownError as exc:
+            err_s = redact_sensitive(exc)
+            self._record_protection_order(
+                db, intent, leg="tp", order_id="", quantity=size,
+                trigger_price=tp_price, status="UNKNOWN", error_message=err_s,
+            )
+            self._record_protection_order(
+                db, intent, leg="sl", order_id="", quantity=size,
+                trigger_price=sl_price, status="UNKNOWN", error_message=err_s,
+            )
+            intent.protection_state = ProtectionState.UNKNOWN.value
+            intent.error_message = f"止盈止损保护单超时状态未知（已阻断）: {err_s}"
+            self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
+            db.commit()
+            return ProtectionState.UNKNOWN
         except Exception as exc:
             intent.protection_state = ProtectionState.FAILED.value
             intent.error_message = f"止盈止损保护单异常: {redact_sensitive(exc)}"
@@ -662,6 +1058,7 @@ class OrderService:
             ProtectionState.UNPROTECTED.value,
             ProtectionState.PARTIAL.value,
             ProtectionState.FAILED.value,
+            ProtectionState.UNKNOWN.value,
         ]
         intents = (
             db.query(ExecutionIntent)
@@ -678,6 +1075,12 @@ class OrderService:
         reports: list[dict[str, Any]] = []
         failed_scopes: dict[tuple[str, str, str], str] = {}
         touched_scopes: set[tuple[str, str, str]] = set()
+        blocking_prot_states = {
+            ProtectionState.UNPROTECTED.value,
+            ProtectionState.PARTIAL.value,
+            ProtectionState.FAILED.value,
+            ProtectionState.UNKNOWN.value,
+        }
         for intent in intents:
             scope = (intent.exchange, intent.environment, intent.account_id)
             touched_scopes.add(scope)
@@ -685,8 +1088,18 @@ class OrderService:
                 adapter = adapter_resolver(intent.exchange, intent.environment, intent.account_id)
                 reconciled = self.reconcile_intent(db, intent, adapter)
                 err_text = reconciled.error_message or ""
-                if err_text.startswith("对账查询失败") or reconciled.order_state == OrderState.UNKNOWN.value:
-                    failed_scopes[scope] = err_text or f"意图 {reconciled.intent_id} 仍处于 UNKNOWN 状态"
+                filled_dec = to_decimal(reconciled.filled_quantity, default=Decimal("0"))
+                prot_failed = (
+                    reconciled.action.startswith("open")
+                    and filled_dec > 0
+                    and reconciled.protection_state in blocking_prot_states
+                )
+                if err_text.startswith("对账查询失败") or reconciled.order_state == OrderState.UNKNOWN.value or prot_failed:
+                    failed_scopes[scope] = err_text or (
+                        f"意图 {reconciled.intent_id} 保护单状态异常 ({reconciled.protection_state})"
+                        if prot_failed
+                        else f"意图 {reconciled.intent_id} 仍处于 UNKNOWN 状态"
+                    )
                     self._record_risk_event(
                         db,
                         reconciled,
@@ -702,6 +1115,8 @@ class OrderService:
                     "protection_state": reconciled.protection_state,
                     "filled_quantity": reconciled.filled_quantity,
                     "protected_quantity": reconciled.protected_quantity,
+                    "tp_protected_quantity": getattr(reconciled, "tp_protected_quantity", "0"),
+                    "sl_protected_quantity": getattr(reconciled, "sl_protected_quantity", "0"),
                     "error": err_text,
                 })
             except Exception as exc:

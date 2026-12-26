@@ -27,10 +27,11 @@ from app.time_utils import utc_now
 class _RecoveryFakeAdapter(ExchangeAdapter):
     exchange_name = "okx"
 
-    def __init__(self, ctx, creds, *, fetch_order_result=None, fail_fetch_order=False):
+    def __init__(self, ctx, creds, *, fetch_order_result=None, fail_fetch_order=False, positions=None):
         super().__init__(ctx, creds)
         self.fetch_order_result = fetch_order_result
         self.fail_fetch_order = fail_fetch_order
+        self._positions = list(positions) if positions is not None else []
         self.place_calls = 0
         self.tpsl_calls: list[dict] = []
 
@@ -38,7 +39,7 @@ class _RecoveryFakeAdapter(ExchangeAdapter):
         return {"total": {"USDT": 10000.0}, "free": {"USDT": 10000.0}}
 
     def fetch_positions(self, symbol=None):
-        return []
+        return list(self._positions)
 
     def fetch_open_orders(self, symbol=None):
         return []
@@ -161,7 +162,10 @@ class RecoveryLifecycleTests(unittest.TestCase):
         created_adapters: list[_RecoveryFakeAdapter] = []
 
         def fake_adapter_factory(ctx, creds, pub):
-            ad = _RecoveryFakeAdapter(ctx, creds)
+            ad = _RecoveryFakeAdapter(
+                ctx, creds,
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+            )
             created_adapters.append(ad)
             return ad
 

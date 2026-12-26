@@ -9,7 +9,7 @@ import time
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any
 
-from app.accounting.pnl_service import compute_today_pnl_for_risk, get_runtime_ledger_sync_state
+from app.accounting.pnl_service import compute_today_pnl_for_risk
 from app.adapters.base import ExchangeAdapter, MarketSpecs, to_canonical_swap_symbol
 from app.decimal_utils import normalize_price, require_positive_decimal, to_decimal
 from app.exceptions import (
@@ -261,18 +261,13 @@ def execute_open_with_adapter(
             log.execution_status = ExecutionStatus.RISK_REJECTED.value
             return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.RISK_REJECTED, action=side, error_message=stop_reason)
 
-        # 2c. Scoped daily PnL with unified runtime sync state (P0-03 & P0-04)
-        eff_sync_confirmed = ledger_sync_confirmed
-        eff_last_sync_at = None
-        if eff_sync_confirmed is None:
-            eff_sync_confirmed, eff_last_sync_at, _ = get_runtime_ledger_sync_state()
+        # 2c. Scoped daily PnL strictly backed by persisted LedgerSyncState (v2.1.2 P0-01)
         today_pnl_summary = compute_today_pnl_for_risk(
             db,
             exchange=context.exchange,
             environment=context.environment,
             account_id=context.account_id,
-            ledger_sync_confirmed=eff_sync_confirmed,
-            last_sync_at=eff_last_sync_at,
+            ledger_sync_confirmed=ledger_sync_confirmed,
         )
 
         # 2d. Effective positions include live positions + open entry orders + active reservations (P1-01)
@@ -657,7 +652,12 @@ def execute_open_with_adapter(
         )
 
     if outcome.order_state == OrderState.PARTIALLY_FILLED:
-        if outcome.protection_state in (ProtectionState.UNPROTECTED, ProtectionState.FAILED, ProtectionState.PARTIAL):
+        if outcome.protection_state in (
+            ProtectionState.UNPROTECTED,
+            ProtectionState.FAILED,
+            ProtectionState.PARTIAL,
+            ProtectionState.UNKNOWN,
+        ):
             log.error_message = outcome.error_message or "部分成交但止盈止损保护单未完整确认，请立即人工核对"
             log.execution_status = ExecutionStatus.PROTECTION_FAILED.value
             from app.runtime_status import record

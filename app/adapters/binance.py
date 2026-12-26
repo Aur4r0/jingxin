@@ -236,6 +236,60 @@ class BinanceAdapter(ExchangeAdapter):
             res["errors"].append(f"SL: {redact_sensitive(exc)}")
         return res
 
+    def place_single_protection(
+        self,
+        symbol: str,
+        side: str,
+        leg: str,
+        size: Decimal,
+        trigger_price: Decimal,
+        *,
+        client_order_id: str = "",
+    ) -> dict[str, Any]:
+        ccxt_sym = to_ccxt_swap_symbol(symbol)
+        close_side = "sell" if side == "long" else "buy"
+        leg_norm = str(leg or "").strip().lower()
+        if leg_norm not in ("tp", "sl"):
+            raise ValueError(f"无效保护单类型: {leg!r}")
+        ord_type = "TAKE_PROFIT_MARKET" if leg_norm == "tp" else "STOP_MARKET"
+        params: dict[str, Any] = {"stopPrice": decimal_str(trigger_price), "reduceOnly": True}
+        if client_order_id:
+            params["newClientOrderId"] = client_order_id[:36]
+        try:
+            ord_res = self._client.create_order(ccxt_sym, ord_type, close_side, float(size), params=params)
+            oid = str((ord_res or {}).get("id") or "")
+            return {"order_id": oid, "status": "active" if oid else "failed", "error": "" if oid else "交易所未返回保护单 ID"}
+        except Exception as exc:
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                raise classified from None
+            return {"order_id": "", "status": "failed", "error": f"{leg_norm.upper()}: {redact_sensitive(exc)}"}
+
+    def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]]:
+        close_side = "sell" if side == "long" else "buy"
+        orders = self.fetch_open_orders(symbol)
+        items: list[dict[str, Any]] = []
+        for o in orders:
+            otype = str(o.get("type") or (o.get("info") or {}).get("type") or "").upper()
+            oside = str(o.get("side") or "").lower()
+            if oside and oside != close_side:
+                continue
+            if otype in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
+                leg = "tp"
+            elif otype in ("STOP_MARKET", "STOP"):
+                leg = "sl"
+            else:
+                continue
+            items.append({
+                "order_id": str(o.get("id") or ""),
+                "client_order_id": str(o.get("clientOrderId") or (o.get("info") or {}).get("clientOrderId") or ""),
+                "leg": leg,
+                "quantity": to_decimal(o.get("remaining") or o.get("amount"), default=Decimal("0")),
+                "trigger_price": str(o.get("stopPrice") or (o.get("info") or {}).get("stopPrice") or ""),
+                "status": "active",
+            })
+        return items
+
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         ccxt_sym = to_ccxt_swap_symbol(symbol)
         close_side = "sell" if side == "long" else "buy"

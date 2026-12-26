@@ -8,7 +8,11 @@ from decimal import Decimal
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.accounting.pnl_service import compute_today_pnl_for_risk
+from app.accounting.pnl_service import (
+    LedgerSyncStatus,
+    compute_today_pnl_for_risk,
+    record_ledger_sync_state,
+)
 from app.models import Base, ExecutionFill, Strategy, Trade
 from app.risk_guard import check_open_risk
 from app.time_utils import utc_now_naive
@@ -41,6 +45,10 @@ class AccountScopeTests(unittest.TestCase):
             ),
         ])
         db.commit()
+        record_ledger_sync_state(
+            db, exchange="okx", environment="demo", account_id="account-B",
+            status=LedgerSyncStatus.OK, success_at=now, is_complete=True,
+        )
 
         summary_b = compute_today_pnl_for_risk(
             db, exchange="okx", environment="demo", account_id="account-B", now_utc=now,
@@ -91,6 +99,10 @@ class AccountScopeTests(unittest.TestCase):
             ),
         ])
         db.commit()
+        record_ledger_sync_state(
+            db, exchange="okx", environment="live", account_id="acct-1",
+            status=LedgerSyncStatus.OK, success_at=now, is_complete=True,
+        )
 
         live_okx = compute_today_pnl_for_risk(
             db, exchange="okx", environment="live", account_id="acct-1", now_utc=now,
@@ -110,7 +122,7 @@ class AccountScopeTests(unittest.TestCase):
             now_utc=now, ledger_sync_confirmed=None,
         )
         self.assertFalse(summary.confirmed)
-        self.assertEqual(summary.data_status, "UNKNOWN")
+        self.assertEqual(summary.data_status, LedgerSyncStatus.NEVER_SYNCED.value)
 
         strat = Strategy(name="Live", prompt_template="t", leverage=3, max_daily_loss_pct=5.0)
         decision = check_open_risk(

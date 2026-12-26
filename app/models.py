@@ -18,6 +18,7 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA busy_timeout=10000")
     cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -356,6 +357,8 @@ class ExecutionIntent(Base):
     requested_quantity = Column(String(80), default="0")
     filled_quantity = Column(String(80), default="0")
     protected_quantity = Column(String(80), default="0")
+    tp_protected_quantity = Column(String(80), default="0")
+    sl_protected_quantity = Column(String(80), default="0")
     planned_price = Column(String(80), default="0")
     average_fill_price = Column(String(80), default="")
     tp_price = Column(String(80), default="")
@@ -368,6 +371,49 @@ class ExecutionIntent(Base):
     error_message = Column(Text, default="")
 
     created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
+
+
+class ProtectionOrder(Base):
+    """Independent TP/SL multi-order tracking linked to an ExecutionIntent (v2.1.2 P1-01)."""
+    __tablename__ = "protection_orders"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    intent_id = Column(String(64), ForeignKey("execution_intents.intent_id"), nullable=False, index=True)
+    exchange = Column(String(20), nullable=False)
+    environment = Column(String(10), nullable=False)
+    account_id = Column(String(80), nullable=False)
+    symbol = Column(String(50), nullable=False)
+    side = Column(String(10), nullable=False)           # position side: long / short
+    leg = Column(String(10), nullable=False)            # "tp" | "sl"
+    exchange_order_id = Column(String(100), default="", nullable=False)
+    client_order_id = Column(String(64), default="", nullable=False)
+    trigger_price = Column(String(80), default="", nullable=False)
+    quantity = Column(String(80), default="0", nullable=False)
+    status = Column(String(20), default="ACTIVE", nullable=False)  # ACTIVE | UNKNOWN | CANCELLED | FILLED | FAILED
+    error_message = Column(Text, default="", nullable=False)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
+
+
+class LedgerSyncState(Base):
+    """Persistent scoped ledger sync state per (exchange, environment, account_id) (v2.1.2 P0-01)."""
+    __tablename__ = "ledger_sync_states"
+    __table_args__ = (
+        UniqueConstraint("exchange", "environment", "account_id", name="uq_ledger_sync_state_scope"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    exchange = Column(String(20), nullable=False)
+    environment = Column(String(10), nullable=False)
+    account_id = Column(String(80), nullable=False)
+    status = Column(String(20), nullable=False, default="NEVER_SYNCED")
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_success_at = Column(DateTime, nullable=True)
+    covered_utc_day_start = Column(DateTime, nullable=True)
+    covered_utc_day_end = Column(DateTime, nullable=True)
+    is_complete = Column(Boolean, default=False, nullable=False)
+    error_message = Column(Text, default="", nullable=False)
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 

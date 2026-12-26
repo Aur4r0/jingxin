@@ -6,8 +6,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from app.accounting.pnl_service import DEFAULT_MAX_SYNC_AGE_MINUTES, get_runtime_ledger_sync_state
-from app.models import EquitySnapshot, ExecutionFill
+from app.accounting.pnl_service import (
+    DEFAULT_MAX_SYNC_AGE_MINUTES,
+    LedgerSyncStatus,
+    get_scoped_ledger_sync_state,
+)
+from app.models import EquitySnapshot, ExecutionFill, LedgerSyncState
 
 
 def _dec(value: Any) -> Decimal | None:
@@ -42,10 +46,6 @@ def build_ledger_report(
     days = max(1, min(366, int(days)))
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     since = now_utc - timedelta(days=days)
-    if ledger_sync_confirmed is None and last_sync_at is None:
-        rt_ok, rt_ts, _ = get_runtime_ledger_sync_state()
-        ledger_sync_confirmed = rt_ok
-        last_sync_at = rt_ts
 
     q = db.query(ExecutionFill).filter(ExecutionFill.filled_at >= since)
     if not aggregate:
@@ -192,39 +192,103 @@ def build_ledger_report(
         for day, val in daily_cum.items()
     ]
 
-    sync_stale = (
-        last_sync_at is not None
-        and (now_utc - last_sync_at) > timedelta(minutes=max(1, int(max_sync_age_minutes)))
-    )
-    if ledger_sync_confirmed is False:
-        data_status = "SYNC_FAILED"
-        confirmed = False
-        trust_warning = "成交账本同步失败，以下数据可能不完整，仅供参考"
-    elif sync_stale:
-        data_status = "STALE"
-        confirmed = False
-        trust_warning = f"成交账本同步已超过 {max_sync_age_minutes} 分钟未更新，数据可能过期"
-    elif non_usdt_fees or missing_fields_count > 0:
-        data_status = "PARTIAL"
-        confirmed = False
-        parts = []
-        if non_usdt_fees:
-            parts.append(f"含未折算非 USDT 手续费({', '.join(sorted(non_usdt_fees.keys()))})")
-        if missing_fields_count > 0:
-            parts.append(f"含 {missing_fields_count} 处缺失成交字段")
-        trust_warning = "数据不完整：" + "，".join(parts)
-    elif (environment or "").strip().lower() == "live" and not fills and ledger_sync_confirmed is not True:
-        data_status = "UNKNOWN"
-        confirmed = False
-        trust_warning = "实盘账本同步未确认，无法保证净收益完整性"
+    sync_state_dict: dict[str, Any] = {}
+    if ledger_sync_confirmed is None:
+        if not aggregate and exchange and environment and account_id:
+            sync_info = get_scoped_ledger_sync_state(
+                db,
+                exchange=exchange,
+                environment=environment,
+                account_id=account_id,
+                now_utc=now_utc,
+                max_sync_age_minutes=max_sync_age_minutes,
+            )
+            sync_state_dict = sync_info.to_dict()
+            sync_status = sync_info.status.value
+            sync_trusted = sync_info.trusted
+            sync_reason = sync_info.reason
+        else:
+            # Aggregate view: inspect persisted LedgerSyncState rows (never global runtime_status)
+            scopes_from_fills = {(f.exchange, f.environment, f.account_key) for f in fills}
+            persisted_rows = db.query(LedgerSyncState).all()
+            all_scopes = scopes_from_fills | {(r.exchange, r.environment, r.account_id) for r in persisted_rows}
+            if not all_scopes:
+                sync_status = LedgerSyncStatus.NEVER_SYNCED.value
+                sync_trusted = False
+                sync_reason = "尚未有任何账户完成持久化成交账本同步（NEVER_SYNCED）"
+            else:
+                infos = [
+                    get_scoped_ledger_sync_state(
+                        db, exchange=sx, environment=senv, account_id=sacct,
+                        now_utc=now_utc, max_sync_age_minutes=max_sync_age_minutes,
+                    )
+                    for sx, senv, sacct in sorted(all_scopes)
+                ]
+                untrusted = [i for i in infos if not i.trusted]
+                if untrusted:
+                    first_bad = untrusted[0]
+                    sync_status = first_bad.status.value
+                    sync_trusted = False
+                    sync_reason = first_bad.reason
+                    sync_state_dict = first_bad.to_dict()
+                else:
+                    sync_status = LedgerSyncStatus.OK.value
+                    sync_trusted = True
+                    sync_reason = ""
+                    sync_state_dict = infos[0].to_dict()
+        if not sync_trusted:
+            data_status = sync_status
+            confirmed = False
+            trust_warning = sync_reason
+        elif non_usdt_fees or missing_fields_count > 0:
+            data_status = LedgerSyncStatus.PARTIAL.value
+            confirmed = False
+            parts = []
+            if non_usdt_fees:
+                parts.append(f"含未折算非 USDT 手续费({', '.join(sorted(non_usdt_fees.keys()))})")
+            if missing_fields_count > 0:
+                parts.append(f"含 {missing_fields_count} 处缺失成交字段")
+            trust_warning = "数据不完整：" + "，".join(parts)
+        else:
+            data_status = LedgerSyncStatus.OK.value
+            confirmed = True
+            trust_warning = ""
     else:
-        data_status = "OK"
-        confirmed = True
-        trust_warning = ""
+        sync_stale = (
+            last_sync_at is not None
+            and (now_utc - last_sync_at) > timedelta(minutes=max(1, int(max_sync_age_minutes)))
+        )
+        if ledger_sync_confirmed is False:
+            data_status = LedgerSyncStatus.FAILED.value
+            sync_status = LedgerSyncStatus.FAILED.value
+            confirmed = False
+            trust_warning = "成交账本同步失败，以下数据可能不完整，仅供参考"
+        elif sync_stale:
+            data_status = LedgerSyncStatus.STALE.value
+            sync_status = LedgerSyncStatus.STALE.value
+            confirmed = False
+            trust_warning = f"成交账本同步已超过 {max_sync_age_minutes} 分钟未更新，数据可能过期"
+        elif non_usdt_fees or missing_fields_count > 0:
+            data_status = LedgerSyncStatus.PARTIAL.value
+            sync_status = LedgerSyncStatus.PARTIAL.value
+            confirmed = False
+            parts = []
+            if non_usdt_fees:
+                parts.append(f"含未折算非 USDT 手续费({', '.join(sorted(non_usdt_fees.keys()))})")
+            if missing_fields_count > 0:
+                parts.append(f"含 {missing_fields_count} 处缺失成交字段")
+            trust_warning = "数据不完整：" + "，".join(parts)
+        else:
+            data_status = LedgerSyncStatus.OK.value
+            sync_status = LedgerSyncStatus.OK.value
+            confirmed = True
+            trust_warning = ""
 
     return {
         "days": days,
         "data_status": data_status,
+        "sync_status": sync_status,
+        "ledger_sync_state": sync_state_dict,
         "confirmed": confirmed,
         "missing_fields_count": missing_fields_count,
         "trust_warning": trust_warning,

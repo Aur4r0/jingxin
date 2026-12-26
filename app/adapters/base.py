@@ -277,6 +277,35 @@ class ExchangeAdapter(ABC):
     ) -> dict[str, Any]:
         """Attach take-profit and stop-loss protection orders."""
 
+    def place_single_protection(
+        self,
+        symbol: str,
+        side: str,
+        leg: str,
+        size: Decimal,
+        trigger_price: Decimal,
+        *,
+        client_order_id: str = "",
+    ) -> dict[str, Any]:
+        """Attach ONLY ONE protection leg ('tp' or 'sl') for the exact gap size (v2.1.2 P1-01).
+
+        Returns dict with keys: order_id (str), status ('active'|'unknown'|'failed'), error (str).
+        May raise OrderUnknownError on timeout/network ambiguity.
+        """
+        raise ExchangeUnsupportedCapabilityError(
+            f"{self.exchange_name.upper()} 适配器未实现单边保护单接口 place_single_protection"
+        )
+
+    def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]] | None:
+        """Fetch active TP/SL protection orders on exchange for (symbol, side) (v2.1.2 P1-01).
+
+        Each item: {'order_id': str, 'leg': 'tp'|'sl', 'quantity': Decimal|float|str,
+                    'trigger_price': ..., 'status': 'active', 'client_order_id': str}.
+        Returns None only if the adapter does not implement structured protection order listing.
+        MUST raise on network/exchange errors (never return empty list on failure).
+        """
+        return None
+
     @abstractmethod
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         """Cancel pending TP/SL protection orders for a specific symbol and side."""

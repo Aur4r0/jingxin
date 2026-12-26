@@ -102,7 +102,7 @@ class LedgerTrustTests(unittest.TestCase):
             db, exchange="okx", environment="live", account_id="acct-live-1",
             now_utc=now, ledger_sync_confirmed=False,
         )
-        self.assertEqual(summary.data_status, "SYNC_FAILED")
+        self.assertEqual(summary.data_status, "FAILED")
         self.assertFalse(summary.confirmed)
         self.assertTrue(summary.unknown_reason)
         db.close()
@@ -218,7 +218,7 @@ class LedgerTrustTests(unittest.TestCase):
             aggregate=False, ledger_sync_confirmed=False,
         )
         self.assertEqual(rep["fills_count"], 1)
-        self.assertEqual(rep["data_status"], "SYNC_FAILED")
+        self.assertEqual(rep["data_status"], "FAILED")
         self.assertFalse(rep["confirmed"])
         self.assertTrue(rep["trust_warning"])
         db.close()

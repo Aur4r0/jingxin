@@ -6,7 +6,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
-from app.accounting.pnl_service import compute_today_pnl_for_risk, get_runtime_ledger_sync_state
+from app.accounting.pnl_service import LedgerSyncStatus, compute_today_pnl_for_risk
 from app.exceptions import mask_account_id
 from app.execution.context import build_execution_context, normalize_environment, normalize_exchange
 from app.execution.order_state import OrderState, ProtectionState
@@ -73,16 +73,13 @@ def build_risk_overview(
     equity = float(latest_snap.total_equity) if latest_snap and latest_snap.total_equity else None
     available = float(latest_snap.available_balance) if latest_snap and latest_snap.available_balance else None
 
-    # Today's scoped PnL using Single Source of Truth (P0-03 & P0-04)
-    ledger_confirmed, last_sync_at, _ = get_runtime_ledger_sync_state()
+    # Today's scoped PnL using Single Source of Truth backed by persisted LedgerSyncState (v2.1.2 P0-01)
     pnl_summary = compute_today_pnl_for_risk(
         db,
         exchange=ex,
         environment=env,
         account_id=acct,
         now_utc=now_utc,
-        ledger_sync_confirmed=ledger_confirmed,
-        last_sync_at=last_sync_at,
     )
     today_net_pnl = float(pnl_summary.net_pnl) if pnl_summary.confirmed else None
     today_pnl_pct = (
@@ -129,6 +126,7 @@ def build_risk_overview(
             ProtectionState.UNPROTECTED.value,
             ProtectionState.FAILED.value,
             ProtectionState.PARTIAL.value,
+            ProtectionState.UNKNOWN.value,
         )
     )
     unprotected_count = unprotected_pos_count + unprotected_intents_count
@@ -233,7 +231,14 @@ def build_risk_overview(
     elif tripped_count > 0:
         health_status = "CIRCUIT_BROKEN"
         health_label = "策略已熔断"
-    elif not pnl_summary.confirmed or equity is None:
+    elif not pnl_summary.confirmed:
+        if pnl_summary.data_status == LedgerSyncStatus.STALE.value:
+            health_status = "STALE"
+            health_label = "账本数据过期"
+        else:
+            health_status = "UNKNOWN"
+            health_label = f"账本不可信 ({pnl_summary.data_status})"
+    elif equity is None:
         health_status = "UNKNOWN"
         health_label = "数据未知"
     elif snapshot_stale:
@@ -263,6 +268,8 @@ def build_risk_overview(
         "today_net_pnl": round(today_net_pnl, 4) if today_net_pnl is not None else 0.0,
         "today_pnl_confirmed": pnl_summary.confirmed,
         "today_pnl_status": pnl_summary.data_status,
+        "ledger_sync_status": pnl_summary.sync_status,
+        "ledger_sync_state": pnl_summary.ledger_sync_state,
         "today_pnl_unknown_reason": pnl_summary.unknown_reason,
         "today_pnl_pct": today_pnl_pct if today_pnl_pct is not None else 0.0,
         "open_positions_count": len(positions),

@@ -8,6 +8,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Callable
 
+from app.accounting.pnl_service import get_scoped_ledger_sync_state
 from app.adapters.base import ExchangeAdapter
 from app.adapters.factory import get_adapter
 from app.decimal_utils import to_decimal
@@ -21,8 +22,8 @@ from app.execution.context import (
 )
 from app.execution.order_state import OrderState, ProtectionState
 from app.models import ExecutionIntent, SystemConfig
+from app.risk.account_limits import account_risk_coordinator
 from app.risk.emergency_service import is_emergency_stopped
-from app.runtime_status import snapshot as runtime_snapshot
 from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
@@ -285,16 +286,23 @@ def run_preflight_check(
         detail=risk_detail,
     ))
 
-    # 11. Fill ledger sync status
-    rt = runtime_snapshot()
-    fills_rt = rt.get("fills") or {}
-    fills_ok = bool(fills_rt.get("ok", False))
+    # 11. Scoped Fill ledger sync status (v2.1.2 P0-01: persisted per exchange/environment/account_id)
+    sync_info = get_scoped_ledger_sync_state(
+        db, exchange=ex, environment=env, account_id=ctx.account_id
+    )
+    daily_loss_enabled = bool(
+        strategy is not None and float(getattr(strategy, "max_daily_loss_pct", 0) or 0) > 0
+    )
     items.append(PreflightItem(
         key="fill_ledger",
         label="成交账本同步状态",
-        passed=fills_ok or env == "demo",
-        level="warning",
-        detail=fills_rt.get("message") or ("最近同步正常" if fills_ok else "尚未执行成交同步或实盘同步未启用"),
+        passed=sync_info.trusted,
+        level="blocker" if daily_loss_enabled else "warning",
+        detail=(
+            f"已确认同步 ({sync_info.status.value})"
+            if sync_info.trusted
+            else (sync_info.reason or f"账本不可信 ({sync_info.status.value})")
+        ),
     ))
 
     # 12. Unknown / unconfirmed orders
@@ -316,7 +324,7 @@ def run_preflight_check(
         detail="无未确认订单" if unknown_count == 0 else f"存在 {unknown_count} 笔状态未知订单，请先完成对账",
     ))
 
-    # 13. Unprotected positions
+    # 13. Unprotected or unknown-protection positions
     unprot_count = (
         db.query(ExecutionIntent)
         .filter(
@@ -328,6 +336,7 @@ def run_preflight_check(
                 ProtectionState.UNPROTECTED.value,
                 ProtectionState.FAILED.value,
                 ProtectionState.PARTIAL.value,
+                ProtectionState.UNKNOWN.value,
             ]),
         )
         .count()
@@ -337,7 +346,17 @@ def run_preflight_check(
         label="未保护仓位",
         passed=unprot_count == 0,
         level="blocker",
-        detail="无缺失保护单的仓位" if unprot_count == 0 else f"存在 {unprot_count} 笔保护单缺失或部分失败的仓位，请先处理",
+        detail="无缺失或未知保护单的仓位" if unprot_count == 0 else f"存在 {unprot_count} 笔保护单缺失、部分失败或状态未知的仓位，请先处理",
+    ))
+
+    # 13b. Account recovery failure block (unified with account recovery, v2.1.2 P1-01)
+    rec_blocked, rec_reason = account_risk_coordinator.is_account_recovery_blocked((ex, env, ctx.account_id))
+    items.append(PreflightItem(
+        key="account_recovery",
+        label="账户恢复状态",
+        passed=not rec_blocked,
+        level="blocker",
+        detail="账户恢复正常" if not rec_blocked else rec_reason,
     ))
 
     # 14. Alert channel status (warning only)
@@ -434,7 +453,7 @@ def check_live_execution_gate(
     if unknown_count > 0:
         return False, f"实盘前检查未通过：存在 {unknown_count} 笔状态未知订单，禁止实盘开仓"
 
-    # 6. Unprotected positions blocker
+    # 6. Unprotected or unknown-protection positions blocker (v2.1.2 P1-01)
     unprot_count = (
         db.query(ExecutionIntent)
         .filter(
@@ -446,11 +465,17 @@ def check_live_execution_gate(
                 ProtectionState.UNPROTECTED.value,
                 ProtectionState.FAILED.value,
                 ProtectionState.PARTIAL.value,
+                ProtectionState.UNKNOWN.value,
             ]),
         )
         .count()
     )
     if unprot_count > 0:
-        return False, f"实盘前检查未通过：存在 {unprot_count} 笔未完整保护仓位，禁止实盘开仓"
+        return False, f"实盘前检查未通过：存在 {unprot_count} 笔未完整保护或保护状态未知仓位，禁止实盘开仓"
+
+    # 7. Account recovery block unified with live gate
+    rec_blocked, rec_reason = account_risk_coordinator.is_account_recovery_blocked((ex, "live", acct_id))
+    if rec_blocked:
+        return False, f"实盘前检查未通过：{rec_reason}"
 
     return True, ""

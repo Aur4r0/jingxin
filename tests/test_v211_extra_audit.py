@@ -129,6 +129,7 @@ class ExtraAuditTests(unittest.TestCase):
             self.assertEqual(adapter.tpsl_calls[0]["size"], Decimal("0.4"))
 
             # Exchange receives additional 0.6 fill -> total filled 1.0 -> reconcile tops up 0.6 only!
+            adapter.fetch_positions = lambda symbol=None: [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1.0}]
             adapter.fetch_order_result = {
                 "id": "ord-pf-1", "status": "closed", "filled": 1.0, "amount": 1.0, "average": 100.0,
             }

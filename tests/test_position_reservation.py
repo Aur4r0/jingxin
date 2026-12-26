@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import threading
-import time
 import unittest
 from decimal import Decimal
 from unittest.mock import MagicMock
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.adapters.base import MarketSpecs
@@ -80,61 +81,112 @@ class PositionReservationTests(unittest.TestCase):
         db.close()
 
     def test_two_strategies_concurrent_open_serialized_by_account_lock(self):
-        # Use file-backed temp SQLite or shared memory? StaticPool allows multi-thread in-memory SQLite!
-        from sqlalchemy.pool import StaticPool
-        eng = create_engine(
-            "sqlite:///:memory:",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        Base.metadata.create_all(eng)
-        Sess = sessionmaker(bind=eng)
-
-        db0 = Sess()
-        s1 = Strategy(name="S1", enabled=True, exchange="okx", prompt_template="t", position_usdt=100.0, leverage=3, max_open_positions=1)
-        s2 = Strategy(name="S2", enabled=True, exchange="okx", prompt_template="t", position_usdt=100.0, leverage=3, max_open_positions=1)
-        db0.add_all([s1, s2])
-        db0.commit()
-        s1_id, s2_id = s1.id, s2.id
-        db0.close()
-
-        adapter = MagicMock()
-        adapter.get_market_specs.side_effect = self._make_specs
-        adapter.fetch_open_orders.return_value = []
-
-        def slow_place(symbol, side, amount, leverage, *, client_order_id="", reduce_only=False):
-            time.sleep(0.03)
-            return {"id": f"ord-{symbol}", "status": "open", "filled": 0}
-
-        adapter.place_order.side_effect = slow_place
-        adapter.fetch_order.return_value = {"id": "ord-x", "status": "open", "filled": 0}
-
-        results = []
-        barrier = threading.Barrier(2)
-
-        def run_one(sid: int, sym: str):
-            db = Sess()
-            strat = db.query(Strategy).filter(Strategy.id == sid).one()
-            ctx = ExecutionContext("okx", "demo", "shared-concurrent-acct", sid, f"exec-{sid}", "v1", utc_now())
-            log = StrategyLog(strategy_id=sid, symbol=sym)
-            barrier.wait()
-            r = execute_open_with_adapter(
-                db, context=ctx, adapter=adapter, strategy=strat,
-                symbol=sym, side="long", current_price=100.0, equity=1000.0,
-                live_positions=[], log=log, ai_tp_price=110.0, ai_sl_price=95.0,
-                confidence=80, signal_candle_ts=1700000000000,
+        # P1-02: Use isolated temp-file SQLite (WAL + busy_timeout) with per-thread Session,
+        # Barrier + Event synchronization (no StaticPool, no random sleep, full exception capture).
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "concurrent_reservation.db")
+            eng = create_engine(
+                f"sqlite:///{db_path}",
+                connect_args={"check_same_thread": False, "timeout": 15},
             )
-            results.append(r.status)
-            db.close()
 
-        t1 = threading.Thread(target=run_one, args=(s1_id, "BTC-USDT-SWAP"))
-        t2 = threading.Thread(target=run_one, args=(s2_id, "ETH-USDT-SWAP"))
-        t1.start(); t2.start(); t1.join(); t2.join()
+            @event.listens_for(eng, "connect")
+            def _set_pragma(dbapi_conn, _conn_rec):
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA busy_timeout=10000")
+                cur.close()
 
-        # v2.1.1 P1-02: open/unfilled order (status="open", filled=0) maps explicitly to PENDING, not SUCCESS
-        self.assertEqual(results.count(ExecutionStatus.PENDING), 1)
-        self.assertEqual(results.count(ExecutionStatus.RISK_REJECTED), 1)
-        eng.dispose()
+            Base.metadata.create_all(eng)
+            Sess = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+
+            db0 = Sess()
+            try:
+                s1 = Strategy(
+                    name="S1", enabled=True, exchange="okx", execution_environment="demo",
+                    prompt_template="t", position_usdt=100.0, leverage=3, max_open_positions=1,
+                )
+                s2 = Strategy(
+                    name="S2", enabled=True, exchange="okx", execution_environment="demo",
+                    prompt_template="t", position_usdt=100.0, leverage=3, max_open_positions=1,
+                )
+                db0.add_all([s1, s2])
+                db0.commit()
+                s1_id, s2_id = s1.id, s2.id
+            finally:
+                db0.close()
+
+            adapter = MagicMock()
+            adapter.get_market_specs.side_effect = self._make_specs
+            adapter.fetch_positions.return_value = []
+            adapter.fetch_open_orders.return_value = []
+
+            entered_place = threading.Event()
+            release_place = threading.Event()
+            placed_symbols: list[str] = []
+            placed_lock = threading.Lock()
+
+            def deterministic_place(symbol, side, amount, leverage, *, client_order_id="", reduce_only=False):
+                with placed_lock:
+                    placed_symbols.append(symbol)
+                entered_place.set()
+                # Hold deterministically until the second strategy finishes its concurrent attempt
+                # (reservation protects max_open_positions=1 even while place_order is in flight!).
+                release_place.wait(timeout=5.0)
+                return {"id": f"ord-{symbol}", "status": "open", "filled": 0}
+
+            adapter.place_order.side_effect = deterministic_place
+            adapter.fetch_order.return_value = {"id": "ord-x", "status": "open", "filled": 0}
+
+            results: list[ExecutionStatus] = []
+            results_lock = threading.Lock()
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(2)
+
+            def run_one(sid: int, sym: str):
+                db = Sess()
+                try:
+                    strat = db.query(Strategy).filter(Strategy.id == sid).one()
+                    ctx = ExecutionContext(
+                        "okx", "demo", "shared-concurrent-acct", sid, f"exec-{sid}", "v1", utc_now()
+                    )
+                    log = StrategyLog(strategy_id=sid, symbol=sym)
+                    barrier.wait(timeout=5.0)
+                    r = execute_open_with_adapter(
+                        db, context=ctx, adapter=adapter, strategy=strat,
+                        symbol=sym, side="long", current_price=100.0, equity=1000.0,
+                        live_positions=[], log=log, ai_tp_price=110.0, ai_sl_price=95.0,
+                        confidence=80, signal_candle_ts=1700000000000,
+                    )
+                    with results_lock:
+                        results.append(r.status)
+                    if r.status == ExecutionStatus.RISK_REJECTED:
+                        # Losing thread was rejected while winner was in-flight -> release winner deterministically
+                        release_place.set()
+                except BaseException as exc:
+                    errors.append(exc)
+                    barrier.abort()
+                    release_place.set()
+                finally:
+                    db.close()
+
+            t1 = threading.Thread(target=run_one, args=(s1_id, "BTC-USDT-SWAP"))
+            t2 = threading.Thread(target=run_one, args=(s2_id, "ETH-USDT-SWAP"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            release_place.set()
+
+            eng.dispose()
+
+            self.assertFalse(t1.is_alive(), "Thread 1 deadlocked or timed out")
+            self.assertFalse(t2.is_alive(), "Thread 2 deadlocked or timed out")
+            self.assertEqual(errors, [], f"Thread raised unexpected exception(s): {errors}")
+            self.assertTrue(entered_place.is_set(), "Winning strategy never entered place_order")
+            self.assertEqual(len(placed_symbols), 1)
+            self.assertEqual(results.count(ExecutionStatus.PENDING), 1)
+            self.assertEqual(results.count(ExecutionStatus.RISK_REJECTED), 1)
 
     def test_timeout_preserves_reservation_and_restart_recovers_from_db(self):
         db = self.Session()

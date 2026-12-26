@@ -205,6 +205,7 @@ class P1OrderAndRiskTests(unittest.TestCase):
 
         # Now exchange confirms the order was filled; retrying reconciles & releases reservation cleanly
         adapter.raise_on_place = None
+        adapter.fetch_positions = lambda symbol=None: [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}]
         adapter.fetch_order_result = {
             "id": "ord-recovered-1",
             "status": "closed",

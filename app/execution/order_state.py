@@ -27,6 +27,7 @@ class ProtectionState(str, Enum):
     UNPROTECTED = "UNPROTECTED"
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
 
 
 TERMINAL_ORDER_STATES = frozenset({
