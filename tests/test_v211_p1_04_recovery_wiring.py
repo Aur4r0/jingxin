@@ -78,6 +78,9 @@ class _RecoveryFakeAdapter(ExchangeAdapter):
     def close_position(self, symbol, side, amount, *, client_order_id=""):
         return {"id": "c1", "status": "closed", "filled": float(amount)}
 
+    def fetch_protection_orders(self, symbol, side):
+        return []
+
     def place_tp_sl(self, symbol, side, size, tp_price, sl_price):
         self.tpsl_calls.append({"size": size, "tp": tp_price, "sl": sl_price})
         return {"tp_order_id": f"tp-{len(self.tpsl_calls)}", "sl_order_id": f"sl-{len(self.tpsl_calls)}", "errors": []}

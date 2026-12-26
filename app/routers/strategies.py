@@ -59,6 +59,7 @@ def _strategy_to_out(s: Strategy) -> StrategyOut:
         cooldown_minutes=getattr(s, "cooldown_minutes", 0) or 0,
         max_open_positions=getattr(s, "max_open_positions", 0) or 0,
         max_daily_loss_pct=getattr(s, "max_daily_loss_pct", 0.0) or 0.0,
+        daily_loss_protection_enabled=getattr(s, "daily_loss_protection_enabled", None),
         min_rr_ratio=getattr(s, "min_rr_ratio", 0.0) or 0.0,
         max_consecutive_errors=getattr(s, "max_consecutive_errors", 5) or 5,
         consecutive_errors=getattr(s, "consecutive_errors", 0) or 0,
@@ -208,6 +209,7 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
         cooldown_minutes=data.cooldown_minutes,
         max_open_positions=data.max_open_positions,
         max_daily_loss_pct=data.max_daily_loss_pct,
+        daily_loss_protection_enabled=data.daily_loss_protection_enabled,
         min_rr_ratio=data.min_rr_ratio,
         max_consecutive_errors=data.max_consecutive_errors,
         doc_slug=data.doc_slug,
@@ -279,6 +281,8 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.max_open_positions = data.max_open_positions
     if data.max_daily_loss_pct is not None:
         s.max_daily_loss_pct = data.max_daily_loss_pct
+    if data.daily_loss_protection_enabled is not None:
+        s.daily_loss_protection_enabled = data.daily_loss_protection_enabled
     if data.min_rr_ratio is not None:
         s.min_rr_ratio = data.min_rr_ratio
     if data.max_consecutive_errors is not None:

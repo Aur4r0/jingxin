@@ -118,7 +118,8 @@ class Strategy(Base):
     min_confidence = Column(Integer, default=0)     # 0 = off
     cooldown_minutes = Column(Integer, default=0)   # 0 = off
     max_open_positions = Column(Integer, default=0) # 0 = unlimited
-    max_daily_loss_pct = Column(Float, default=0.0) # 0 = off
+    max_daily_loss_pct = Column(Float, default=0.0) # > 0 = percentage cap; 0 does NOT bypass live ledger check unless daily_loss_protection_enabled is explicitly False
+    daily_loss_protection_enabled = Column(Boolean, nullable=True, default=None) # None = Fail Closed in live; False = explicitly disabled (only when max_daily_loss_pct == 0); True = explicitly enabled
     min_rr_ratio = Column(Float, default=0.0)       # 0 = off
     max_consecutive_errors = Column(Integer, default=5)
     consecutive_errors = Column(Integer, default=0)

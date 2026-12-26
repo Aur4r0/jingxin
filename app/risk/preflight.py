@@ -24,6 +24,7 @@ from app.execution.order_state import OrderState, ProtectionState
 from app.models import ExecutionIntent, SystemConfig
 from app.risk.account_limits import account_risk_coordinator
 from app.risk.emergency_service import is_emergency_stopped
+from app.risk_guard import is_daily_loss_protection_active
 from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
@@ -286,13 +287,14 @@ def run_preflight_check(
         detail=risk_detail,
     ))
 
-    # 11. Scoped Fill ledger sync status (v2.1.2 P0-01: persisted per exchange/environment/account_id)
+    # 11. Scoped Fill ledger sync status (v2.1.2-rc3 Item A: explicit disable vs Fail Closed default)
     sync_info = get_scoped_ledger_sync_state(
         db, exchange=ex, environment=env, account_id=ctx.account_id
     )
-    daily_loss_enabled = bool(
-        strategy is not None and float(getattr(strategy, "max_daily_loss_pct", 0) or 0) > 0
-    )
+    if strategy is not None:
+        daily_loss_enabled, _ = is_daily_loss_protection_active(strategy, environment=env)
+    else:
+        daily_loss_enabled = env == "live"
     items.append(PreflightItem(
         key="fill_ledger",
         label="成交账本同步状态",
@@ -478,15 +480,18 @@ def check_live_execution_gate(
     if rec_blocked:
         return False, f"实盘前检查未通过：{rec_reason}"
 
-    # 8. Daily loss protection enabled (max_daily_loss_pct > 0) requires trusted scoped LedgerSyncState
-    #    When max_daily_loss_pct == 0 (protection disabled), do NOT add an unrequested block.
-    if float(getattr(strategy, "max_daily_loss_pct", 0) or 0) > 0:
+    # 8. Daily loss protection contract (v2.1.2-rc3 Item A):
+    #    Cannot bypass live ledger check merely because max_daily_loss_pct == 0;
+    #    only explicit daily_loss_protection_enabled=False with max_daily_loss_pct == 0 may bypass.
+    dl_active, dl_reason = is_daily_loss_protection_active(strategy, environment="live")
+    if dl_active:
         sync_info = get_scoped_ledger_sync_state(
             db, exchange=ex, environment="live", account_id=acct_id
         )
         if not sync_info.trusted:
+            prefix = f"{dl_reason}；" if dl_reason else ""
             return False, (
-                f"实盘前检查未通过：已启用日亏损保护但成交账本不可信 ({sync_info.status.value})，"
+                f"实盘前检查未通过：{prefix}成交账本不可信 ({sync_info.status.value})，"
                 f"禁止实盘新增风险：{sync_info.reason}"
             )
 

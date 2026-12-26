@@ -21,7 +21,7 @@ from app.models import (
 )
 from app.risk.account_limits import account_risk_coordinator
 from app.risk.emergency_service import is_emergency_stopped
-from app.risk_guard import MAX_HARD_LEVERAGE
+from app.risk_guard import MAX_HARD_LEVERAGE, is_daily_loss_protection_active
 from app.runtime_status import snapshot as runtime_snapshot
 from app.time_utils import to_beijing_str, utc_now_naive
 
@@ -256,7 +256,7 @@ def build_risk_overview(
         if s.enabled
         and (getattr(s, "exchange", "okx") or "okx").strip().lower() == ex
         and (getattr(s, "execution_environment", "demo") or "demo").strip().lower() == env
-        and float(getattr(s, "max_daily_loss_pct", 0.0) or 0.0) > 0
+        and is_daily_loss_protection_active(s, environment=env)[0]
     )
     daily_loss_blocking_active = daily_loss_enabled_count > 0 and not pnl_summary.confirmed
 

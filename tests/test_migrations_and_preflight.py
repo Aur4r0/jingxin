@@ -72,6 +72,13 @@ class MigrationAndPreflightTests(unittest.TestCase):
             okx_passphrase_enc=encrypt_value("live-p"),
         ))
         db.commit()
+        from app.accounting.pnl_service import LedgerSyncStatus, record_ledger_sync_state
+        from app.execution.context import compute_account_id
+        from app.time_utils import utc_now_naive
+        record_ledger_sync_state(
+            db, exchange="okx", environment="live", account_id=compute_account_id("okx", "live", "live-k"),
+            status=LedgerSyncStatus.OK, success_at=utc_now_naive(), is_complete=True,
+        )
 
         healthy_adapter = MagicMock()
         healthy_adapter.fetch_balance.return_value = {"total": {"USDT": 1000.0}, "free": {"USDT": 900.0}}

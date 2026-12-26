@@ -417,6 +417,7 @@ class OKXAdapter(ExchangeAdapter):
     def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]]:
         target = to_canonical_swap_symbol(symbol)
         items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
         for ord_type in ("conditional", "oco"):
             try:
                 resp = self._client.privateGetTradePendingAlgoOrders({
@@ -441,23 +442,31 @@ class OKXAdapter(ExchangeAdapter):
                 if rem_sz <= 0:
                     continue
                 if order.get("tpTriggerPx"):
-                    items.append({
-                        "order_id": algo_id,
-                        "client_order_id": cl_id,
-                        "leg": "tp",
-                        "quantity": rem_sz,
-                        "trigger_price": str(order.get("tpTriggerPx")),
-                        "status": "active",
-                    })
+                    dedup_key = ("tp", algo_id)
+                    if not algo_id or dedup_key not in seen:
+                        if algo_id:
+                            seen.add(dedup_key)
+                        items.append({
+                            "order_id": algo_id,
+                            "client_order_id": cl_id,
+                            "leg": "tp",
+                            "quantity": rem_sz,
+                            "trigger_price": str(order.get("tpTriggerPx")),
+                            "status": "active",
+                        })
                 if order.get("slTriggerPx"):
-                    items.append({
-                        "order_id": algo_id,
-                        "client_order_id": cl_id,
-                        "leg": "sl",
-                        "quantity": rem_sz,
-                        "trigger_price": str(order.get("slTriggerPx")),
-                        "status": "active",
-                    })
+                    dedup_key = ("sl", algo_id)
+                    if not algo_id or dedup_key not in seen:
+                        if algo_id:
+                            seen.add(dedup_key)
+                        items.append({
+                            "order_id": algo_id,
+                            "client_order_id": cl_id,
+                            "leg": "sl",
+                            "quantity": rem_sz,
+                            "trigger_price": str(order.get("slTriggerPx")),
+                            "status": "active",
+                        })
         return items
 
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:

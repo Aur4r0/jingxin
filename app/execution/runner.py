@@ -308,6 +308,7 @@ def execute_open_with_adapter(
             today_pnl_unknown_reason=today_pnl_summary.unknown_reason,
             emergency_stopped=stopped,
             emergency_stop_reason=stop_reason,
+            environment=context.environment,
         )
         if not risk_decision.allowed:
             log.error_message = risk_decision.reason
@@ -495,6 +496,7 @@ def execute_open_with_adapter(
                 today_pnl_unknown_reason=today_pnl_summary.unknown_reason,
                 emergency_stopped=False,
                 emergency_stop_reason="",
+                environment=context.environment,
             )
             if not post_risk.allowed:
                 log.error_message = post_risk.reason

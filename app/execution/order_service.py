@@ -266,21 +266,30 @@ class OrderService:
         return s
 
     def _compute_local_protection_totals(self, db, intent: ExecutionIntent) -> tuple[Decimal, Decimal, bool]:
-        """Return (active_tp_qty, active_sl_qty, has_unknown) from ProtectionOrder rows (or legacy fields)."""
+        """Return (active_tp_qty, active_sl_qty, has_unknown) from ProtectionOrder rows, deduplicated by (leg, order_id)."""
         rows = (
             db.query(ProtectionOrder)
             .filter(ProtectionOrder.intent_id == intent.intent_id)
             .all()
         )
         if rows:
-            tp_qty = sum(
-                (to_decimal(r.quantity, default=Decimal("0")) for r in rows if r.leg == "tp" and r.status == "ACTIVE"),
-                Decimal("0"),
-            )
-            sl_qty = sum(
-                (to_decimal(r.quantity, default=Decimal("0")) for r in rows if r.leg == "sl" and r.status == "ACTIVE"),
-                Decimal("0"),
-            )
+            tp_qty = Decimal("0")
+            sl_qty = Decimal("0")
+            seen_oids: set[tuple[str, str]] = set()
+            for r in rows:
+                if r.status != "ACTIVE":
+                    continue
+                oid = str(r.exchange_order_id or "").strip()
+                if oid:
+                    k = (r.leg, oid)
+                    if k in seen_oids:
+                        continue
+                    seen_oids.add(k)
+                q = to_decimal(r.quantity, default=Decimal("0"))
+                if r.leg == "tp":
+                    tp_qty += q
+                elif r.leg == "sl":
+                    sl_qty += q
             has_unknown = any(r.status == "UNKNOWN" for r in rows)
             return tp_qty, sl_qty, has_unknown
         # Backward-compatible fallback for legacy intents created before protection_orders existed
@@ -376,6 +385,38 @@ class OrderService:
         digest = hashlib.sha256(f"{intent.intent_id}:{leg}:{seq}".encode("utf-8")).hexdigest()[:22]
         return f"{prefix}{digest}"[:32]
 
+    def _trigger_prices_match(self, expected_raw: Any, actual_raw: Any) -> bool:
+        """Verify trigger price ownership match (strict Decimal comparison; missing price never matches)."""
+        if expected_raw in (None, "") or actual_raw in (None, ""):
+            return False
+        exp = to_decimal(expected_raw, default=None)
+        act = to_decimal(actual_raw, default=None)
+        if exp is None or act is None or exp <= 0 or act <= 0:
+            return False
+        return abs(exp - act) <= max(Decimal("1e-8"), exp * Decimal("0.0005"))
+
+    def _is_order_confirmed_terminal_on_exchange(
+        self,
+        adapter: ExchangeAdapter,
+        intent: ExecutionIntent,
+        po: ProtectionOrder,
+    ) -> bool:
+        """Confirm via fetch_order whether an absent ACTIVE protection order is truly cancelled/closed."""
+        if not po.exchange_order_id:
+            return False
+        try:
+            ord_info = adapter.fetch_order(
+                po.exchange_order_id,
+                intent.symbol,
+                client_order_id=po.client_order_id or "",
+            )
+            if not isinstance(ord_info, dict):
+                return False
+            st = str(ord_info.get("status") or "").strip().lower()
+            return st in ("canceled", "cancelled", "expired", "closed", "filled", "rejected")
+        except Exception:
+            return False
+
     def reconcile_protection(self, db, intent: ExecutionIntent, adapter: ExchangeAdapter) -> ProtectionState:
         """Verify live remaining position & exchange protection orders before filling ONLY the missing TP/SL gap (v2.1.2 P1-01)."""
         scope = (intent.exchange, intent.environment, intent.account_id)
@@ -435,7 +476,46 @@ class OrderService:
                 db.commit()
                 return ProtectionState.UNKNOWN
 
-            # Exclude protection orders already claimed by OTHER intents on the same (scope, symbol, side) (Review Item E)
+            # Review Item D-3: If adapter cannot list exchange protection orders (returns None/non-list),
+            # we CANNOT verify existing protection orders -> MUST block as UNKNOWN instead of blindly submitting!
+            if not isinstance(ex_orders, list):
+                intent.protection_state = ProtectionState.UNKNOWN.value
+                intent.error_message = "适配器不支持查询交易所保护单（返回 None），无法核实已有保护单归属与数量，已阻断恢复"
+                intent.updated_at = utc_now_naive()
+                self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
+                db.commit()
+                return ProtectionState.UNKNOWN
+
+            # Deduplicate raw exchange orders by (leg, order_id) first (Review Item E-2)
+            all_ex_orders: list[dict[str, Any]] = []
+            seen_ex_keys: set[tuple[str, str]] = set()
+            for eo in ex_orders:
+                if not isinstance(eo, dict):
+                    continue
+                leg = str(eo.get("leg") or "").strip().lower()
+                if leg not in ("tp", "sl"):
+                    continue
+                oid = str(eo.get("order_id") or "").strip()
+                cid = str(eo.get("client_order_id") or "").strip()
+                qty_val = to_decimal(eo.get("quantity"), default=Decimal("0"))
+                if qty_val <= 0:
+                    continue
+                if oid:
+                    dk = (leg, oid)
+                    if dk in seen_ex_keys:
+                        continue
+                    seen_ex_keys.add(dk)
+                all_ex_orders.append({
+                    "order_id": oid,
+                    "client_order_id": cid,
+                    "leg": leg,
+                    "quantity": qty_val,
+                    "trigger_price": str(eo.get("trigger_price") or ""),
+                    "matched": False,
+                })
+
+            # Review Item E-1: Exclude orders claimed by OTHER intents AND only count other intents'
+            # protection quantity that is VERIFIED PRESENT in the current exchange snapshot!
             other_intent_rows = (
                 db.query(ProtectionOrder)
                 .filter(
@@ -451,121 +531,117 @@ class OrderService:
             )
             other_claimed_oids = {r.exchange_order_id for r in other_intent_rows if r.exchange_order_id}
             other_claimed_cids = {r.client_order_id for r in other_intent_rows if r.client_order_id}
-            other_active_tp_qty = sum(
-                (to_decimal(r.quantity, default=Decimal("0")) for r in other_intent_rows if r.leg == "tp" and r.status == "ACTIVE"),
-                Decimal("0"),
-            )
-            other_active_sl_qty = sum(
-                (to_decimal(r.quantity, default=Decimal("0")) for r in other_intent_rows if r.leg == "sl" and r.status == "ACTIVE"),
-                Decimal("0"),
-            )
 
-            if isinstance(ex_orders, list):
-                local_rows = (
-                    db.query(ProtectionOrder)
-                    .filter(ProtectionOrder.intent_id == intent.intent_id)
-                    .all()
+            other_active_tp_qty = Decimal("0")
+            other_active_sl_qty = Decimal("0")
+            norm_ex: list[dict[str, Any]] = []
+            for eo in all_ex_orders:
+                is_other = (eo["order_id"] and eo["order_id"] in other_claimed_oids) or (
+                    eo["client_order_id"] and eo["client_order_id"] in other_claimed_cids
                 )
-                # Normalize exchange orders, strictly excluding those already owned by other intents!
-                norm_ex: list[dict[str, Any]] = []
-                for eo in ex_orders:
-                    if not isinstance(eo, dict):
-                        continue
-                    oid = str(eo.get("order_id") or "")
-                    cid = str(eo.get("client_order_id") or "")
-                    if (oid and oid in other_claimed_oids) or (cid and cid in other_claimed_cids):
-                        continue
-                    leg = str(eo.get("leg") or "").strip().lower()
-                    if leg not in ("tp", "sl"):
-                        continue
-                    qty_val = to_decimal(eo.get("quantity"), default=Decimal("0"))
-                    if qty_val <= 0:
-                        continue
-                    norm_ex.append({
-                        "order_id": oid,
-                        "client_order_id": cid,
-                        "leg": leg,
-                        "quantity": qty_val,
-                        "trigger_price": str(eo.get("trigger_price") or ""),
-                        "matched": False,
-                    })
+                if is_other:
+                    if eo["leg"] == "tp":
+                        other_active_tp_qty += eo["quantity"]
+                    elif eo["leg"] == "sl":
+                        other_active_sl_qty += eo["quantity"]
+                    continue
+                norm_ex.append(eo)
 
-                # First pass: match existing local ACTIVE/UNKNOWN rows by exchange_order_id or client_order_id
-                for po in local_rows:
-                    if po.status not in ("ACTIVE", "UNKNOWN"):
+            local_rows = (
+                db.query(ProtectionOrder)
+                .filter(ProtectionOrder.intent_id == intent.intent_id)
+                .all()
+            )
+
+            # First pass: match existing local ACTIVE/UNKNOWN rows
+            for po in local_rows:
+                if po.status not in ("ACTIVE", "UNKNOWN"):
+                    continue
+                matched_eo = None
+                for eo in norm_ex:
+                    if eo["matched"] or eo["leg"] != po.leg:
                         continue
-                    matched_eo = None
+                    if po.exchange_order_id and eo["order_id"] and po.exchange_order_id == eo["order_id"]:
+                        matched_eo = eo
+                        break
+                    if po.client_order_id and eo["client_order_id"] and po.client_order_id == eo["client_order_id"]:
+                        matched_eo = eo
+                        break
+                if matched_eo is not None:
+                    matched_eo["matched"] = True
+                    po.status = "ACTIVE"
+                    if matched_eo["order_id"] and not po.exchange_order_id:
+                        po.exchange_order_id = matched_eo["order_id"]
+                    po.quantity = decimal_str(matched_eo["quantity"])
+                    po.error_message = ""
+                    po.updated_at = utc_now_naive()
+                    if po.leg == "tp" and not intent.tp_order_id and po.exchange_order_id:
+                        intent.tp_order_id = po.exchange_order_id
+                    elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
+                        intent.sl_order_id = po.exchange_order_id
+                elif po.status == "UNKNOWN":
+                    # Review Item D-1: Adopt unclaimed exchange order ONLY if leg, quantity, AND trigger_price match!
+                    # Prevents falsely adopting unrelated manual orders (e.g. TP=190/SL=10 vs target 110/95)!
+                    po_qty = to_decimal(po.quantity, default=Decimal("0"))
+                    exp_trig = po.trigger_price or (intent.tp_price if po.leg == "tp" else intent.sl_price)
+                    adopted = None
                     for eo in norm_ex:
                         if eo["matched"] or eo["leg"] != po.leg:
                             continue
-                        if po.exchange_order_id and eo["order_id"] and po.exchange_order_id == eo["order_id"]:
-                            matched_eo = eo
-                            break
-                        if po.client_order_id and eo["client_order_id"] and po.client_order_id == eo["client_order_id"]:
-                            matched_eo = eo
-                            break
-                    if matched_eo is not None:
-                        matched_eo["matched"] = True
+                        if po.client_order_id and eo["client_order_id"] and po.client_order_id != eo["client_order_id"]:
+                            continue
+                        if po_qty > 0 and eo["quantity"] != po_qty:
+                            continue
+                        if not self._trigger_prices_match(exp_trig, eo["trigger_price"]):
+                            continue
+                        adopted = eo
+                        break
+                    if adopted is not None:
+                        adopted["matched"] = True
                         po.status = "ACTIVE"
-                        if matched_eo["order_id"] and not po.exchange_order_id:
-                            po.exchange_order_id = matched_eo["order_id"]
-                        po.quantity = decimal_str(matched_eo["quantity"])
+                        po.exchange_order_id = adopted["order_id"]
+                        if adopted["client_order_id"] and not po.client_order_id:
+                            po.client_order_id = adopted["client_order_id"]
+                        po.quantity = decimal_str(adopted["quantity"])
                         po.error_message = ""
                         po.updated_at = utc_now_naive()
                         if po.leg == "tp" and not intent.tp_order_id and po.exchange_order_id:
                             intent.tp_order_id = po.exchange_order_id
                         elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
                             intent.sl_order_id = po.exchange_order_id
-                    elif po.status == "UNKNOWN":
-                        # Adopt an unclaimed exchange order ONLY if leg & quantity match (and no cid conflict)
-                        po_qty = to_decimal(po.quantity, default=Decimal("0"))
-                        adopted = None
-                        for eo in norm_ex:
-                            if eo["matched"] or eo["leg"] != po.leg:
-                                continue
-                            if po.client_order_id and eo["client_order_id"] and po.client_order_id != eo["client_order_id"]:
-                                continue
-                            if po_qty > 0 and eo["quantity"] != po_qty:
-                                continue
-                            adopted = eo
-                            break
-                        if adopted is not None:
-                            adopted["matched"] = True
-                            po.status = "ACTIVE"
-                            po.exchange_order_id = adopted["order_id"]
-                            if adopted["client_order_id"] and not po.client_order_id:
-                                po.client_order_id = adopted["client_order_id"]
-                            po.quantity = decimal_str(adopted["quantity"])
-                            po.error_message = ""
-                            po.updated_at = utc_now_naive()
-                            if po.leg == "tp" and not intent.tp_order_id and po.exchange_order_id:
-                                intent.tp_order_id = po.exchange_order_id
-                            elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
-                                intent.sl_order_id = po.exchange_order_id
-                        else:
-                            # Review Item D: NEVER treat a single empty/missing snapshot as CANCELLED!
-                            # Keep status=UNKNOWN so recovery blocks instead of resubmitting duplicates!
-                            po.updated_at = utc_now_naive()
                     else:
-                        # Local ACTIVE order no longer exists on exchange
-                        po.status = "CANCELLED"
+                        # Keep status=UNKNOWN so recovery blocks instead of resubmitting duplicates!
                         po.updated_at = utc_now_naive()
+                else:
+                    # Review Item D-2: Confirmed ACTIVE order absent from a single list snapshot!
+                    # Only mark CANCELLED if fetch_order explicitly confirms terminal status;
+                    # otherwise transition to UNKNOWN and block to prevent duplicate submissions!
+                    if self._is_order_confirmed_terminal_on_exchange(adapter, intent, po):
+                        po.status = "CANCELLED"
+                    else:
+                        po.status = "UNKNOWN"
+                        po.error_message = "已确认保护单在当前快照中不可见且未确认撤销，已转 UNKNOWN 阻断重复下单"
+                    po.updated_at = utc_now_naive()
 
-                # Second pass: import any remaining unclaimed active exchange orders
-                for eo in norm_ex:
-                    if eo["matched"]:
-                        continue
-                    self._record_protection_order(
-                        db,
-                        intent,
-                        leg=eo["leg"],
-                        order_id=eo["order_id"],
-                        quantity=eo["quantity"],
-                        trigger_price=eo["trigger_price"] or (intent.tp_price if eo["leg"] == "tp" else intent.sl_price),
-                        status="ACTIVE",
-                        client_order_id=eo["client_order_id"],
-                    )
-                db.flush()
+            # Second pass: import remaining unclaimed exchange orders ONLY when trigger_price matches intent target!
+            # Prevents blindly importing unrelated manual orders as belonging to this intent!
+            for eo in norm_ex:
+                if eo["matched"]:
+                    continue
+                exp_trig = intent.tp_price if eo["leg"] == "tp" else intent.sl_price
+                if exp_trig and not self._trigger_prices_match(exp_trig, eo["trigger_price"]):
+                    continue
+                self._record_protection_order(
+                    db,
+                    intent,
+                    leg=eo["leg"],
+                    order_id=eo["order_id"],
+                    quantity=eo["quantity"],
+                    trigger_price=eo["trigger_price"] or exp_trig,
+                    status="ACTIVE",
+                    client_order_id=eo["client_order_id"],
+                )
+            db.flush()
 
             # 3. Compute independent TP & SL targets and gaps (accounting for other intents on same position!)
             active_tp_qty, active_sl_qty, has_unknown = self._compute_local_protection_totals(db, intent)

@@ -64,6 +64,32 @@ def calc_risk_reward_ratio(
     return reward / risk
 
 
+def is_daily_loss_protection_active(strategy, *, environment: str = "") -> tuple[bool, str]:
+    """Authoritative contract distinguishing explicit disable vs 0% default (v2.1.2-rc3 Item A).
+
+    Rules:
+    - max_daily_loss_pct > 0 -> ALWAYS active (even if daily_loss_protection_enabled is False; Fail Closed on conflict).
+    - daily_loss_protection_enabled is True -> ALWAYS active (even if max_daily_loss_pct == 0).
+    - daily_loss_protection_enabled is False AND max_daily_loss_pct <= 0 -> explicitly disabled.
+    - daily_loss_protection_enabled is None AND max_daily_loss_pct <= 0:
+      - In 'live' environment: CANNOT infer disabled from 0% -> Fail Closed (active=True).
+      - In 'demo' / unset environment: legacy 0 = off fallback (active=False).
+    """
+    pct = float(getattr(strategy, "max_daily_loss_pct", 0.0) or 0.0)
+    explicit = getattr(strategy, "daily_loss_protection_enabled", None)
+    env = str(environment or getattr(strategy, "execution_environment", "") or "").strip().lower()
+
+    if pct > 0:
+        return True, ""
+    if explicit is True:
+        return True, "策略已显式启用日亏损保护 (daily_loss_protection_enabled=True)"
+    if explicit is False:
+        return False, ""
+    if env == "live":
+        return True, "实盘未显式关闭日亏损保护 (daily_loss_protection_enabled 未设为 False)，不得仅凭 0% 绕过账本可信校验"
+    return False, ""
+
+
 def check_open_risk(
     *,
     strategy,
@@ -81,6 +107,7 @@ def check_open_risk(
     today_pnl_unknown_reason: str = "",
     emergency_stopped: bool = False,
     emergency_stop_reason: str = "",
+    environment: str = "",
     now_utc: datetime | None = None,
 ) -> RiskDecision:
     """Run all pre-open risk checks. Returns RiskDecision(allowed=True) or rejection reason."""
@@ -138,15 +165,17 @@ def check_open_risk(
                 f"当前持仓数 {len(open_keys)} 已达策略上限 {max_positions}，已跳过开仓",
             )
 
-    # 5. Daily loss circuit breaker (0 = disabled; when enabled > 0, Fail Closed if PnL cannot be confirmed)
+    # 5. Daily loss circuit breaker (explicit disable vs 0% Fail Closed contract, v2.1.2-rc3 Item A)
     max_daily_loss_pct = float(getattr(strategy, "max_daily_loss_pct", 0.0) or 0.0)
-    if max_daily_loss_pct > 0:
+    dl_active, dl_default_reason = is_daily_loss_protection_active(strategy, environment=environment)
+    if dl_active:
         if not today_pnl_confirmed or today_realized_pnl is None:
+            reason_parts = [p for p in (dl_default_reason, today_pnl_unknown_reason) if p]
             return RiskDecision(
                 False,
-                today_pnl_unknown_reason or "已启用日亏损熔断但当日盈亏数据无法确认，已 Fail Closed 拦截开仓",
+                "；".join(reason_parts) or "日亏损保护处于生效状态但当日盈亏数据无法确认，已 Fail Closed 拦截开仓",
             )
-        if equity > 0:
+        if max_daily_loss_pct > 0 and equity > 0:
             loss_limit = equity * (max_daily_loss_pct / 100.0)
             if today_realized_pnl <= -loss_limit:
                 return RiskDecision(

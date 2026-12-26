@@ -30,6 +30,7 @@ class StrategyCreate(BaseModel):
     cooldown_minutes: int = Field(0, ge=0, le=10080)
     max_open_positions: int = Field(0, ge=0, le=50)
     max_daily_loss_pct: float = Field(0.0, ge=0.0, le=100.0)
+    daily_loss_protection_enabled: Optional[bool] = None
     min_rr_ratio: float = Field(0.0, ge=0.0, le=20.0)
     max_consecutive_errors: int = Field(5, ge=1, le=50)
     doc_slug: str = ""
@@ -64,6 +65,7 @@ class StrategyUpdate(BaseModel):
     cooldown_minutes: Optional[int] = Field(None, ge=0, le=10080)
     max_open_positions: Optional[int] = Field(None, ge=0, le=50)
     max_daily_loss_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    daily_loss_protection_enabled: Optional[bool] = None
     min_rr_ratio: Optional[float] = Field(None, ge=0.0, le=20.0)
     max_consecutive_errors: Optional[int] = Field(None, ge=1, le=50)
     doc_slug: Optional[str] = None
@@ -98,6 +100,7 @@ class StrategyOut(BaseModel):
     cooldown_minutes: int = 0
     max_open_positions: int = 0
     max_daily_loss_pct: float = 0.0
+    daily_loss_protection_enabled: Optional[bool] = None
     min_rr_ratio: float = 0.0
     max_consecutive_errors: int = 5
     consecutive_errors: int = 0

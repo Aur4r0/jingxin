@@ -222,9 +222,18 @@ class LiveEnforcementIntegrationTests(unittest.TestCase):
         self.assertEqual(len(created_adapters[0].placed_orders), 0)
 
     def test_04_live_strategy_allowed_when_live_enabled_true_and_preflight_passes(self):
+        from app.accounting.pnl_service import LedgerSyncStatus, record_ledger_sync_state
         from app.engine import run_strategy
+        from app.execution.context import compute_account_id
+        from app.time_utils import utc_now_naive
 
         sid = self._create_strategy(env="live", live_enabled=True, enabled=True)
+        db = self.Session()
+        record_ledger_sync_state(
+            db, exchange="okx", environment="live", account_id=compute_account_id("okx", "live", "live-k"),
+            status=LedgerSyncStatus.OK, success_at=utc_now_naive(), is_complete=True,
+        )
+        db.close()
         created_adapters: list[_LiveFakeAdapter] = []
 
         def fake_get_adapter(ctx, creds, public_only=False):

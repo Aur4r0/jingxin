@@ -179,12 +179,12 @@ class IndependentReviewAToETests(unittest.TestCase):
             symbols_json='["BTC-USDT-SWAP"]', position_usdt=100.0, leverage=2,
             max_daily_loss_pct=5.0, use_ai=True,
         )
-        # Disabled daily loss protection (max_daily_loss_pct=0.0) -> live gate MUST NOT add unrequested block!
+        # Explicitly disabled daily loss protection (daily_loss_protection_enabled=False, max_daily_loss_pct=0.0)
         s_disabled = Strategy(
             name="LiveDisabledDL", enabled=True, exchange="binance", execution_environment="live",
             live_enabled=True, prompt_template="t {symbol} {current_price}",
             symbols_json='["BTC-USDT-SWAP"]', position_usdt=100.0, leverage=2,
-            max_daily_loss_pct=0.0, use_ai=True,
+            max_daily_loss_pct=0.0, daily_loss_protection_enabled=False, use_ai=True,
         )
         db.add_all([s_enabled, s_disabled])
         db.commit()

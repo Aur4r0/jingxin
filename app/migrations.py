@@ -56,6 +56,7 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("cooldown_minutes", "INTEGER DEFAULT 0"),
         ("max_open_positions", "INTEGER DEFAULT 0"),
         ("max_daily_loss_pct", "REAL DEFAULT 0.0"),
+        ("daily_loss_protection_enabled", "INTEGER"),
         ("min_rr_ratio", "REAL DEFAULT 0.0"),
         ("max_consecutive_errors", "INTEGER DEFAULT 5"),
         ("consecutive_errors", "INTEGER DEFAULT 0"),

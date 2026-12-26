@@ -51,7 +51,7 @@ class OrderLifecycleAndIdempotencyTests(unittest.TestCase):
 
         # Attempt 2 at 10:01:01 (same signal candle): MUST NOT call place_order again; MUST fetch_order & protect!
         adapter.fetch_positions.return_value = [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}]
-        adapter.fetch_protection_orders.return_value = None
+        adapter.fetch_protection_orders.return_value = []
         adapter.fetch_order.return_value = {"id": "ex-ord-99", "status": "closed", "filled": 2, "average": 100.5, "fee": {"cost": 0.1}}
         adapter.place_tp_sl.return_value = {"tp_order_id": "tp-99", "sl_order_id": "sl-99"}
         out2 = self.svc.execute_open_order(
