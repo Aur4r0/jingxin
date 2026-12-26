@@ -344,8 +344,9 @@ def get_scoped_ledger_sync_state(
             reason="成交账本缺少有效成功同步时间（NEVER_SYNCED）",
         )
 
+    max_age_delta = timedelta(minutes=max(1, int(max_sync_age_minutes)))
     age = now_ref - row.last_success_at
-    if age > timedelta(minutes=max(1, int(max_sync_age_minutes))):
+    if age > max_age_delta:
         return ScopedLedgerSyncInfo(
             exchange=ex, environment=env, account_id=acct,
             status=LedgerSyncStatus.STALE, stored_status=stored.value,
@@ -356,11 +357,33 @@ def get_scoped_ledger_sync_state(
             reason=f"成交账本同步已过期（超过 {max_sync_age_minutes} 分钟，STALE，Fail Closed）",
         )
 
+    if row.covered_utc_day_start is None or row.covered_utc_day_end is None:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.STALE, stored_status=stored.value,
+            trusted=False, is_complete=True,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason="成交账本缺少 UTC 日窗口覆盖时间（STALE，Fail Closed）",
+        )
+
+    if row.covered_utc_day_end < row.covered_utc_day_start:
+        return ScopedLedgerSyncInfo(
+            exchange=ex, environment=env, account_id=acct,
+            status=LedgerSyncStatus.PARTIAL, stored_status=stored.value,
+            trusted=False, is_complete=False,
+            last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
+            covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
+            error_message=err_msg,
+            reason="成交账本覆盖区间无效（结束时间早于开始时间，PARTIAL，Fail Closed）",
+        )
+
     if (
-        row.covered_utc_day_start is None
-        or row.covered_utc_day_end is None
-        or row.covered_utc_day_start > req_day_start
+        row.covered_utc_day_start > req_day_start
         or row.covered_utc_day_end < req_day_start
+        or (now_ref - row.covered_utc_day_end) > max_age_delta
+        or (row.last_success_at - row.covered_utc_day_end) > timedelta(seconds=60)
     ):
         return ScopedLedgerSyncInfo(
             exchange=ex, environment=env, account_id=acct,
@@ -369,7 +392,7 @@ def get_scoped_ledger_sync_state(
             last_attempt_at=row.last_attempt_at, last_success_at=row.last_success_at,
             covered_utc_day_start=row.covered_utc_day_start, covered_utc_day_end=row.covered_utc_day_end,
             error_message=err_msg,
-            reason="成交账本未覆盖当前 UTC 日窗口（STALE，Fail Closed）",
+            reason="成交账本未覆盖当前完整 UTC 日窗口或覆盖截止时间落后于最新同步时间（STALE，Fail Closed）",
         )
 
     return ScopedLedgerSyncInfo(

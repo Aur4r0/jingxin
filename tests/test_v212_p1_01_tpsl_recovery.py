@@ -315,14 +315,20 @@ class TpSlRecoveryP101Tests(unittest.TestCase):
         blocked2, _ = account_risk_coordinator.is_account_recovery_blocked(self.ctx.account_scope_key)
         self.assertFalse(blocked2)
 
-        # Both already exist on exchange on a fresh intent -> places ZERO new orders!
+        # Both already exist on exchange (unclaimed by any other intent) -> adopts them & places ZERO new orders!
+        ad2 = _StatefulTpSlFakeAdapter(self.ctx, self.creds)
+        ad2.positions = [{"symbol": "ETH-USDT-SWAP", "side": "long", "contracts": 2.0}]
+        ad2.protection_orders = [
+            {"order_id": "eth-tp-exist", "leg": "tp", "quantity": Decimal("2"), "trigger_price": "110", "status": "active"},
+            {"order_id": "eth-sl-exist", "leg": "sl", "quantity": Decimal("2"), "trigger_price": "95", "status": "active"},
+        ]
         intent2 = self._seed_intent(db, intent_id="int-already-exist")
-        before_tpsl = len(ad.place_tp_sl_calls)
-        before_single = len(ad.single_protection_calls)
-        st_ex = order_service.reconcile_protection(db, intent2, ad)
+        intent2.symbol = "ETH-USDT-SWAP"
+        db.commit()
+        st_ex = order_service.reconcile_protection(db, intent2, ad2)
         self.assertEqual(st_ex, ProtectionState.PROTECTED)
-        self.assertEqual(len(ad.place_tp_sl_calls), before_tpsl)
-        self.assertEqual(len(ad.single_protection_calls), before_single)
+        self.assertEqual(len(ad2.place_tp_sl_calls), 0)
+        self.assertEqual(len(ad2.single_protection_calls), 0)
         db.close()
 
     def test_04_multi_orders_partial_fill_and_100_idempotent_recoveries(self):
@@ -472,6 +478,9 @@ class TpSlRecoveryP101Tests(unittest.TestCase):
         self.assertFalse(t1.is_alive())
         self.assertFalse(t2.is_alive())
         self.assertEqual(errors, [], f"Concurrent threads raised: {errors}")
+        self.assertEqual(len(normal_results), 1)
+        self.assertEqual(normal_results[0], ExecutionStatus.RISK_REJECTED)
+        self.assertEqual(len(ad.place_order_calls), 0)
         # SL gap filled at most once for int-conc (no duplicate SL!)
         self.assertEqual(len(ad.single_protection_calls), 1)
         self.assertEqual(ad.single_protection_calls[0]["leg"], "sl")

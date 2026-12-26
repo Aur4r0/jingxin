@@ -138,20 +138,21 @@ def check_open_risk(
                 f"当前持仓数 {len(open_keys)} 已达策略上限 {max_positions}，已跳过开仓",
             )
 
-    # 5. Daily loss circuit breaker (Fail Closed when PnL cannot be confirmed)
+    # 5. Daily loss circuit breaker (0 = disabled; when enabled > 0, Fail Closed if PnL cannot be confirmed)
     max_daily_loss_pct = float(getattr(strategy, "max_daily_loss_pct", 0.0) or 0.0)
-    if max_daily_loss_pct > 0 and equity > 0:
+    if max_daily_loss_pct > 0:
         if not today_pnl_confirmed or today_realized_pnl is None:
             return RiskDecision(
                 False,
                 today_pnl_unknown_reason or "已启用日亏损熔断但当日盈亏数据无法确认，已 Fail Closed 拦截开仓",
             )
-        loss_limit = equity * (max_daily_loss_pct / 100.0)
-        if today_realized_pnl <= -loss_limit:
-            return RiskDecision(
-                False,
-                f"当日已实现亏损 {abs(today_realized_pnl):.2f} USDT 达到日亏损上限 {max_daily_loss_pct:.1f}%（{loss_limit:.2f} USDT），已熔断拦截",
-            )
+        if equity > 0:
+            loss_limit = equity * (max_daily_loss_pct / 100.0)
+            if today_realized_pnl <= -loss_limit:
+                return RiskDecision(
+                    False,
+                    f"当日已实现亏损 {abs(today_realized_pnl):.2f} USDT 达到日亏损上限 {max_daily_loss_pct:.1f}%（{loss_limit:.2f} USDT），已熔断拦截",
+                )
 
     # 6. Minimum risk/reward ratio
     min_rr = float(getattr(strategy, "min_rr_ratio", 0.0) or 0.0)

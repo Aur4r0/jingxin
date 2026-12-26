@@ -183,13 +183,18 @@ class EmergencyStopRaceTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        bg_errors = getattr(self, "_bg_errors", [])
         account_risk_coordinator.clear_all()
         if hasattr(account_risk_coordinator, "clear_emergency_stop"):
             account_risk_coordinator.clear_emergency_stop()
         self.engine.dispose()
         self._tmp.cleanup()
+        self.assertEqual(bg_errors, [], f"Background emergency stop thread(s) raised: {bg_errors}")
 
     def _trigger_stop_in_thread(self, entered: threading.Event, stopped: threading.Event):
+        if not hasattr(self, "_bg_errors"):
+            self._bg_errors = []
+
         def _worker():
             entered.wait(timeout=5)
             db2 = self.Session()
@@ -200,6 +205,8 @@ class EmergencyStopRaceTests(unittest.TestCase):
                     scope=EmergencyScope(exchanges=("okx",), environment="demo", all_configured_accounts=False),
                     reason="并发测试触发紧急停止",
                 )
+            except BaseException as exc:
+                self._bg_errors.append(exc)
             finally:
                 db2.close()
                 stopped.set()
@@ -370,6 +377,8 @@ class EmergencyStopRaceTests(unittest.TestCase):
         stopped = threading.Event()
         stop_report = {}
 
+        bg_errors: list[BaseException] = []
+
         def _worker():
             entered.wait(timeout=5)
             db2 = self.Session()
@@ -380,6 +389,8 @@ class EmergencyStopRaceTests(unittest.TestCase):
                     scope=EmergencyScope(exchanges=("okx",), environment="demo", all_configured_accounts=False),
                     reason="在途下单期间触发紧急停止",
                 ))
+            except BaseException as exc:
+                bg_errors.append(exc)
             finally:
                 db2.close()
                 stopped.set()
@@ -408,6 +419,8 @@ class EmergencyStopRaceTests(unittest.TestCase):
             t.join(timeout=5)
 
         # Order was already in-flight -> filled qty MUST still be protected and reconciled!
+        self.assertFalse(t.is_alive(), "Background emergency stop thread did not exit")
+        self.assertEqual(bg_errors, [], f"Background thread raised: {bg_errors}")
         self.assertEqual(len(adapter.placed_orders), 1)
         self.assertEqual(len(adapter.tpsl_calls), 1)
         self.assertGreaterEqual(len(stop_report.get("in_flight_orders", [])), 1)

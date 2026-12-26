@@ -478,4 +478,16 @@ def check_live_execution_gate(
     if rec_blocked:
         return False, f"实盘前检查未通过：{rec_reason}"
 
+    # 8. Daily loss protection enabled (max_daily_loss_pct > 0) requires trusted scoped LedgerSyncState
+    #    When max_daily_loss_pct == 0 (protection disabled), do NOT add an unrequested block.
+    if float(getattr(strategy, "max_daily_loss_pct", 0) or 0) > 0:
+        sync_info = get_scoped_ledger_sync_state(
+            db, exchange=ex, environment="live", account_id=acct_id
+        )
+        if not sync_info.trusted:
+            return False, (
+                f"实盘前检查未通过：已启用日亏损保护但成交账本不可信 ({sync_info.status.value})，"
+                f"禁止实盘新增风险：{sync_info.reason}"
+            )
+
     return True, ""

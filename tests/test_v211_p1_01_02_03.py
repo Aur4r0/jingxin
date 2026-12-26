@@ -182,6 +182,7 @@ class P1OrderAndRiskTests(unittest.TestCase):
             t.start()
         for t in threads:
             t.join(timeout=10)
+        self.assertTrue(all(not t.is_alive() for t in threads), "One or more worker threads did not exit")
 
         self.assertEqual(errors, [])
         self.assertEqual(adapter.place_calls, 1)

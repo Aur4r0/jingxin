@@ -435,16 +435,45 @@ class OrderService:
                 db.commit()
                 return ProtectionState.UNKNOWN
 
+            # Exclude protection orders already claimed by OTHER intents on the same (scope, symbol, side) (Review Item E)
+            other_intent_rows = (
+                db.query(ProtectionOrder)
+                .filter(
+                    ProtectionOrder.exchange == intent.exchange,
+                    ProtectionOrder.environment == intent.environment,
+                    ProtectionOrder.account_id == intent.account_id,
+                    ProtectionOrder.symbol == intent.symbol,
+                    ProtectionOrder.side == intent.side,
+                    ProtectionOrder.intent_id != intent.intent_id,
+                    ProtectionOrder.status.in_(["ACTIVE", "UNKNOWN"]),
+                )
+                .all()
+            )
+            other_claimed_oids = {r.exchange_order_id for r in other_intent_rows if r.exchange_order_id}
+            other_claimed_cids = {r.client_order_id for r in other_intent_rows if r.client_order_id}
+            other_active_tp_qty = sum(
+                (to_decimal(r.quantity, default=Decimal("0")) for r in other_intent_rows if r.leg == "tp" and r.status == "ACTIVE"),
+                Decimal("0"),
+            )
+            other_active_sl_qty = sum(
+                (to_decimal(r.quantity, default=Decimal("0")) for r in other_intent_rows if r.leg == "sl" and r.status == "ACTIVE"),
+                Decimal("0"),
+            )
+
             if isinstance(ex_orders, list):
                 local_rows = (
                     db.query(ProtectionOrder)
                     .filter(ProtectionOrder.intent_id == intent.intent_id)
                     .all()
                 )
-                # Normalize exchange orders
+                # Normalize exchange orders, strictly excluding those already owned by other intents!
                 norm_ex: list[dict[str, Any]] = []
                 for eo in ex_orders:
                     if not isinstance(eo, dict):
+                        continue
+                    oid = str(eo.get("order_id") or "")
+                    cid = str(eo.get("client_order_id") or "")
+                    if (oid and oid in other_claimed_oids) or (cid and cid in other_claimed_cids):
                         continue
                     leg = str(eo.get("leg") or "").strip().lower()
                     if leg not in ("tp", "sl"):
@@ -453,8 +482,8 @@ class OrderService:
                     if qty_val <= 0:
                         continue
                     norm_ex.append({
-                        "order_id": str(eo.get("order_id") or ""),
-                        "client_order_id": str(eo.get("client_order_id") or ""),
+                        "order_id": oid,
+                        "client_order_id": cid,
                         "leg": leg,
                         "quantity": qty_val,
                         "trigger_price": str(eo.get("trigger_price") or ""),
@@ -488,12 +517,18 @@ class OrderService:
                         elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
                             intent.sl_order_id = po.exchange_order_id
                     elif po.status == "UNKNOWN":
-                        # Check for timeout-but-accepted order on exchange matching same leg
+                        # Adopt an unclaimed exchange order ONLY if leg & quantity match (and no cid conflict)
+                        po_qty = to_decimal(po.quantity, default=Decimal("0"))
                         adopted = None
                         for eo in norm_ex:
-                            if not eo["matched"] and eo["leg"] == po.leg:
-                                adopted = eo
-                                break
+                            if eo["matched"] or eo["leg"] != po.leg:
+                                continue
+                            if po.client_order_id and eo["client_order_id"] and po.client_order_id != eo["client_order_id"]:
+                                continue
+                            if po_qty > 0 and eo["quantity"] != po_qty:
+                                continue
+                            adopted = eo
+                            break
                         if adopted is not None:
                             adopted["matched"] = True
                             po.status = "ACTIVE"
@@ -508,15 +543,15 @@ class OrderService:
                             elif po.leg == "sl" and not intent.sl_order_id and po.exchange_order_id:
                                 intent.sl_order_id = po.exchange_order_id
                         else:
-                            # Confirmed absent on exchange after timeout -> mark CANCELLED so gap can be safely filled
-                            po.status = "CANCELLED"
+                            # Review Item D: NEVER treat a single empty/missing snapshot as CANCELLED!
+                            # Keep status=UNKNOWN so recovery blocks instead of resubmitting duplicates!
                             po.updated_at = utc_now_naive()
                     else:
                         # Local ACTIVE order no longer exists on exchange
                         po.status = "CANCELLED"
                         po.updated_at = utc_now_naive()
 
-                # Second pass: import any remaining active exchange orders not yet tracked locally
+                # Second pass: import any remaining unclaimed active exchange orders
                 for eo in norm_ex:
                     if eo["matched"]:
                         continue
@@ -532,21 +567,24 @@ class OrderService:
                     )
                 db.flush()
 
-            # 3. Compute independent TP & SL gaps
+            # 3. Compute independent TP & SL targets and gaps (accounting for other intents on same position!)
             active_tp_qty, active_sl_qty, has_unknown = self._compute_local_protection_totals(db, intent)
             if has_unknown:
                 intent.protection_state = ProtectionState.UNKNOWN.value
-                intent.error_message = "存在状态未知的保护单且无法核实，已阻断重复下单"
+                intent.error_message = "存在状态未知的保护单且尚未在交易所确认（延迟可见或超时），已阻断重复下单"
                 intent.updated_at = utc_now_naive()
                 self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
                 db.commit()
                 return ProtectionState.UNKNOWN
 
-            tp_gap = max(Decimal("0"), target_qty - active_tp_qty)
-            sl_gap = max(Decimal("0"), target_qty - active_sl_qty)
+            tp_target = min(filled_qty, max(Decimal("0"), remaining_pos - other_active_tp_qty))
+            sl_target = min(filled_qty, max(Decimal("0"), remaining_pos - other_active_sl_qty))
+            eff_target_qty = min(tp_target, sl_target) if (tp_target > 0 and sl_target > 0) else max(tp_target, sl_target)
+            tp_gap = max(Decimal("0"), tp_target - active_tp_qty)
+            sl_gap = max(Decimal("0"), sl_target - active_sl_qty)
 
             if tp_gap <= 0 and sl_gap <= 0:
-                st = self._sync_intent_protection_summary(db, intent, target_qty=target_qty)
+                st = self._sync_intent_protection_summary(db, intent, target_qty=eff_target_qty)
                 db.commit()
                 return st
 

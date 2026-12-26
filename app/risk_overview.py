@@ -251,6 +251,15 @@ def build_risk_overview(
         health_status = "NORMAL"
         health_label = "正常"
 
+    daily_loss_enabled_count = sum(
+        1 for s in strategies
+        if s.enabled
+        and (getattr(s, "exchange", "okx") or "okx").strip().lower() == ex
+        and (getattr(s, "execution_environment", "demo") or "demo").strip().lower() == env
+        and float(getattr(s, "max_daily_loss_pct", 0.0) or 0.0) > 0
+    )
+    daily_loss_blocking_active = daily_loss_enabled_count > 0 and not pnl_summary.confirmed
+
     return {
         "exchange": ex,
         "environment": env,
@@ -270,6 +279,8 @@ def build_risk_overview(
         "today_pnl_status": pnl_summary.data_status,
         "ledger_sync_status": pnl_summary.sync_status,
         "ledger_sync_state": pnl_summary.ledger_sync_state,
+        "daily_loss_protection_enabled_count": daily_loss_enabled_count,
+        "daily_loss_blocking_active": daily_loss_blocking_active,
         "today_pnl_unknown_reason": pnl_summary.unknown_reason,
         "today_pnl_pct": today_pnl_pct if today_pnl_pct is not None else 0.0,
         "open_positions_count": len(positions),

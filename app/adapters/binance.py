@@ -16,10 +16,11 @@ from app.adapters.base import (
     to_canonical_swap_symbol,
     to_ccxt_swap_symbol,
 )
-from app.decimal_utils import decimal_str
+from app.decimal_utils import decimal_str, to_decimal
 from app.exceptions import (
     ExchangeConnectionError,
     MarketDataError,
+    OrderUnknownError,
     ProtectionError,
     redact_sensitive,
 )
@@ -270,6 +271,9 @@ class BinanceAdapter(ExchangeAdapter):
         orders = self.fetch_open_orders(symbol)
         items: list[dict[str, Any]] = []
         for o in orders:
+            ostatus = str(o.get("status") or "").strip().lower()
+            if ostatus in ("closed", "canceled", "cancelled", "expired", "rejected"):
+                continue
             otype = str(o.get("type") or (o.get("info") or {}).get("type") or "").upper()
             oside = str(o.get("side") or "").lower()
             if oside and oside != close_side:
@@ -280,11 +284,19 @@ class BinanceAdapter(ExchangeAdapter):
                 leg = "sl"
             else:
                 continue
+            if o.get("remaining") not in (None, ""):
+                rem_qty = to_decimal(o.get("remaining"), default=Decimal("0"))
+            else:
+                amt = to_decimal(o.get("amount"), default=Decimal("0"))
+                filled = to_decimal(o.get("filled"), default=Decimal("0"))
+                rem_qty = max(Decimal("0"), amt - filled)
+            if rem_qty <= 0:
+                continue
             items.append({
                 "order_id": str(o.get("id") or ""),
                 "client_order_id": str(o.get("clientOrderId") or (o.get("info") or {}).get("clientOrderId") or ""),
                 "leg": leg,
-                "quantity": to_decimal(o.get("remaining") or o.get("amount"), default=Decimal("0")),
+                "quantity": rem_qty,
                 "trigger_price": str(o.get("stopPrice") or (o.get("info") or {}).get("stopPrice") or ""),
                 "status": "active",
             })

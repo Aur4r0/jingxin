@@ -39,7 +39,7 @@ def parse_fill(row, scope):
         raise ValueError('成交时间无效')
     filled_at = datetime.fromtimestamp(float(timestamp / 1000), timezone.utc).replace(tzinfo=None)
     optional = lambda field: None if row.get(field) in (None, '') else str(number(row[field]))
-    return dict(environment='demo', account_key=scope, symbol=symbol, order_id=oid, fill_id=fid,
+    return dict(exchange='okx', environment='demo', account_key=scope, symbol=symbol, order_id=oid, fill_id=fid,
                 bill_id=str(row.get('billId') or ''), side=row['side'], position_side=row.get('posSide') or '',
                 subtype=str(row.get('subType') or ''), price=str(price), contracts=str(quantity),
                 realized_pnl=optional('fillPnl'), fee_signed=optional('fee'), fee_currency=row.get('feeCcy') or '',
@@ -55,7 +55,7 @@ def store_fills(db, rows, scope):
             index_elements=['environment', 'account_key', 'symbol', 'order_id', 'fill_id']))
         added += result.rowcount
         if not result.rowcount:
-            existing = db.query(ExecutionFill).filter_by(environment='demo', account_key=scope,
+            existing = db.query(ExecutionFill).filter_by(exchange='okx', environment='demo', account_key=scope,
                 symbol=fill['symbol'], order_id=fill['order_id'], fill_id=fill['fill_id']).one()
             if number(existing.price) != number(fill['price']) or number(existing.contracts) != number(fill['contracts']):
                 raise ValueError('相同成交标识的数据冲突，本轮取消入库')

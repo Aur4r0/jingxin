@@ -123,6 +123,7 @@ class PositionReservationTests(unittest.TestCase):
 
             entered_place = threading.Event()
             release_place = threading.Event()
+            release_signaled: list[bool] = []
             placed_symbols: list[str] = []
             placed_lock = threading.Lock()
 
@@ -132,7 +133,9 @@ class PositionReservationTests(unittest.TestCase):
                 entered_place.set()
                 # Hold deterministically until the second strategy finishes its concurrent attempt
                 # (reservation protects max_open_positions=1 even while place_order is in flight!).
-                release_place.wait(timeout=5.0)
+                signaled = release_place.wait(timeout=5.0)
+                with placed_lock:
+                    release_signaled.append(signaled)
                 return {"id": f"ord-{symbol}", "status": "open", "filled": 0}
 
             adapter.place_order.side_effect = deterministic_place
@@ -184,6 +187,7 @@ class PositionReservationTests(unittest.TestCase):
             self.assertFalse(t2.is_alive(), "Thread 2 deadlocked or timed out")
             self.assertEqual(errors, [], f"Thread raised unexpected exception(s): {errors}")
             self.assertTrue(entered_place.is_set(), "Winning strategy never entered place_order")
+            self.assertEqual(release_signaled, [True], "Concurrent rejection did not signal release_place before timeout")
             self.assertEqual(len(placed_symbols), 1)
             self.assertEqual(results.count(ExecutionStatus.PENDING), 1)
             self.assertEqual(results.count(ExecutionStatus.RISK_REJECTED), 1)

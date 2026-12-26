@@ -15,11 +15,12 @@ from app.adapters.base import (
     market_specs_from_ccxt,
     to_canonical_swap_symbol,
 )
-from app.decimal_utils import decimal_str
+from app.decimal_utils import decimal_str, to_decimal
 from app.exceptions import (
     ExchangeConnectionError,
     MarketDataError,
     OrderSubmissionError,
+    OrderUnknownError,
     ProtectionError,
     redact_sensitive,
 )
@@ -426,18 +427,25 @@ class OKXAdapter(ExchangeAdapter):
             except Exception as exc:
                 raise classify_ccxt_error(exc, operation="fetch_protection_orders") from None
             for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
+                state = str(order.get("state") or "").strip().lower()
+                if state and state not in ("live", "effective", "partially_effective"):
+                    continue
                 pos_side = str(order.get("posSide", "")).lower()
                 if pos_side and pos_side != side.lower() and pos_side != "net":
                     continue
                 algo_id = str(order.get("algoId") or "")
                 cl_id = str(order.get("algoClOrdId") or "")
-                sz = to_decimal(order.get("sz"), default=Decimal("0"))
+                total_sz = to_decimal(order.get("sz"), default=Decimal("0"))
+                actual_sz = to_decimal(order.get("actualSz"), default=Decimal("0"))
+                rem_sz = max(Decimal("0"), total_sz - actual_sz)
+                if rem_sz <= 0:
+                    continue
                 if order.get("tpTriggerPx"):
                     items.append({
                         "order_id": algo_id,
                         "client_order_id": cl_id,
                         "leg": "tp",
-                        "quantity": sz,
+                        "quantity": rem_sz,
                         "trigger_price": str(order.get("tpTriggerPx")),
                         "status": "active",
                     })
@@ -446,7 +454,7 @@ class OKXAdapter(ExchangeAdapter):
                         "order_id": algo_id,
                         "client_order_id": cl_id,
                         "leg": "sl",
-                        "quantity": sz,
+                        "quantity": rem_sz,
                         "trigger_price": str(order.get("slTriggerPx")),
                         "status": "active",
                     })
