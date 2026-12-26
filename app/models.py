@@ -1,7 +1,7 @@
 """Database models and initialization"""
 
 import json
-from datetime import datetime
+from app.time_utils import utc_now_naive
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, Text, DateTime,
     ForeignKey, create_engine, event, UniqueConstraint
@@ -72,7 +72,13 @@ class SystemConfig(Base):
     tg_chat_id = Column(String(200), default="")
     tg_proxy = Column(String(500), default="")
 
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # Global persistent emergency stop (P0-05)
+    emergency_stop_active = Column(Boolean, default=False)
+    emergency_stop_reason = Column(Text, default="")
+    emergency_stop_scope = Column(Text, default="{}")
+    emergency_stop_at = Column(DateTime, nullable=True)
+
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class Strategy(Base):
@@ -83,6 +89,8 @@ class Strategy(Base):
     name = Column(String(200), nullable=False)
     enabled = Column(Boolean, default=False)
     exchange = Column(String(20), default="okx")
+    execution_environment = Column(String(10), default="demo")  # demo | live
+    live_enabled = Column(Boolean, default=False)
 
     # AI config (override global)
     ai_provider = Column(String(50), default="")  # empty = use global
@@ -113,6 +121,8 @@ class Strategy(Base):
     min_rr_ratio = Column(Float, default=0.0)       # 0 = off
     max_consecutive_errors = Column(Integer, default=5)
     consecutive_errors = Column(Integer, default=0)
+    last_error_reason = Column(Text, default="")
+    last_error_at = Column(DateTime, nullable=True)
     doc_slug = Column(String(120), default="")      # optional linked strategies/*.md slug
 
     # 涨幅榜自动扫描
@@ -123,8 +133,8 @@ class Strategy(Base):
     scan_exclude_symbols = Column(Text, default="[]")     # 排除的币种JSON
     use_ai = Column(Boolean, default=True)                # False = 纯规则网格模式
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     # Relationships
     logs = relationship("StrategyLog", back_populates="strategy", cascade="all, delete-orphan")
@@ -160,7 +170,26 @@ class StrategyLog(Base):
     order_id = Column(String(100), default="")
     error_message = Column(Text, default="")
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    # Scope & decision tracing (P0-03, P0-04, Phase 5)
+    exchange = Column(String(20), default="LEGACY")
+    environment = Column(String(10), default="LEGACY")
+    account_id = Column(String(80), default="LEGACY")
+    execution_id = Column(String(64), default="")
+    execution_status = Column(String(30), default="")
+    candle_ts = Column(Integer, nullable=True)
+    indicators_summary_json = Column(Text, default="")
+    risk_result = Column(String(30), default="")
+    planned_price = Column(Float, nullable=True)
+    fill_price = Column(Float, nullable=True)
+    planned_quantity = Column(Float, nullable=True)
+    filled_quantity = Column(Float, nullable=True)
+    slippage_bps = Column(Float, nullable=True)
+    fee_usdt = Column(Float, nullable=True)
+    protection_status = Column(String(30), default="")
+    order_lifecycle = Column(String(30), default="")
+    duration_ms = Column(Integer, nullable=True)
+
+    created_at = Column(DateTime, default=utc_now_naive)
 
     strategy = relationship("Strategy", back_populates="logs")
 
@@ -190,7 +219,14 @@ class Trade(Base):
     fee = Column(Float, default=0.0)
     status = Column(String(20), default="submitted")  # 订单确认不代表已成交
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    # Scope attribution (P0-03)
+    exchange = Column(String(20), default="LEGACY")
+    environment = Column(String(10), default="LEGACY")
+    account_id = Column(String(80), default="LEGACY")
+    execution_id = Column(String(64), default="")
+    protection_state = Column(String(30), default="NONE")
+
+    created_at = Column(DateTime, default=utc_now_naive)
 
     strategy = relationship("Strategy", back_populates="trades")
 
@@ -200,8 +236,10 @@ class ExecutionFill(Base):
     __tablename__ = "execution_fills"
     __table_args__ = (UniqueConstraint("environment", "account_key", "symbol", "order_id", "fill_id", name="uq_execution_fill"),)
     id = Column(Integer, primary_key=True)
+    exchange = Column(String(20), default="okx")
     environment = Column(String(10), nullable=False)
     account_key = Column(String(64), nullable=False, index=True)
+    strategy_id = Column(Integer, ForeignKey("strategies.id"), nullable=True)
     symbol = Column(String(50), nullable=False)
     order_id = Column(String(100), nullable=False)
     fill_id = Column(String(100), nullable=False)
@@ -213,6 +251,7 @@ class ExecutionFill(Base):
     contracts = Column(String(80), nullable=False)
     realized_pnl = Column(String(80), nullable=True)
     fee_signed = Column(String(80), nullable=True)
+    funding_fee = Column(String(80), nullable=True)
     fee_currency = Column(String(20), default="")
     filled_at = Column(DateTime, nullable=False)
     # 旧订单未保存账户环境，不能仅凭 symbol 将成交归入某策略。
@@ -236,7 +275,11 @@ class Position(Base):
     tp_price = Column(Float, nullable=True)
     sl_price = Column(Float, nullable=True)
 
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    exchange = Column(String(20), default="LEGACY")
+    environment = Column(String(10), default="LEGACY")
+    account_id = Column(String(80), default="LEGACY")
+
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class EquitySnapshot(Base):
@@ -246,7 +289,10 @@ class EquitySnapshot(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     total_equity = Column(Float, nullable=False)
     available_balance = Column(Float, default=0.0)
-    timestamp = Column(DateTime, default=datetime.utcnow)
+    exchange = Column(String(20), default="LEGACY")
+    environment = Column(String(10), default="LEGACY")
+    account_id = Column(String(80), default="LEGACY")
+    timestamp = Column(DateTime, default=utc_now_naive)
 
 
 class PromptTemplate(Base):
@@ -258,8 +304,8 @@ class PromptTemplate(Base):
     description = Column(String(500), default="")
     content = Column(Text, nullable=False)
     is_default = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class BacktestRun(Base):
@@ -278,7 +324,84 @@ class BacktestRun(Base):
     total_trades = Column(Integer, default=0)
     params_json = Column(Text, default="{}")
     result_json = Column(Text, default="{}")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive)
+
+
+class ExecutionIntent(Base):
+    """Persistent trade intent and dual-dimension order/protection state machine (P1-03 & P1-04)."""
+    __tablename__ = "execution_intents"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_execution_intent_idempotency"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    intent_id = Column(String(64), unique=True, nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
+    client_order_id = Column(String(64), nullable=False, index=True)
+
+    exchange = Column(String(20), nullable=False)
+    environment = Column(String(10), nullable=False)
+    account_id = Column(String(80), nullable=False)
+    strategy_id = Column(Integer, ForeignKey("strategies.id"), nullable=True)
+    execution_id = Column(String(64), default="")
+
+    symbol = Column(String(50), nullable=False)
+    action = Column(String(20), nullable=False)  # open_long / open_short / close_long / close_short
+    side = Column(String(10), nullable=False)    # long / short
+    signal_candle_ts = Column(Integer, nullable=True)
+
+    order_state = Column(String(30), nullable=False, default="CREATED")
+    protection_state = Column(String(30), nullable=False, default="NONE")
+
+    requested_quantity = Column(String(80), default="0")
+    filled_quantity = Column(String(80), default="0")
+    protected_quantity = Column(String(80), default="0")
+    planned_price = Column(String(80), default="0")
+    average_fill_price = Column(String(80), default="")
+    tp_price = Column(String(80), default="")
+    sl_price = Column(String(80), default="")
+
+    exchange_order_id = Column(String(100), default="")
+    tp_order_id = Column(String(100), default="")
+    sl_order_id = Column(String(100), default="")
+    fee_usdt = Column(String(80), default="0")
+    error_message = Column(Text, default="")
+
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
+
+
+class RiskEvent(Base):
+    """Structured audit log of risk events, circuit breakers, and manual interventions."""
+    __tablename__ = "risk_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    exchange = Column(String(20), default="LEGACY")
+    environment = Column(String(10), default="LEGACY")
+    account_id = Column(String(80), default="LEGACY")
+    strategy_id = Column(Integer, ForeignKey("strategies.id"), nullable=True)
+    execution_id = Column(String(64), default="")
+    event_type = Column(String(40), nullable=False)
+    severity = Column(String(20), default="warning")  # info | warning | critical
+    symbol = Column(String(50), default="")
+    message = Column(Text, default="")
+    details_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=utc_now_naive)
+
+
+class EmergencyOperation(Base):
+    """Persistent idempotent record of emergency stop / close-all operations (P0-05)."""
+    __tablename__ = "emergency_operations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    operation_id = Column(String(64), unique=True, nullable=False)
+    idempotency_key = Column(String(128), unique=True, nullable=False)
+    action = Column(String(30), nullable=False)  # pause | close_all | resume
+    scope_json = Column(Text, default="{}")
+    status = Column(String(30), nullable=False, default="SUBMITTED")
+    result_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=utc_now_naive)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
 class CandleCache(Base):
@@ -401,67 +524,7 @@ def _seed_prompt_templates(db):
 
 
 def _migrate_add_columns():
-    """Add missing columns to existing tables (SQLite doesn't support ALTER TABLE ADD IF NOT EXISTS)."""
-    import sqlite3
-    conn = sqlite3.connect(DATABASE_URL.replace("sqlite:///", ""))
-    cursor = conn.cursor()
-    # system_config 迁移
-    cursor.execute("PRAGMA table_info(system_config)")
-    existing = {row[1] for row in cursor.fetchall()}
-    migrations = [
-        ("binance_live_api_key_enc", "TEXT DEFAULT ''"),
-        ("binance_live_secret_key_enc", "TEXT DEFAULT ''"),
-        ("binance_sim_api_key_enc", "TEXT DEFAULT ''"),
-        ("binance_sim_secret_key_enc", "TEXT DEFAULT ''"),
-        ("binance_proxy", "TEXT DEFAULT ''"),
-        ("bybit_live_api_key_enc", "TEXT DEFAULT ''"),
-        ("bybit_live_secret_key_enc", "TEXT DEFAULT ''"),
-        ("bybit_sim_api_key_enc", "TEXT DEFAULT ''"),
-        ("bybit_sim_secret_key_enc", "TEXT DEFAULT ''"),
-        ("bybit_proxy", "TEXT DEFAULT ''"),
-        ("okx_proxy", "TEXT DEFAULT ''"),
-        ("okx_sim_api_key_enc", "TEXT DEFAULT ''"),
-        ("okx_sim_secret_key_enc", "TEXT DEFAULT ''"),
-        ("okx_sim_passphrase_enc", "TEXT DEFAULT ''"),
-        ("tg_bot_token_enc", "TEXT DEFAULT ''"),
-        ("tg_chat_id", "VARCHAR(200) DEFAULT ''"),
-        ("tg_proxy", "VARCHAR(500) DEFAULT ''"),
-    ]
-    for col_name, col_type in migrations:
-        if col_name not in existing:
-            cursor.execute(f"ALTER TABLE system_config ADD COLUMN {col_name} {col_type}")
-
-    # strategies 迁移
-    cursor.execute("PRAGMA table_info(strategies)")
-    existing_strat = {row[1] for row in cursor.fetchall()}
-    strat_migrations = [
-        ("scan_enabled", "INTEGER DEFAULT 0"),
-        ("scan_top_n", "INTEGER DEFAULT 5"),
-        ("scan_min_change_pct", "REAL DEFAULT 3.0"),
-        ("scan_min_volume_usdt", "REAL DEFAULT 500000"),
-        ("scan_exclude_symbols", "TEXT DEFAULT '[]'"),
-        ("position_usdt", "REAL DEFAULT 100.0"),
-        ("use_ai", "INTEGER DEFAULT 1"),
-        ("timeframe", "VARCHAR(20) DEFAULT '15m'"),
-        ("min_confidence", "INTEGER DEFAULT 0"),
-        ("cooldown_minutes", "INTEGER DEFAULT 0"),
-        ("max_open_positions", "INTEGER DEFAULT 0"),
-        ("max_daily_loss_pct", "REAL DEFAULT 0.0"),
-        ("min_rr_ratio", "REAL DEFAULT 0.0"),
-        ("max_consecutive_errors", "INTEGER DEFAULT 5"),
-        ("consecutive_errors", "INTEGER DEFAULT 0"),
-        ("doc_slug", "VARCHAR(120) DEFAULT ''"),
-        ("exchange", "VARCHAR(20) DEFAULT 'okx'"),
-    ]
-    for col_name, col_type in strat_migrations:
-        if col_name not in existing_strat:
-            cursor.execute(f"ALTER TABLE strategies ADD COLUMN {col_name} {col_type}")
-
-    # trades 迁移
-    cursor.execute("PRAGMA table_info(trades)")
-    existing_trades = {row[1] for row in cursor.fetchall()}
-    if "client_order_id" not in existing_trades:
-        cursor.execute("ALTER TABLE trades ADD COLUMN client_order_id VARCHAR(64) DEFAULT ''")
-
-    conn.commit()
-    conn.close()
+    """Run idempotent SQLite migrations via app.migrations."""
+    from app.migrations import run_sqlite_migrations
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    run_sqlite_migrations(db_path)

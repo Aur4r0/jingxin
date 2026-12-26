@@ -1,0 +1,194 @@
+"""Idempotent SQLite schema migration runner (Phase 4 & P0-03/P0-05/P1-03/P1-04).
+
+Guarantees:
+- Never drops existing tables or deletes historical user data.
+- Safe to run repeatedly on fresh databases and upgraded v2.0 databases.
+- Preserves unattributed legacy rows with explicit 'LEGACY' scope markers.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from pathlib import Path
+from typing import Iterable
+
+from app.time_utils import utc_now_naive
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = "2.1.0"
+
+_TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
+    "system_config": [
+        ("binance_live_api_key_enc", "TEXT DEFAULT ''"),
+        ("binance_live_secret_key_enc", "TEXT DEFAULT ''"),
+        ("binance_sim_api_key_enc", "TEXT DEFAULT ''"),
+        ("binance_sim_secret_key_enc", "TEXT DEFAULT ''"),
+        ("binance_proxy", "TEXT DEFAULT ''"),
+        ("bybit_live_api_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_live_secret_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_sim_api_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_sim_secret_key_enc", "TEXT DEFAULT ''"),
+        ("bybit_proxy", "TEXT DEFAULT ''"),
+        ("okx_proxy", "TEXT DEFAULT ''"),
+        ("okx_sim_api_key_enc", "TEXT DEFAULT ''"),
+        ("okx_sim_secret_key_enc", "TEXT DEFAULT ''"),
+        ("okx_sim_passphrase_enc", "TEXT DEFAULT ''"),
+        ("tg_bot_token_enc", "TEXT DEFAULT ''"),
+        ("tg_chat_id", "VARCHAR(200) DEFAULT ''"),
+        ("tg_proxy", "VARCHAR(500) DEFAULT ''"),
+        ("emergency_stop_active", "INTEGER DEFAULT 0"),
+        ("emergency_stop_reason", "TEXT DEFAULT ''"),
+        ("emergency_stop_scope", "TEXT DEFAULT '{}'"),
+        ("emergency_stop_at", "DATETIME"),
+    ],
+    "strategies": [
+        ("scan_enabled", "INTEGER DEFAULT 0"),
+        ("scan_top_n", "INTEGER DEFAULT 5"),
+        ("scan_min_change_pct", "REAL DEFAULT 3.0"),
+        ("scan_min_volume_usdt", "REAL DEFAULT 500000"),
+        ("scan_exclude_symbols", "TEXT DEFAULT '[]'"),
+        ("position_usdt", "REAL DEFAULT 100.0"),
+        ("use_ai", "INTEGER DEFAULT 1"),
+        ("timeframe", "VARCHAR(20) DEFAULT '15m'"),
+        ("min_confidence", "INTEGER DEFAULT 0"),
+        ("cooldown_minutes", "INTEGER DEFAULT 0"),
+        ("max_open_positions", "INTEGER DEFAULT 0"),
+        ("max_daily_loss_pct", "REAL DEFAULT 0.0"),
+        ("min_rr_ratio", "REAL DEFAULT 0.0"),
+        ("max_consecutive_errors", "INTEGER DEFAULT 5"),
+        ("consecutive_errors", "INTEGER DEFAULT 0"),
+        ("doc_slug", "VARCHAR(120) DEFAULT ''"),
+        ("exchange", "VARCHAR(20) DEFAULT 'okx'"),
+        ("execution_environment", "VARCHAR(10) DEFAULT 'demo'"),
+        ("live_enabled", "INTEGER DEFAULT 0"),
+        ("last_error_reason", "TEXT DEFAULT ''"),
+        ("last_error_at", "DATETIME"),
+    ],
+    "strategy_logs": [
+        ("exchange", "VARCHAR(20) DEFAULT 'LEGACY'"),
+        ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
+        ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
+        ("execution_id", "VARCHAR(64) DEFAULT ''"),
+        ("execution_status", "VARCHAR(30) DEFAULT ''"),
+        ("candle_ts", "INTEGER"),
+        ("indicators_summary_json", "TEXT DEFAULT ''"),
+        ("risk_result", "VARCHAR(30) DEFAULT ''"),
+        ("planned_price", "REAL"),
+        ("fill_price", "REAL"),
+        ("planned_quantity", "REAL"),
+        ("filled_quantity", "REAL"),
+        ("slippage_bps", "REAL"),
+        ("fee_usdt", "REAL"),
+        ("protection_status", "VARCHAR(30) DEFAULT ''"),
+        ("order_lifecycle", "VARCHAR(30) DEFAULT ''"),
+        ("duration_ms", "INTEGER"),
+    ],
+    "trades": [
+        ("client_order_id", "VARCHAR(64) DEFAULT ''"),
+        ("exchange", "VARCHAR(20) DEFAULT 'LEGACY'"),
+        ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
+        ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
+        ("execution_id", "VARCHAR(64) DEFAULT ''"),
+        ("protection_state", "VARCHAR(30) DEFAULT 'NONE'"),
+    ],
+    "execution_fills": [
+        ("exchange", "VARCHAR(20) DEFAULT 'okx'"),
+        ("strategy_id", "INTEGER"),
+        ("funding_fee", "VARCHAR(80)"),
+    ],
+    "positions": [
+        ("exchange", "VARCHAR(20) DEFAULT 'LEGACY'"),
+        ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
+        ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
+    ],
+    "equity_snapshots": [
+        ("exchange", "VARCHAR(20) DEFAULT 'LEGACY'"),
+        ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
+        ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
+    ],
+}
+
+_INDEX_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS ix_trades_scope_created ON trades (exchange, environment, account_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_trades_client_order_id ON trades (client_order_id)",
+    "CREATE INDEX IF NOT EXISTS ix_fills_scope_time ON execution_fills (exchange, environment, account_key, filled_at)",
+    "CREATE INDEX IF NOT EXISTS ix_positions_scope ON positions (exchange, environment, account_id, symbol)",
+    "CREATE INDEX IF NOT EXISTS ix_equity_scope_time ON equity_snapshots (exchange, environment, account_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS ix_logs_execution_id ON strategy_logs (execution_id)",
+    "CREATE INDEX IF NOT EXISTS ix_logs_scope_time ON strategy_logs (exchange, environment, account_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_intents_scope_state ON execution_intents (exchange, environment, account_id, order_state)",
+    "CREATE INDEX IF NOT EXISTS ix_intents_client_order_id ON execution_intents (client_order_id)",
+    "CREATE INDEX IF NOT EXISTS ix_risk_events_scope_time ON risk_events (exchange, environment, account_id, created_at)",
+)
+
+
+def _existing_tables(cursor: sqlite3.Cursor) -> set[str]:
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    return {row[0] for row in cursor.fetchall()}
+
+
+def _existing_columns(cursor: sqlite3.Cursor, table: str) -> set[str]:
+    cursor.execute(f"PRAGMA table_info({table})")
+    return {row[1] for row in cursor.fetchall()}
+
+
+def run_sqlite_migrations(db_path: str | Path) -> dict[str, object]:
+    """Apply all idempotent column and index migrations to a SQLite database file."""
+    path_str = str(db_path)
+    conn = sqlite3.connect(path_str)
+    added_columns: list[str] = []
+    created_indexes: list[str] = []
+    warnings: list[str] = []
+    try:
+        cursor = conn.cursor()
+        tables = _existing_tables(cursor)
+
+        for table, cols in _TABLE_COLUMN_MIGRATIONS.items():
+            if table not in tables:
+                continue
+            existing = _existing_columns(cursor, table)
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                    added_columns.append(f"{table}.{col_name}")
+
+        # Ensure schema_migrations tracking table exists
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version VARCHAR(32) PRIMARY KEY,
+                applied_at DATETIME NOT NULL
+            )
+            """
+        )
+
+        # Create indexes safely only for tables that exist
+        tables = _existing_tables(cursor)
+        for stmt in _INDEX_STATEMENTS:
+            try:
+                # Extract target table name after " ON "
+                on_part = stmt.split(" ON ", 1)[1]
+                tbl_name = on_part.split("(", 1)[0].strip()
+                if tbl_name not in tables:
+                    continue
+                cursor.execute(stmt)
+                created_indexes.append(stmt.split("IF NOT EXISTS ", 1)[1].split(" ON ", 1)[0].strip())
+            except sqlite3.OperationalError as exc:
+                warnings.append(f"Index skipped ({exc})")
+
+        cursor.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            (SCHEMA_VERSION, utc_now_naive().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "version": SCHEMA_VERSION,
+        "added_columns": added_columns,
+        "created_indexes": created_indexes,
+        "warnings": warnings,
+    }

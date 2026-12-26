@@ -90,8 +90,7 @@ templates.env.globals['execution_state'] = execution_state
 def login_page(request: Request, next: str = "/overview"):
     if request.session.get("user") == LOGIN_USERNAME:
         return RedirectResponse(url=next or "/overview", status_code=303)
-    return templates.TemplateResponse("login.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "login.html", {
         "next": next or "/overview",
         "error": "",
     })
@@ -109,8 +108,7 @@ def login_submit(
         safe_next = next if next.startswith("/") and not next.startswith("//") and "\\" not in next else "/overview"
         return RedirectResponse(url=safe_next or "/overview", status_code=303)
 
-    return templates.TemplateResponse("login.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "login.html", {
         "next": next or "/overview",
         "error": "用户名或密码错误",
     }, status_code=400)
@@ -136,8 +134,7 @@ def strategies_page(request: Request, db: Session = Depends(get_db)):
     from sqlalchemy import func
     latest_ids = db.query(func.max(StrategyLog.id)).group_by(StrategyLog.strategy_id)
     recent = db.query(StrategyLog).filter(StrategyLog.id.in_(latest_ids)).all()
-    return templates.TemplateResponse("strategies.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategies.html", {
         "active_page": "strategies",
         "strategies": all_strategies, "recent_logs":{log.strategy_id:log for log in recent},
     })
@@ -145,8 +142,7 @@ def strategies_page(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/strategies/new")
 def strategy_new_page(request: Request, db: Session = Depends(get_db)):
-    return templates.TemplateResponse("strategy_edit.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategy_edit.html", {
         "active_page": "strategies",
         "is_new": True,
         "strategy": None,
@@ -189,8 +185,7 @@ def strategy_edit_page(strategy_id: int, request: Request, db: Session = Depends
     except (json.JSONDecodeError, TypeError):
         sv.scan_exclude_symbols = []
 
-    return templates.TemplateResponse("strategy_edit.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategy_edit.html", {
         "active_page": "strategies",
         "is_new": False,
         "strategy": sv,
@@ -221,8 +216,7 @@ def logs_page(
     strategies = db.query(Strategy.id, Strategy.name).order_by(Strategy.id.desc()).all()
     strategy_names = {s.id: s.name for s in strategies}
 
-    return templates.TemplateResponse("logs.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "logs.html", {
         "active_page": "logs",
         "logs": logs, "total":total, "page_size":page_size,
         "prev_url":link(max(1,page-1)), "next_url":link(min(total_pages,page+1)),
@@ -247,8 +241,7 @@ def positions_page(request: Request, db: Session = Depends(get_db)):
 
     from app.runtime_status import snapshot
     position_time = max((p.updated_at for p in positions if p.updated_at), default=None)
-    return templates.TemplateResponse("positions.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "positions.html", {
         "active_page": "positions",
         "positions": positions,
         "strategy_names": strategy_names,
@@ -311,8 +304,8 @@ def trades_page(
             sync_time = datetime.fromisoformat(last_success).astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
         except ValueError:
             pass
-    return templates.TemplateResponse("trades.html", {
-        **state, "request":request, "active_page":"trades", "trades":trades,
+    return templates.TemplateResponse(request, "trades.html", {
+        **state, "active_page":"trades", "trades":trades,
         "source":source, "ledger_error":error, "sync_status":sync, "sync_time":sync_time,
         "strategies":strategies,
         "strategy_names":{s.id: s.name for s in strategies}, "filter_strategy_id":selected_id,
@@ -358,8 +351,7 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
     cv.ai_default_base_url = cfg.ai_default_base_url or ""
     cv.ai_default_model = cfg.ai_default_model or "deepseek-chat"
 
-    return templates.TemplateResponse("settings.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "settings.html", {
         "active_page": "settings",
         "config": cv,
     })
@@ -367,48 +359,42 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/prompt-templates")
 def prompt_templates_page(request: Request):
-    return templates.TemplateResponse("prompt_templates.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "prompt_templates.html", {
         "active_page": "prompt_templates",
     })
 
 
 @router.get("/research")
 def research_page(request: Request):
-    return templates.TemplateResponse("backtest.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "backtest.html", {
         "active_page": "backtest",
     })
 
 
 @router.get("/strategy-docs")
 def strategy_docs_page(request: Request):
-    return templates.TemplateResponse("strategy_docs.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategy_docs.html", {
         "active_page": "strategy_docs",
     })
 
 
 @router.get("/backtest")
 def backtest_page(request: Request):
-    return templates.TemplateResponse("backtest.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "backtest.html", {
         "active_page": "backtest",
     })
 
 
 @router.get("/report")
 def report_page(request: Request):
-    return templates.TemplateResponse("report.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "report.html", {
         "active_page": "report",
     })
 
 
 @router.get("/risk")
 def risk_page(request: Request):
-    return templates.TemplateResponse("risk.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "risk.html", {
         "active_page": "risk",
     })
 
@@ -425,8 +411,8 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
     logs = db.query(StrategyLog).order_by(StrategyLog.created_at.desc()).limit(5).all()
     latest = snapshots[-1] if snapshots else None
     from app.runtime_status import snapshot
-    return templates.TemplateResponse("overview.html", {
-        "request": request, "active_page": "overview", "latest": latest,
+    return templates.TemplateResponse(request, "overview.html", {
+        "active_page": "overview", "latest": latest,
         "positions": positions, "strategy_count": len(strategies),
         "enabled_count": sum(bool(s.enabled) for s in strategies),
         "pnl": position_pnl(positions),

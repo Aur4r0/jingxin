@@ -11,6 +11,8 @@ class StrategyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     enabled: bool = False
     exchange: str = "okx"
+    execution_environment: str = "demo"
+    live_enabled: bool = False
     ai_provider: str = ""
     ai_api_key: str = ""
     ai_base_url: str = ""
@@ -43,6 +45,8 @@ class StrategyUpdate(BaseModel):
     name: Optional[str] = None
     enabled: Optional[bool] = None
     exchange: Optional[str] = None
+    execution_environment: Optional[str] = None
+    live_enabled: Optional[bool] = None
     ai_provider: Optional[str] = None
     ai_api_key: Optional[str] = None
     ai_base_url: Optional[str] = None
@@ -76,6 +80,8 @@ class StrategyOut(BaseModel):
     name: str
     enabled: bool
     exchange: str = "okx"
+    execution_environment: str = "demo"
+    live_enabled: bool = False
     ai_provider: str
     ai_base_url: str
     ai_model: str
@@ -95,6 +101,8 @@ class StrategyOut(BaseModel):
     min_rr_ratio: float = 0.0
     max_consecutive_errors: int = 5
     consecutive_errors: int = 0
+    last_error_reason: str = ""
+    last_error_at: Optional[datetime] = None
     doc_slug: str = ""
     scan_enabled: bool
     scan_top_n: int
@@ -276,6 +284,8 @@ class EquitySnapshotOut(BaseModel):
 class ManualCloseRequest(BaseModel):
     symbol: str
     side: str  # long / short
+    exchange: str = "okx"
+    environment: Optional[str] = None
 
 
 class RunStrategyRequest(BaseModel):

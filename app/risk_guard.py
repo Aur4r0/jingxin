@@ -76,11 +76,22 @@ def check_open_risk(
     equity: float,
     all_positions: list[dict],
     recent_open_time: datetime | None = None,
-    today_realized_pnl: float = 0.0,
+    today_realized_pnl: float | None = 0.0,
+    today_pnl_confirmed: bool = True,
+    today_pnl_unknown_reason: str = "",
+    emergency_stopped: bool = False,
+    emergency_stop_reason: str = "",
     now_utc: datetime | None = None,
 ) -> RiskDecision:
     """Run all pre-open risk checks. Returns RiskDecision(allowed=True) or rejection reason."""
     now = now_utc or datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # 0. Persistent emergency stop blocks all new risk-increasing opens
+    if emergency_stopped:
+        return RiskDecision(
+            False,
+            emergency_stop_reason or "系统处于紧急停止状态，禁止新增开仓",
+        )
 
     # 1. Leverage hard cap
     leverage = int(getattr(strategy, "leverage", 1) or 1)
@@ -127,9 +138,14 @@ def check_open_risk(
                 f"当前持仓数 {len(open_keys)} 已达策略上限 {max_positions}，已跳过开仓",
             )
 
-    # 5. Daily loss circuit breaker
+    # 5. Daily loss circuit breaker (Fail Closed when PnL cannot be confirmed)
     max_daily_loss_pct = float(getattr(strategy, "max_daily_loss_pct", 0.0) or 0.0)
     if max_daily_loss_pct > 0 and equity > 0:
+        if not today_pnl_confirmed or today_realized_pnl is None:
+            return RiskDecision(
+                False,
+                today_pnl_unknown_reason or "已启用日亏损熔断但当日盈亏数据无法确认，已 Fail Closed 拦截开仓",
+            )
         loss_limit = equity * (max_daily_loss_pct / 100.0)
         if today_realized_pnl <= -loss_limit:
             return RiskDecision(

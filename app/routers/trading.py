@@ -140,22 +140,42 @@ def sync_positions_now():
 
 @router.post("/positions/close")
 def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
-    """Manually close a position."""
-    # Find position
+    """Manually close a position on its bound exchange and environment (P0-01)."""
+    from decimal import Decimal
+    from app.adapters.base import to_canonical_swap_symbol
+    from app.adapters.factory import get_adapter
+    from app.decimal_utils import to_decimal
+    from app.execution.context import build_execution_context, normalize_environment, normalize_exchange
+    from app.models import SystemConfig
+
+    venue = normalize_exchange(getattr(data, "exchange", None) or "okx")
+    cfg = db.query(SystemConfig).first()
+    env = normalize_environment(
+        data.environment or ("demo" if (cfg is None or bool(cfg.okx_simulated)) else "live")
+    )
+    norm_sym = to_canonical_swap_symbol(data.symbol)
+
+    # Find position in DB
     pos = db.query(Position).filter(
-        Position.symbol == data.symbol,
+        Position.symbol == norm_sym,
         Position.side == data.side,
     ).first()
 
     strategy_id = None
     entry_price = 0.0
 
+    adapter = None
+    ctx = None
+    if venue != "okx":
+        ctx, creds = build_execution_context(cfg, exchange=venue, environment=env)
+        adapter = get_adapter(ctx, creds, public_only=False)
+
     if not pos or pos.size <= 0:
         # Try fetching from exchange directly
-        exchange_pos = fetch_positions()
+        exchange_pos = adapter.fetch_positions() if adapter is not None else fetch_positions()
         target = None
         for p in exchange_pos:
-            if p.get("symbol") == data.symbol and p.get("side") == data.side:
+            if to_canonical_swap_symbol(p.get("symbol", "")) == norm_sym and str(p.get("side", "")).lower() == data.side:
                 target = p
                 break
         if not target:
@@ -173,7 +193,7 @@ def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
     if strategy_id is None:
         matched_open = db.query(Trade).filter(
             Trade.action == "open",
-            Trade.symbol == data.symbol,
+            Trade.symbol == norm_sym,
             Trade.side == data.side,
         ).order_by(Trade.created_at.desc()).first()
         if matched_open:
@@ -182,13 +202,16 @@ def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
     if strategy_id is None:
         matched_any = db.query(Trade).filter(
             Trade.action == "open",
-            Trade.symbol == data.symbol,
+            Trade.symbol == norm_sym,
         ).order_by(Trade.created_at.desc()).first()
         if matched_any:
             strategy_id = matched_any.strategy_id
 
     try:
-        order = exchange_close_position(data.symbol, data.side, amount)
+        if adapter is not None:
+            order = adapter.close_position(norm_sym, data.side, to_decimal(amount))
+        else:
+            order = exchange_close_position(norm_sym, data.side, amount)
         order_dict = _as_dict(order)
         trade_recorded = False
         warning = ""
@@ -196,10 +219,9 @@ def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
         if strategy_id is not None:
             close_price = _to_float(order_dict.get("price"), 0.0) or _to_float(order_dict.get("average"), 0.0) or entry_price
 
-
             trade = Trade(
                 strategy_id=strategy_id,
-                symbol=data.symbol,
+                symbol=norm_sym,
                 side=data.side,
                 action="close",
                 price=close_price,
@@ -208,6 +230,9 @@ def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
                 pnl=None,
                 status="submitted",
                 fee=_fee_cost(order_dict),
+                exchange=venue,
+                environment=env,
+                account_id=ctx.account_id if ctx is not None else "LEGACY",
             )
             db.add(trade)
             db.commit()
@@ -215,10 +240,10 @@ def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
         else:
             warning = "已平仓，但未找到对应策略，未写入交易记录"
 
-        # Sync positions after close
-        sync_positions()
+        if venue == "okx":
+            sync_positions()
         return {
-            "message": f"已提交平仓请求 {data.symbol} {data.side}，成交结果以成交同步为准",
+            "message": f"已提交平仓请求 {venue.upper()} {norm_sym} {data.side}，成交结果以成交同步为准",
             "order_id": order_dict.get("id", ""),
             "trade_recorded": trade_recorded,
             "warning": warning,

@@ -170,6 +170,12 @@ def update_config(data: SystemConfigUpdate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(cfg)
 
+    # Safely invalidate cached exchange/adapter clients on credential/env/proxy update (P0-02)
+    from app.adapters.factory import invalidate_adapter_cache
+    from app.exchange import invalidate_exchange_cache
+    invalidate_adapter_cache()
+    invalidate_exchange_cache()
+
     return _build_config_out(cfg)
 
 

@@ -8,13 +8,28 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.models import (
-    SessionLocal, Strategy, StrategyLog, Trade, Position, EquitySnapshot, ExecutionFill
+    SessionLocal, Strategy, StrategyLog, Trade, Position, EquitySnapshot, ExecutionFill, SystemConfig, RiskEvent
 )
 from app.exchange import (
     fetch_ohlcv, fetch_ticker, fetch_balance, fetch_positions,
     place_order, close_position, place_tp_sl, fetch_top_gainers, get_exchange,
     cancel_position_tpsl, fetch_open_orders,
 )
+from app.adapters.factory import get_adapter
+from app.exceptions import ConfigurationError, redact_sensitive
+from app.execution.context import (
+    build_execution_context,
+    normalize_exchange,
+    resolve_strategy_environment,
+)
+from app.execution.result import (
+    ExecutionStatus,
+    StrategyExecutionResult,
+    SymbolExecutionResult,
+)
+from app.execution.runner import execute_close_with_adapter, execute_open_with_adapter
+from app.risk.account_limits import account_risk_coordinator
+from app.time_utils import utc_day_start_naive, utc_now_naive
 from app.indicators import calc_indicators, format_klines
 from app.ai_client import call_ai
 from app.runtime_status import snapshot as runtime_snapshot
@@ -250,10 +265,56 @@ def _normalize_order_amount(symbol: str, amount: float) -> tuple[float, float, o
     return normalized, min_amount, precision
 
 
+def reconcile_unfinished_intents_job() -> list[dict]:
+    """Reconcile all unfinished or unprotected ExecutionIntents across configured accounts (P1-04)."""
+    from app.execution.order_service import order_service
+    from app.runtime_status import record
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(SystemConfig).first()
+
+        def _resolve_adapter(exchange: str, environment: str, account_id: str):
+            ctx, creds = build_execution_context(cfg, exchange=exchange, environment=environment)
+            if account_id and ctx.account_id != account_id:
+                raise ConfigurationError(
+                    f"账户凭据与未完成意图不匹配 ({exchange}/{environment})，拒绝盲目对账"
+                )
+            creds.require_complete()
+            return get_adapter(ctx, creds, public_only=False)
+
+        reports = order_service.recover_unfinished_intents(db, _resolve_adapter)
+        failed = [r for r in reports if r.get("error")]
+        if failed:
+            record("reconciliation", False, f"未完成订单对账存在 {len(failed)} 项异常，已阻断相关账户开仓")
+        else:
+            record("reconciliation", True, f"未完成订单对账正常（处理 {len(reports)} 笔）")
+        return reports
+    except Exception as exc:
+        logger.warning("Unfinished intent reconciliation warning: %s", redact_sensitive(exc))
+        record("reconciliation", False, f"未完成订单对账异常: {redact_sensitive(exc)}")
+        return []
+    finally:
+        db.close()
+
+
 def start_scheduler():
-    """Initialize and start the scheduler, loading all enabled strategies."""
+    """Initialize and start the scheduler: recover reservations -> reconcile intents -> start jobs."""
     if scheduler.running:
         return
+    db = SessionLocal()
+    try:
+        restored = account_risk_coordinator.recover_from_db(db)
+        if restored:
+            logger.info("Restored %d active/unknown order risk reservations", restored)
+    except Exception as exc:
+        logger.warning("Reservation recovery warning: %s", redact_sensitive(exc))
+    finally:
+        db.close()
+
+    # P1-04: Reconcile unfinished intents BEFORE scheduling any automatic strategy opens!
+    reconcile_unfinished_intents_job()
+
     scheduler.start()
     reload_all_jobs()
     logger.info("Scheduler started")
@@ -273,12 +334,42 @@ def reload_all_jobs():
 
     db = SessionLocal()
     try:
+        from app.risk.preflight import check_live_execution_gate
+        cfg = db.query(SystemConfig).first()
         strategies = db.query(Strategy).filter(Strategy.enabled == True).all()
+        scheduled = 0
         for s in strategies:
+            env = resolve_strategy_environment(s, cfg)
+            if env == "live":
+                live_ok, live_reason = check_live_execution_gate(db, strategy=s, environment="live", require_credentials=True)
+                if not live_ok:
+                    logger.warning("Skipping unauthorized live strategy %s (%s) on startup: %s", s.id, s.name, live_reason)
+                    db.add(RiskEvent(
+                        exchange=getattr(s, "exchange", "okx") or "okx",
+                        environment="live",
+                        account_id="",
+                        strategy_id=s.id,
+                        event_type="live_gate_blocked",
+                        severity="critical",
+                        message=f"启动加载拦截实盘策略调度：{live_reason}",
+                    ))
+                    db.commit()
+                    continue
             _add_strategy_job(s)
-        logger.info(f"Loaded {len(strategies)} strategy jobs")
+            scheduled += 1
+        logger.info(f"Loaded {scheduled}/{len(strategies)} strategy jobs")
     finally:
         db.close()
+
+    # Add periodic unfinished order reconciliation job (every 1 minute, P1-04)
+    if not scheduler.get_job("reconcile_unfinished_intents"):
+        scheduler.add_job(
+            reconcile_unfinished_intents_job,
+            IntervalTrigger(minutes=1),
+            id="reconcile_unfinished_intents",
+            replace_existing=True,
+            max_instances=1,
+        )
 
     # Add position sync job (every 2 minutes)
     if not scheduler.get_job("sync_positions"):
@@ -333,6 +424,18 @@ def update_strategy_job(strategy_id: int):
                 logger.info(f"Removed job {job_id}")
             return
 
+        cfg = db.query(SystemConfig).first()
+        env = resolve_strategy_environment(strategy, cfg)
+        if env == "live":
+            from app.risk.preflight import check_live_execution_gate
+            live_ok, live_reason = check_live_execution_gate(db, strategy=strategy, environment="live", require_credentials=True)
+            if not live_ok:
+                existing = scheduler.get_job(job_id)
+                if existing:
+                    existing.remove()
+                logger.warning("Refused to schedule unauthorized live strategy %s: %s", strategy_id, live_reason)
+                return
+
         _add_strategy_job(strategy)
     finally:
         db.close()
@@ -356,117 +459,202 @@ def run_strategy(strategy_id: int):
         lock.release()
 
 
-def _run_strategy_impl(strategy_id: int):
-    """Execute a strategy: collect data, call AI, execute trades."""
+def _run_strategy_impl(strategy_id: int) -> StrategyExecutionResult | None:
+    """Execute a strategy with frozen ExecutionContext, strict adapter isolation, and unified results."""
     db = SessionLocal()
     try:
         strategy = db.query(Strategy).filter(Strategy.id == strategy_id).first()
         if not strategy:
             logger.error(f"Strategy {strategy_id} not found")
-            return
+            return None
+
+        # Freeze ExecutionContext at run start (P0-02: never re-read global mode mid-run)
+        cfg = db.query(SystemConfig).first()
+        raw_exchange = getattr(strategy, "exchange", None) or "okx"
+        try:
+            venue = normalize_exchange(raw_exchange)
+            env = resolve_strategy_environment(strategy, cfg)
+            ctx, creds = build_execution_context(cfg, exchange=venue, environment=env, strategy_id=strategy.id)
+        except Exception as exc:
+            err_msg = redact_sensitive(exc)
+            logger.error("Strategy %s context error: %s", strategy_id, err_msg)
+            _record_strategy_outcome(db, strategy, True, err_msg)
+            return StrategyExecutionResult(
+                execution_id="",
+                strategy_id=strategy.id,
+                exchange=str(raw_exchange),
+                environment="unknown",
+                account_id="UNKNOWN",
+                status=ExecutionStatus.DATA_ERROR,
+                error_message=err_msg,
+            )
 
         # 确定交易对列表：扫描模式 vs 固定模式
         if strategy.scan_enabled:
+            if venue != "okx":
+                err_msg = f"{venue.upper()} 暂不支持涨幅榜扫描，请配置固定交易对"
+                _record_strategy_outcome(db, strategy, True, err_msg)
+                return StrategyExecutionResult(
+                    execution_id=ctx.execution_id, strategy_id=strategy.id,
+                    exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
+                    status=ExecutionStatus.DATA_ERROR, error_message=err_msg,
+                )
             symbols = _scan_symbols_for_strategy(strategy)
             if symbols is None:
-                logger.warning(f"Strategy {strategy_id}: 涨幅榜扫描失败，已跳过本轮")
-                return
+                err_msg = "涨幅榜扫描失败，已跳过本轮"
+                logger.warning(f"Strategy {strategy_id}: {err_msg}")
+                _record_strategy_outcome(db, strategy, True, err_msg)
+                return StrategyExecutionResult(
+                    execution_id=ctx.execution_id, strategy_id=strategy.id,
+                    exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
+                    status=ExecutionStatus.DATA_ERROR, error_message=err_msg,
+                )
             if not symbols:
                 logger.info(f"Strategy {strategy_id}: 涨幅榜扫描未找到符合条件的币种")
-                return
-            logger.info(f"Strategy {strategy_id}: 涨幅榜扫描到 {len(symbols)} 个币种: {symbols}")
+                return StrategyExecutionResult(
+                    execution_id=ctx.execution_id, strategy_id=strategy.id,
+                    exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
+                    status=ExecutionStatus.HOLD,
+                )
         else:
             symbols = strategy.symbols
 
         if not symbols:
             logger.warning(f"Strategy {strategy_id} has no symbols configured")
-            return
+            return StrategyExecutionResult(
+                execution_id=ctx.execution_id, strategy_id=strategy.id,
+                exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
+                status=ExecutionStatus.HOLD,
+            )
 
-        # Get account info (dispatch non-OKX strategies via unified venues adapter)
-        venue = (getattr(strategy, "exchange", None) or "okx").strip().lower()
-        if venue == "okx":
-            balance = fetch_balance()
-        else:
-            from app.venues import fetch_balance_venue
-            balance = fetch_balance_venue(venue)
-        if not balance:
+        # Obtain isolated ExchangeAdapter (P0-01 & P0-02)
+        try:
+            adapter = get_adapter(ctx, creds, public_only=False)
+            balance = adapter.fetch_balance()
+        except Exception as exc:
+            err_msg = f"读取账户权益失败：{redact_sensitive(exc)}"
             for symbol in symbols:
-                log = StrategyLog(
+                db.add(StrategyLog(
                     strategy_id=strategy_id,
                     symbol=symbol,
-                    error_message="读取账户权益失败：" + runtime_snapshot().get("balance", {}).get("message", "请检查账户配置"),
-                )
-                db.add(log)
+                    exchange=ctx.exchange,
+                    environment=ctx.environment,
+                    account_id=ctx.account_id,
+                    execution_id=ctx.execution_id,
+                    execution_status=ExecutionStatus.DATA_ERROR.value,
+                    error_message=err_msg,
+                ))
             db.commit()
-            logger.error(f"Strategy {strategy_id}: balance fetch returned empty")
-            return
+            _record_strategy_outcome(db, strategy, True, err_msg)
+            return StrategyExecutionResult(
+                execution_id=ctx.execution_id, strategy_id=strategy.id,
+                exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
+                status=ExecutionStatus.DATA_ERROR, error_message=err_msg,
+            )
 
         equity, available = _extract_usdt_balance(balance)
         if equity <= 0:
-            dbg_keys = list(balance.keys())
+            dbg_keys = list(balance.keys()) if isinstance(balance, dict) else []
+            err_msg = f"读取到权益为0，请检查账户资金是否在合约账户。balance keys={dbg_keys}"
             for symbol in symbols:
-                log = StrategyLog(
+                db.add(StrategyLog(
                     strategy_id=strategy_id,
                     symbol=symbol,
-                    error_message=f"读取到权益为0，请检查账户资金是否在合约账户。balance keys={dbg_keys}",
-                )
-                db.add(log)
+                    exchange=ctx.exchange,
+                    environment=ctx.environment,
+                    account_id=ctx.account_id,
+                    execution_id=ctx.execution_id,
+                    execution_status=ExecutionStatus.DATA_ERROR.value,
+                    error_message=err_msg,
+                ))
             db.commit()
-            logger.error(f"Strategy {strategy_id}: extracted equity=0 from balance keys={dbg_keys}")
-            return
+            _record_strategy_outcome(db, strategy, True, err_msg)
+            return StrategyExecutionResult(
+                execution_id=ctx.execution_id, strategy_id=strategy.id,
+                exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
+                status=ExecutionStatus.DATA_ERROR, error_message=err_msg,
+            )
 
-        # Get current positions from exchange
-        if venue == "okx":
-            all_positions = fetch_positions()
-        else:
-            from app.venues import fetch_positions_venue
-            all_positions = fetch_positions_venue(venue)
-
-        had_symbol_error = False
-        last_error_text = ""
+        symbol_results: list[SymbolExecutionResult] = []
         for symbol in symbols:
             try:
-                _run_strategy_for_symbol(db, strategy, symbol, equity, available, all_positions)
+                # Refresh live positions per symbol so earlier opens in this loop are visible (P1-01)
+                live_positions = adapter.fetch_positions()
+                res = _run_strategy_for_symbol(
+                    db, strategy, symbol, equity, available, live_positions,
+                    context=ctx, adapter=adapter,
+                )
+                symbol_results.append(res)
             except Exception as e:
-                had_symbol_error = True
-                last_error_text = str(e)
-                logger.error(f"Strategy {strategy_id} error on {symbol}: {e}", exc_info=True)
-                log = StrategyLog(
+                err_text = redact_sensitive(e)
+                logger.error("Strategy %s error on %s: %s", strategy_id, symbol, err_text, exc_info=True)
+                db.add(StrategyLog(
                     strategy_id=strategy_id,
                     symbol=symbol,
-                    error_message=str(e),
-                )
-                db.add(log)
+                    exchange=ctx.exchange,
+                    environment=ctx.environment,
+                    account_id=ctx.account_id,
+                    execution_id=ctx.execution_id,
+                    execution_status=ExecutionStatus.ORDER_FAILED.value,
+                    error_message=err_text,
+                ))
                 db.commit()
+                symbol_results.append(SymbolExecutionResult(
+                    symbol=symbol, status=ExecutionStatus.ORDER_FAILED, error_message=err_text,
+                ))
 
-        _record_strategy_outcome(db, strategy, had_symbol_error, last_error_text)
+        agg = StrategyExecutionResult.aggregate(
+            execution_id=ctx.execution_id,
+            strategy_id=strategy.id,
+            exchange=ctx.exchange,
+            environment=ctx.environment,
+            account_id=ctx.account_id,
+            symbol_results=symbol_results,
+        )
+        _record_strategy_outcome(
+            db, strategy, agg.is_system_error, agg.error_message,
+            execution_status=agg.status,
+            needs_manual_attention=agg.needs_manual_attention,
+        )
+        return agg
 
     except Exception as e:
-        logger.error(f"Strategy {strategy_id} execution failed: {e}", exc_info=True)
+        logger.error(f"Strategy {strategy_id} execution failed: {redact_sensitive(e)}", exc_info=True)
+        return None
     finally:
         db.close()
 
 
-def _get_today_realized_pnl(db) -> float:
-    """Return today's (UTC) realized PnL in USDT from ExecutionFill or Trade fallback."""
-    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    fills = db.query(ExecutionFill).filter(ExecutionFill.filled_at >= today_start).all()
-    if fills:
-        total = 0.0
-        for f in fills:
-            if f.realized_pnl not in (None, ""):
-                total += _to_float(f.realized_pnl, 0.0)
-        return total
-    trades = db.query(Trade).filter(
-        Trade.action == "close",
-        Trade.created_at >= today_start,
-        Trade.pnl.isnot(None),
+def _get_today_realized_pnl(db, *, exchange: str = "okx", environment: str = "demo", account_id: str = "") -> float:
+    """Return today's (UTC) scoped realized net PnL in USDT."""
+    from app.accounting.pnl_service import compute_today_pnl_for_risk
+    if account_id:
+        summary = compute_today_pnl_for_risk(
+            db, exchange=exchange, environment=environment, account_id=account_id
+        )
+        return float(summary.net_pnl)
+    # Legacy fallback when caller passes no account_id
+    today_start = utc_day_start_naive()
+    fills = db.query(ExecutionFill).filter(
+        ExecutionFill.exchange == exchange,
+        ExecutionFill.environment == environment,
+        ExecutionFill.filled_at >= today_start,
     ).all()
-    return sum(_to_float(t.pnl, 0.0) for t in trades)
+    if fills:
+        return sum(_to_float(f.realized_pnl, 0.0) for f in fills if f.realized_pnl not in (None, ""))
+    return 0.0
 
 
-def _record_strategy_outcome(db, strategy: Strategy, had_error: bool, error_reason: str = "") -> None:
-    """Update consecutive error counter and trigger circuit breaker if threshold exceeded."""
+def _record_strategy_outcome(
+    db,
+    strategy: Strategy,
+    had_error: bool,
+    error_reason: str = "",
+    *,
+    execution_status: ExecutionStatus | None = None,
+    needs_manual_attention: bool = False,
+) -> None:
+    """Update consecutive error counter and trigger circuit breaker if threshold exceeded (P0-04)."""
     try:
         max_errors = int(getattr(strategy, "max_consecutive_errors", 5) or 5)
         if not had_error:
@@ -477,9 +665,22 @@ def _record_strategy_outcome(db, strategy: Strategy, had_error: bool, error_reas
 
         current = int(getattr(strategy, "consecutive_errors", 0) or 0) + 1
         strategy.consecutive_errors = current
+        strategy.last_error_reason = redact_sensitive(error_reason or "未知错误")[:500]
+        strategy.last_error_at = utc_now_naive()
         tripped = current >= max_errors
         if tripped and strategy.enabled:
             strategy.enabled = False
+        db.add(RiskEvent(
+            exchange=getattr(strategy, "exchange", "okx") or "okx",
+            environment=getattr(strategy, "execution_environment", "demo") or "demo",
+            account_id="",
+            strategy_id=strategy.id,
+            event_type="circuit_breaker" if tripped else (
+                "protection_failed" if execution_status == ExecutionStatus.PROTECTION_FAILED else "execution_error"
+            ),
+            severity="critical" if (tripped or needs_manual_attention) else "warning",
+            message=strategy.last_error_reason,
+        ))
         db.commit()
 
         if tripped:
@@ -492,11 +693,21 @@ def _record_strategy_outcome(db, strategy: Strategy, had_error: bool, error_reas
                 from app.telegram_notify import send_alert_notification
                 send_alert_notification(
                     title="策略连续异常熔断",
-                    message=f"连续执行失败 {current} 次，已自动暂停该策略。最近错误：{error_reason or '未知错误'}",
+                    message=f"连续执行失败 {current} 次，已自动暂停该策略。最近错误：{strategy.last_error_reason}",
                     strategy_name=strategy.name,
                 )
             except Exception:
-                logger.warning("Failed to send circuit breaker Telegram alert")
+                logger.warning("Failed to send circuit breaker Telegram alert (breaker already enforced)")
+        elif needs_manual_attention:
+            try:
+                from app.telegram_notify import send_alert_notification
+                send_alert_notification(
+                    title="高优先级交易告警（需人工核对）",
+                    message=f"状态={execution_status.value if execution_status else 'UNKNOWN'}：{strategy.last_error_reason}",
+                    strategy_name=strategy.name,
+                )
+            except Exception:
+                logger.warning("Failed to send high-priority Telegram alert")
     except Exception:
         db.rollback()
 
@@ -591,18 +802,18 @@ def _rules_engine(symbol: str, indicators: dict, all_positions: list) -> dict:
 
     band_width = bb_upper - bb_lower
 
-    # Short entry: overbought zone
+    # Short entry: overbought zone (preserve full precision; tick-size quantization happens at execution)
     if bb_pos >= 80 and rsi >= 60:
-        tp = round(bb_middle, 4)
-        sl = round(bb_upper + band_width * 0.3, 4)
+        tp = bb_middle
+        sl = bb_upper + band_width * 0.3
         return {"action": "short", "confidence": 75,
                 "reasoning": f"布林带位置 {bb_pos:.1f} ≥ 80，RSI={rsi:.1f} 超买，网格做空，TP={tp} SL={sl}",
                 "tp_price": tp, "sl_price": sl}
 
     # Long entry: oversold zone
     if bb_pos <= 20 and rsi <= 40:
-        tp = round(bb_middle, 4)
-        sl = round(bb_lower - band_width * 0.3, 4)
+        tp = bb_middle
+        sl = bb_lower - band_width * 0.3
         return {"action": "long", "confidence": 75,
                 "reasoning": f"布林带位置 {bb_pos:.1f} ≤ 20，RSI={rsi:.1f} 超卖，网格做多，TP={tp} SL={sl}",
                 "tp_price": tp, "sl_price": sl}
@@ -612,31 +823,69 @@ def _rules_engine(symbol: str, indicators: dict, all_positions: list) -> dict:
             "tp_price": None, "sl_price": None}
 
 
-def _run_strategy_for_symbol(db, strategy: Strategy, symbol: str,
-                              equity: float, available: float, all_positions: list):
-    """Run strategy logic for a single symbol."""
-    # 1. Fetch market data (respect strategy exchange & timeframe; drop unclosed trailing candle when > 20 bars)
-    venue = (getattr(strategy, "exchange", None) or "okx").strip().lower()
+def _run_strategy_for_symbol(
+    db,
+    strategy: Strategy,
+    symbol: str,
+    equity: float,
+    available: float,
+    all_positions: list,
+    *,
+    context=None,
+    adapter=None,
+) -> SymbolExecutionResult:
+    """Run strategy logic for a single symbol and return explicit SymbolExecutionResult."""
+    venue = context.exchange if context is not None else (getattr(strategy, "exchange", None) or "okx").strip().lower()
     timeframe = getattr(strategy, "timeframe", None) or "15m"
-    if venue == "okx":
-        raw_candles = fetch_ohlcv(symbol, timeframe, 200)
-        ticker = fetch_ticker(symbol)
-    else:
-        from app.venues import fetch_public_ohlcv_venue
-        raw_candles = fetch_public_ohlcv_venue(venue, symbol, timeframe=timeframe, limit=200)
-        ticker = {"last": raw_candles[-1][4]} if raw_candles else {}
+    try:
+        if adapter is not None:
+            raw_candles = adapter.fetch_ohlcv(symbol, timeframe=timeframe, limit=200)
+            ticker = adapter.fetch_ticker(symbol)
+        elif venue == "okx":
+            raw_candles = fetch_ohlcv(symbol, timeframe, 200)
+            ticker = fetch_ticker(symbol)
+        else:
+            from app.venues import fetch_public_ohlcv_venue
+            raw_candles = fetch_public_ohlcv_venue(venue, symbol, timeframe=timeframe, limit=200)
+            ticker = {"last": raw_candles[-1][4]} if raw_candles else {}
+    except Exception as exc:
+        err_msg = f"行情获取失败: {redact_sensitive(exc)}"
+        db.add(StrategyLog(
+            strategy_id=strategy.id,
+            symbol=symbol,
+            exchange=venue,
+            environment=context.environment if context else "LEGACY",
+            account_id=context.account_id if context else "LEGACY",
+            execution_id=context.execution_id if context else "",
+            execution_status=ExecutionStatus.DATA_ERROR.value,
+            error_message=err_msg,
+        ))
+        db.commit()
+        return SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.DATA_ERROR, error_message=err_msg)
+
     candles = raw_candles[:-1] if len(raw_candles) > 20 else raw_candles
+    signal_candle_ts = int(candles[-1][0]) if candles else None
     indicators = calc_indicators(candles)
     klines_str = format_klines(candles)
-    current_price = indicators.get("current_price", ticker.get("last", 0))
+    current_price = indicators.get("current_price", (ticker or {}).get("last", 0))
 
     # 数据缺失时停止本轮，不依赖模型自行识别无效行情。
     import math
     if len(candles) < 20 or not math.isfinite(_to_float(current_price)) or _to_float(current_price) <= 0:
-        db.add(StrategyLog(strategy_id=strategy.id, symbol=symbol,
-                           error_message="行情数据不足或价格无效，本轮已跳过，未调用 AI 或下单"))
+        err_msg = "行情数据不足或价格无效，本轮已跳过，未调用 AI 或下单"
+        db.add(StrategyLog(
+            strategy_id=strategy.id,
+            symbol=symbol,
+            exchange=venue,
+            environment=context.environment if context else "LEGACY",
+            account_id=context.account_id if context else "LEGACY",
+            execution_id=context.execution_id if context else "",
+            execution_status=ExecutionStatus.DATA_ERROR.value,
+            candle_ts=signal_candle_ts,
+            error_message=err_msg,
+        ))
         db.commit()
-        return
+        return SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.DATA_ERROR, error_message=err_msg)
 
     # 2. Get position info for this symbol
     pos_info = "无持仓"
@@ -709,50 +958,114 @@ def _run_strategy_for_symbol(db, strategy: Strategy, symbol: str,
     else:
         ai_result = call_ai(strategy, prompt)
 
-    # 5. Create log entry
+    # 5. Create log entry with full scope & decision trace metadata
+    indicators_summary = {
+        "rsi": indicators.get("rsi"),
+        "bb_position": indicators.get("bb_position"),
+        "bb_upper": indicators.get("bb_upper"),
+        "bb_middle": indicators.get("bb_middle"),
+        "bb_lower": indicators.get("bb_lower"),
+        "current_price": current_price,
+    }
     log = StrategyLog(
         strategy_id=strategy.id,
         symbol=symbol,
         prompt_sent=prompt,
+        exchange=venue,
+        environment=context.environment if context else "LEGACY",
+        account_id=context.account_id if context else "LEGACY",
+        execution_id=context.execution_id if context else "",
+        candle_ts=signal_candle_ts,
+        indicators_summary_json=json.dumps(indicators_summary, ensure_ascii=False),
     )
 
     if ai_result is None:
         log.error_message = "AI返回格式错误或超时"
+        log.execution_status = ExecutionStatus.AI_ERROR.value
         db.add(log)
         db.commit()
-        return
+        return SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.AI_ERROR, error_message=log.error_message)
 
     log.ai_raw_response = json.dumps(ai_result, ensure_ascii=False)
     log.parsed_action = ai_result["action"]
     log.parsed_confidence = ai_result["confidence"]
     log.parsed_reasoning = ai_result["reasoning"]
 
-    # 6. Execute trade based on AI decision
+    # 6. Execute trade based on AI/rules decision
     action = ai_result["action"]
 
     if action == "hold":
+        log.execution_status = ExecutionStatus.HOLD.value
         db.add(log)
         db.commit()
-        return
+        return SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.HOLD, action="hold")
 
+    res = SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.HOLD, action=action)
     try:
         if action in ("long", "short"):
             ai_tp = ai_result.get("tp_price")
             ai_sl = ai_result.get("sl_price")
-            _execute_open(
-                db, strategy, symbol, action, current_price, equity, all_positions, log,
-                ai_tp_price=ai_tp, ai_sl_price=ai_sl,
-                confidence=int(ai_result.get("confidence") or 0),
-            )
+            if context is not None and adapter is not None:
+                res = execute_open_with_adapter(
+                    db,
+                    context=context,
+                    adapter=adapter,
+                    strategy=strategy,
+                    symbol=symbol,
+                    side=action,
+                    current_price=current_price,
+                    equity=equity,
+                    live_positions=all_positions,
+                    log=log,
+                    ai_tp_price=ai_tp,
+                    ai_sl_price=ai_sl,
+                    confidence=int(ai_result.get("confidence") or 0),
+                    signal_candle_ts=signal_candle_ts,
+                )
+            else:
+                _execute_open(
+                    db, strategy, symbol, action, current_price, equity, all_positions, log,
+                    ai_tp_price=ai_tp, ai_sl_price=ai_sl,
+                    confidence=int(ai_result.get("confidence") or 0),
+                )
+                res = SymbolExecutionResult(
+                    symbol=symbol,
+                    status=ExecutionStatus.SUCCESS if log.order_placed else ExecutionStatus.RISK_REJECTED,
+                    action=action,
+                    order_id=log.order_id or "",
+                    error_message=log.error_message or "",
+                )
         elif action in ("close_long", "close_short"):
             close_side = "long" if action == "close_long" else "short"
-            _execute_close(db, strategy, symbol, close_side, all_positions, log)
+            if context is not None and adapter is not None:
+                res = execute_close_with_adapter(
+                    db,
+                    context=context,
+                    adapter=adapter,
+                    strategy=strategy,
+                    symbol=symbol,
+                    side=close_side,
+                    live_positions=all_positions,
+                    log=log,
+                )
+            else:
+                _execute_close(db, strategy, symbol, close_side, all_positions, log)
+                res = SymbolExecutionResult(
+                    symbol=symbol,
+                    status=ExecutionStatus.SUCCESS if log.order_placed else ExecutionStatus.HOLD,
+                    action=action,
+                    order_id=log.order_id or "",
+                )
     except Exception as e:
-        log.error_message = f"交易执行失败: {str(e)}"
-        logger.error(f"Trade execution error: {e}", exc_info=True)
+        err_text = f"交易执行失败: {redact_sensitive(e)}"
+        log.error_message = err_text
+        log.execution_status = ExecutionStatus.ORDER_FAILED.value
+        logger.error("Trade execution error: %s", err_text, exc_info=True)
+        res = SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.ORDER_FAILED, action=action, error_message=err_text)
 
     db.add(log)
     db.commit()
+    return res
 
 
 def _execute_open(db, strategy: Strategy, symbol: str, side: str,
@@ -763,10 +1076,28 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
         log.error_message = f"价格或权益数据无效: price={current_price}, equity={equity}"
         return
 
+    # Mandatory live authorization & emergency stop guard even on legacy path (v2.1.1)
+    from app.execution.context import check_live_open_authorization
+    from app.risk.emergency_service import is_emergency_stopped
+    legacy_ex = (getattr(strategy, "exchange", None) or "okx").strip().lower()
+    legacy_env = (getattr(strategy, "execution_environment", None) or "demo").strip().lower()
+    live_auth = check_live_open_authorization(strategy, environment=legacy_env)
+    if not live_auth.authorized:
+        log.error_message = live_auth.reason
+        log.risk_result = "LIVE_NOT_AUTHORIZED"
+        log.execution_status = ExecutionStatus.RISK_REJECTED.value
+        return
+    stopped, stop_reason = is_emergency_stopped(db, exchange=legacy_ex, environment=legacy_env)
+    if stopped:
+        log.error_message = stop_reason
+        log.risk_result = "EMERGENCY_STOPPED"
+        log.execution_status = ExecutionStatus.RISK_REJECTED.value
+        return
+
     # 1. Validate TP/SL BEFORE any risk/order action so RR ratio and direction are verified upfront.
     try:
-        tp_price = round(float(ai_tp_price), 4)
-        sl_price = round(float(ai_sl_price), 4)
+        tp_price = float(ai_tp_price)
+        sl_price = float(ai_sl_price)
     except (TypeError, ValueError):
         log.error_message = "AI未返回有效止盈止损价格，本次不开仓"
         return
@@ -1046,15 +1377,33 @@ def _execute_close(db, strategy: Strategy, symbol: str, side: str,
 
 
 def sync_positions():
-    """Sync positions from OKX to local database."""
+    """Sync positions from OKX to local database with explicit account scope."""
     from app.exchange import fetch_position_tpsl
     from app.runtime_status import record
     db = SessionLocal()
     try:
+        # Fetch from exchange BEFORE touching DB so failed fetch never mutates or queries DB
         exchange_positions = fetch_positions()
 
-        # Clear old positions
-        db.query(Position).delete()
+        env = "demo"
+        account_id = "LEGACY"
+        try:
+            cfg = db.query(SystemConfig).first()
+            if isinstance(cfg, SystemConfig):
+                env = "demo" if bool(cfg.okx_simulated) else "live"
+                ctx, _ = build_execution_context(cfg, exchange="okx", environment=env)
+                account_id = ctx.account_id
+        except Exception:
+            env, account_id = "demo", "LEGACY"
+
+        # Clear old positions for this scope (and legacy rows)
+        if account_id == "LEGACY":
+            db.query(Position).delete()
+        else:
+            db.query(Position).filter(
+                ((Position.exchange == "okx") & (Position.environment == env) & (Position.account_id == account_id))
+                | (Position.account_id == "LEGACY")
+            ).delete(synchronize_session=False)
 
         for p in exchange_positions:
             raw_symbol = p.get("symbol", "")
@@ -1077,9 +1426,12 @@ def sync_positions():
                 margin=_to_float(p.get("initialMargin"), 0.0),
                 tp_price=tp_price,
                 sl_price=sl_price,
+                exchange="okx",
+                environment=env,
+                account_id=account_id,
             )
 
-            # Try to find strategy_id from recent open trades (plain string comparison)
+            # Try to find strategy_id from recent open trades in the same scope
             matched_trade = db.query(Trade).filter(
                 Trade.action == "open",
                 Trade.symbol == symbol,
@@ -1103,15 +1455,24 @@ def sync_positions():
 
 
 def record_equity_snapshot():
-    """Record equity for chart."""
+    """Record equity for chart with explicit account scope."""
     db = SessionLocal()
     try:
+        cfg = db.query(SystemConfig).first()
+        env = "demo" if (cfg is None or bool(cfg.okx_simulated)) else "live"
+        ctx, _ = build_execution_context(cfg, exchange="okx", environment=env)
         balance = fetch_balance()
         if not balance:
             return
         equity, available = _extract_usdt_balance(balance)
         if equity > 0:
-            snap = EquitySnapshot(total_equity=equity, available_balance=available)
+            snap = EquitySnapshot(
+                total_equity=equity,
+                available_balance=available,
+                exchange="okx",
+                environment=env,
+                account_id=ctx.account_id,
+            )
             db.add(snap)
             db.commit()
     except Exception as e:
