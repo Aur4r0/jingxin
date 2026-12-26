@@ -210,6 +210,29 @@ class BybitAdapter(ExchangeAdapter):
         except Exception as exc:
             raise classify_ccxt_error(exc, operation="close_position") from None
 
+    def _build_bybit_protection_params(
+        self,
+        *,
+        side: str,
+        leg: str,
+        trigger_price: Decimal,
+        client_order_id: str = "",
+    ) -> dict[str, Any]:
+        # Bybit linear conditional reduce-only stop order params with verifiable orderLinkId (v2.1.2-rc5)
+        is_long = str(side or "").strip().lower() == "long"
+        is_tp = leg == "tp"
+        # triggerDirection: 1 = rises to triggerPrice, 2 = falls to triggerPrice
+        trigger_dir = 1 if (is_long and is_tp) or ((not is_long) and (not is_tp)) else 2
+        params: dict[str, Any] = {
+            "reduceOnly": True,
+            "triggerPrice": decimal_str(trigger_price),
+            "triggerDirection": trigger_dir,
+            "stopOrderType": "TakeProfit" if is_tp else "StopLoss",
+        }
+        if client_order_id:
+            params["orderLinkId"] = client_order_id[:36]
+        return params
+
     def place_tp_sl(
         self,
         symbol: str,
@@ -217,19 +240,47 @@ class BybitAdapter(ExchangeAdapter):
         size: Decimal,
         tp_price: Decimal,
         sl_price: Decimal,
+        *,
+        tp_client_order_id: str = "",
+        sl_client_order_id: str = "",
     ) -> dict[str, Any]:
         ccxt_sym = to_ccxt_swap_symbol(symbol)
-        res: dict[str, Any] = {"tp_order_id": "", "sl_order_id": "", "errors": []}
+        close_side = "sell" if side == "long" else "buy"
+        qty = float(size)
+        res: dict[str, Any] = {
+            "tp_order_id": "",
+            "sl_order_id": "",
+            "tp_unknown": False,
+            "sl_unknown": False,
+            "errors": [],
+        }
+
+        # TP conditional reduce-only order
         try:
-            self._client.set_trading_stop(ccxt_sym, params={
-                "takeProfit": decimal_str(tp_price),
-                "stopLoss": decimal_str(sl_price),
-                "tpslMode": "Full",
-            })
-            res["tp_order_id"] = "bybit-tpsl"
-            res["sl_order_id"] = "bybit-tpsl"
+            tp_params = self._build_bybit_protection_params(
+                side=side, leg="tp", trigger_price=tp_price, client_order_id=tp_client_order_id
+            )
+            tp_ord = self._client.create_order(ccxt_sym, "market", close_side, qty, params=tp_params)
+            res["tp_order_id"] = str((tp_ord or {}).get("id") or "")
         except Exception as exc:
-            res["errors"].append(f"Bybit TPSL: {redact_sensitive(exc)}")
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                res["tp_unknown"] = True
+            res["errors"].append(f"Bybit TP: {redact_sensitive(exc)}")
+
+        # SL conditional reduce-only order
+        try:
+            sl_params = self._build_bybit_protection_params(
+                side=side, leg="sl", trigger_price=sl_price, client_order_id=sl_client_order_id
+            )
+            sl_ord = self._client.create_order(ccxt_sym, "market", close_side, qty, params=sl_params)
+            res["sl_order_id"] = str((sl_ord or {}).get("id") or "")
+        except Exception as exc:
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                res["sl_unknown"] = True
+            res["errors"].append(f"Bybit SL: {redact_sensitive(exc)}")
+
         return res
 
     def place_single_protection(
@@ -243,18 +294,21 @@ class BybitAdapter(ExchangeAdapter):
         client_order_id: str = "",
     ) -> dict[str, Any]:
         ccxt_sym = to_ccxt_swap_symbol(symbol)
+        close_side = "sell" if side == "long" else "buy"
         leg_norm = str(leg or "").strip().lower()
         if leg_norm not in ("tp", "sl"):
             raise ValueError(f"无效保护单类型: {leg!r}")
-        params: dict[str, Any] = {"tpslMode": "Partial", "tpSize": decimal_str(size)} if leg_norm == "tp" else {"tpslMode": "Partial", "slSize": decimal_str(size)}
-        if leg_norm == "tp":
-            params["takeProfit"] = decimal_str(trigger_price)
-        else:
-            params["stopLoss"] = decimal_str(trigger_price)
+        params = self._build_bybit_protection_params(
+            side=side, leg=leg_norm, trigger_price=trigger_price, client_order_id=client_order_id
+        )
         try:
-            self._client.set_trading_stop(ccxt_sym, params=params)
-            oid = client_order_id or f"bybit-{leg_norm}"
-            return {"order_id": oid, "status": "active", "error": ""}
+            ord_res = self._client.create_order(ccxt_sym, "market", close_side, float(size), params=params)
+            oid = str((ord_res or {}).get("id") or "")
+            return {
+                "order_id": oid,
+                "status": "active" if oid else "failed",
+                "error": "" if oid else "Bybit 未返回保护单 ID",
+            }
         except Exception as exc:
             classified = classify_ccxt_error(exc, operation="place_order")
             if isinstance(classified, OrderUnknownError):
@@ -265,6 +319,7 @@ class BybitAdapter(ExchangeAdapter):
         close_side = "sell" if side == "long" else "buy"
         orders = self.fetch_open_orders(symbol)
         items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
         for o in orders:
             ostatus = str(o.get("status") or "").strip().lower()
             if ostatus in ("closed", "canceled", "cancelled", "expired", "rejected"):
@@ -288,8 +343,13 @@ class BybitAdapter(ExchangeAdapter):
                 rem_qty = max(Decimal("0"), amt - filled)
             if rem_qty <= 0:
                 continue
+            oid = str(o.get("id") or "")
+            if oid:
+                if (leg, oid) in seen:
+                    continue
+                seen.add((leg, oid))
             items.append({
-                "order_id": str(o.get("id") or ""),
+                "order_id": oid,
                 "client_order_id": str(o.get("clientOrderId") or info.get("orderLinkId") or ""),
                 "leg": leg,
                 "quantity": rem_qty,

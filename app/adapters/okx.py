@@ -291,7 +291,13 @@ class OKXAdapter(ExchangeAdapter):
         qty = float(size)
         tp_str = decimal_str(tp_price)
         sl_str = decimal_str(sl_price)
-        result = {"tp_order_id": "", "sl_order_id": "", "errors": []}
+        result: dict[str, Any] = {
+            "tp_order_id": "",
+            "sl_order_id": "",
+            "tp_unknown": False,
+            "sl_unknown": False,
+            "errors": [],
+        }
 
         # TP
         tp_params = {
@@ -315,8 +321,14 @@ class OKXAdapter(ExchangeAdapter):
                     tp_ord = self._client.create_order(target, "market", close_side, qty, params=fb_tp)
                     result["tp_order_id"] = str((tp_ord or {}).get("id") or "")
                 except Exception as exc2:
+                    classified2 = classify_ccxt_error(exc2, operation="place_order")
+                    if isinstance(classified2, OrderUnknownError):
+                        result["tp_unknown"] = True
                     result["errors"].append(f"TP: {redact_sensitive(exc2)}")
             else:
+                classified = classify_ccxt_error(exc, operation="place_order")
+                if isinstance(classified, OrderUnknownError):
+                    result["tp_unknown"] = True
                 result["errors"].append(f"TP: {redact_sensitive(exc)}")
 
         # SL
@@ -341,8 +353,14 @@ class OKXAdapter(ExchangeAdapter):
                     sl_ord = self._client.create_order(target, "market", close_side, qty, params=fb_sl)
                     result["sl_order_id"] = str((sl_ord or {}).get("id") or "")
                 except Exception as exc2:
+                    classified2 = classify_ccxt_error(exc2, operation="place_order")
+                    if isinstance(classified2, OrderUnknownError):
+                        result["sl_unknown"] = True
                     result["errors"].append(f"SL: {redact_sensitive(exc2)}")
             else:
+                classified = classify_ccxt_error(exc, operation="place_order")
+                if isinstance(classified, OrderUnknownError):
+                    result["sl_unknown"] = True
                 result["errors"].append(f"SL: {redact_sensitive(exc)}")
 
         return result

@@ -221,7 +221,13 @@ class BinanceAdapter(ExchangeAdapter):
         ccxt_sym = to_ccxt_swap_symbol(symbol)
         close_side = "sell" if side == "long" else "buy"
         qty = float(size)
-        res: dict[str, Any] = {"tp_order_id": "", "sl_order_id": "", "errors": []}
+        res: dict[str, Any] = {
+            "tp_order_id": "",
+            "sl_order_id": "",
+            "tp_unknown": False,
+            "sl_unknown": False,
+            "errors": [],
+        }
         try:
             tp_p: dict[str, Any] = {"stopPrice": decimal_str(tp_price), "reduceOnly": True}
             if tp_client_order_id:
@@ -229,6 +235,9 @@ class BinanceAdapter(ExchangeAdapter):
             tp_ord = self._client.create_order(ccxt_sym, "TAKE_PROFIT_MARKET", close_side, qty, params=tp_p)
             res["tp_order_id"] = str((tp_ord or {}).get("id") or "")
         except Exception as exc:
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                res["tp_unknown"] = True
             res["errors"].append(f"TP: {redact_sensitive(exc)}")
         try:
             sl_p: dict[str, Any] = {"stopPrice": decimal_str(sl_price), "reduceOnly": True}
@@ -237,6 +246,9 @@ class BinanceAdapter(ExchangeAdapter):
             sl_ord = self._client.create_order(ccxt_sym, "STOP_MARKET", close_side, qty, params=sl_p)
             res["sl_order_id"] = str((sl_ord or {}).get("id") or "")
         except Exception as exc:
+            classified = classify_ccxt_error(exc, operation="place_order")
+            if isinstance(classified, OrderUnknownError):
+                res["sl_unknown"] = True
             res["errors"].append(f"SL: {redact_sensitive(exc)}")
         return res
 
@@ -273,6 +285,7 @@ class BinanceAdapter(ExchangeAdapter):
         close_side = "sell" if side == "long" else "buy"
         orders = self.fetch_open_orders(symbol)
         items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
         for o in orders:
             ostatus = str(o.get("status") or "").strip().lower()
             if ostatus in ("closed", "canceled", "cancelled", "expired", "rejected"):
@@ -295,8 +308,13 @@ class BinanceAdapter(ExchangeAdapter):
                 rem_qty = max(Decimal("0"), amt - filled)
             if rem_qty <= 0:
                 continue
+            oid = str(o.get("id") or "")
+            if oid:
+                if (leg, oid) in seen:
+                    continue
+                seen.add((leg, oid))
             items.append({
-                "order_id": str(o.get("id") or ""),
+                "order_id": oid,
                 "client_order_id": str(o.get("clientOrderId") or (o.get("info") or {}).get("clientOrderId") or ""),
                 "leg": leg,
                 "quantity": rem_qty,
