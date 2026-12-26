@@ -17,7 +17,7 @@ from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "2.1.2"
+SCHEMA_VERSION = "2.1.3"
 
 _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "system_config": [
@@ -42,6 +42,7 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("emergency_stop_reason", "TEXT DEFAULT ''"),
         ("emergency_stop_scope", "TEXT DEFAULT '{}'"),
         ("emergency_stop_at", "DATETIME"),
+        ("config_revision", "INTEGER NOT NULL DEFAULT 1"),
     ],
     "strategies": [
         ("scan_enabled", "INTEGER DEFAULT 0"),
@@ -103,11 +104,17 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("exchange", "VARCHAR(20) DEFAULT 'LEGACY'"),
         ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
         ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
+        ("sync_batch_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("sync_generation", "INTEGER NOT NULL DEFAULT 0"),
+        ("unrealized_pnl_explicit", "INTEGER NOT NULL DEFAULT 0"),
+        ("synced_at", "DATETIME"),
     ],
     "equity_snapshots": [
         ("exchange", "VARCHAR(20) DEFAULT 'LEGACY'"),
         ("environment", "VARCHAR(10) DEFAULT 'LEGACY'"),
         ("account_id", "VARCHAR(80) DEFAULT 'LEGACY'"),
+        ("sync_batch_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("config_revision", "INTEGER NOT NULL DEFAULT 0"),
     ],
     "execution_intents": [
         ("tp_protected_quantity", "VARCHAR(80) DEFAULT '0'"),
@@ -148,6 +155,9 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_ledger_sync_scope ON ledger_sync_states (exchange, environment, account_id)",
     "CREATE INDEX IF NOT EXISTS ix_protection_orders_intent ON protection_orders (intent_id, leg, status)",
     "CREATE INDEX IF NOT EXISTS ix_protection_orders_scope ON protection_orders (exchange, environment, account_id, symbol, side)",
+    "CREATE INDEX IF NOT EXISTS ix_positions_scope_batch ON positions (exchange, environment, account_id, sync_batch_id)",
+    "CREATE INDEX IF NOT EXISTS ix_pos_sync_scopes_scope ON position_sync_scopes (exchange, environment, account_id)",
+    "CREATE INDEX IF NOT EXISTS ix_pos_sync_batches_scope_gen ON position_sync_batches (exchange, environment, account_id, generation)",
 )
 
 
@@ -220,6 +230,55 @@ def run_sqlite_migrations(db_path: str | Path) -> dict[str, object]:
                 error_message TEXT NOT NULL DEFAULT '',
                 created_at DATETIME,
                 updated_at DATETIME
+            )
+            """
+        )
+
+        # Ensure v2.1.3 persistent position sync provenance tables exist
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS position_sync_scopes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                exchange VARCHAR(20) NOT NULL,
+                environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL,
+                current_generation INTEGER NOT NULL DEFAULT 0,
+                last_ok_batch_id VARCHAR(64) NOT NULL DEFAULT '',
+                last_ok_generation INTEGER NOT NULL DEFAULT 0,
+                last_ok_at DATETIME,
+                last_ok_expected_count INTEGER,
+                last_ok_keys_hash VARCHAR(64) NOT NULL DEFAULT '',
+                last_ok_config_revision INTEGER NOT NULL DEFAULT 0,
+                last_attempt_batch_id VARCHAR(64) NOT NULL DEFAULT '',
+                last_attempt_status VARCHAR(30) NOT NULL DEFAULT 'NEVER_SYNCED',
+                last_attempt_at DATETIME,
+                last_error_message TEXT NOT NULL DEFAULT '',
+                updated_at DATETIME,
+                CONSTRAINT uq_position_sync_scope UNIQUE (exchange, environment, account_id)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS position_sync_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id VARCHAR(64) NOT NULL UNIQUE,
+                exchange VARCHAR(20) NOT NULL,
+                environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL,
+                source_exchange VARCHAR(20) NOT NULL,
+                source_environment VARCHAR(10) NOT NULL,
+                source_account_id VARCHAR(80) NOT NULL,
+                config_revision INTEGER NOT NULL DEFAULT 0,
+                generation INTEGER NOT NULL,
+                status VARCHAR(30) NOT NULL,
+                expected_count INTEGER,
+                expected_keys_hash VARCHAR(64) NOT NULL DEFAULT '',
+                started_at DATETIME,
+                completed_at DATETIME,
+                writer_pid INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT NOT NULL DEFAULT '',
+                CONSTRAINT uq_position_sync_batch_scope_gen UNIQUE (exchange, environment, account_id, generation)
             )
             """
         )

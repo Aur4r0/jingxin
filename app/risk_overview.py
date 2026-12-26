@@ -108,7 +108,7 @@ def build_risk_overview(
             Position.account_id == acct,
         )
     raw_positions = pos_q.all()
-    pnl_trust = evaluate_positions_pnl_trust(raw_positions, scope=None if aggregate else scope)
+    pnl_trust = evaluate_positions_pnl_trust(raw_positions, db=db, scope=None if aggregate else scope)
     # Filter both scoped and aggregate display metrics strictly by source trustworthiness
     positions = [
         p for p in raw_positions
@@ -273,14 +273,16 @@ def build_risk_overview(
         db, exchange=ex, environment=env, account_id=acct
     )
 
-    # Recent risk alerts
-    recent_alerts = (
-        db.query(StrategyLog)
-        .filter(StrategyLog.error_message != "")
-        .order_by(StrategyLog.created_at.desc())
-        .limit(15)
-        .all()
-    )
+    # Recent risk alerts (scoped in single-scope mode; expose global count separately)
+    alerts_q = db.query(StrategyLog).filter(StrategyLog.error_message != "")
+    global_recent_alerts_count = alerts_q.count()
+    if not aggregate:
+        alerts_q = alerts_q.filter(
+            StrategyLog.exchange == ex,
+            StrategyLog.environment == env,
+            StrategyLog.account_id == acct,
+        )
+    recent_alerts = alerts_q.order_by(StrategyLog.created_at.desc()).limit(15).all()
     strat_names = {s.id: s.name for s in strategies}
     alerts_out = [
         {
@@ -295,13 +297,44 @@ def build_risk_overview(
         for lg in recent_alerts
     ]
 
-    # Last reconciliation event
-    last_reconcile = (
-        db.query(RiskEvent)
-        .filter(RiskEvent.event_type == "reconciliation")
-        .order_by(RiskEvent.created_at.desc())
-        .first()
-    )
+    # Last reconciliation event (prefer current scope; fallback to global ALL)
+    last_reconcile = None
+    last_reconcile_scope = "none"
+    if not aggregate:
+        last_reconcile = (
+            db.query(RiskEvent)
+            .filter(
+                RiskEvent.event_type == "reconciliation",
+                RiskEvent.exchange == ex,
+                RiskEvent.environment == env,
+                RiskEvent.account_id == acct,
+            )
+            .order_by(RiskEvent.created_at.desc())
+            .first()
+        )
+        if last_reconcile is not None:
+            last_reconcile_scope = "scoped"
+        else:
+            last_reconcile = (
+                db.query(RiskEvent)
+                .filter(
+                    RiskEvent.event_type == "reconciliation",
+                    RiskEvent.account_id == "ALL",
+                )
+                .order_by(RiskEvent.created_at.desc())
+                .first()
+            )
+            if last_reconcile is not None:
+                last_reconcile_scope = "global"
+    else:
+        last_reconcile = (
+            db.query(RiskEvent)
+            .filter(RiskEvent.event_type == "reconciliation")
+            .order_by(RiskEvent.created_at.desc())
+            .first()
+        )
+        if last_reconcile is not None:
+            last_reconcile_scope = "global" if last_reconcile.account_id == "ALL" else "scoped"
 
     # Explicit overall risk health status (never fakes unknown as 0/normal)
     if emergency_stopped:
@@ -424,8 +457,10 @@ def build_risk_overview(
         "last_reconciliation": {
             "time": to_beijing_str(last_reconcile.created_at) if last_reconcile else "—",
             "message": last_reconcile.message if last_reconcile else "尚无对账记录",
+            "scope": last_reconcile_scope,
         },
         "concentration": concentration,
         "strategy_guards": strategy_guards,
         "recent_alerts": alerts_out,
+        "global_recent_alerts_count": global_recent_alerts_count,
     }

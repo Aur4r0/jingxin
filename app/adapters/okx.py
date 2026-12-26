@@ -520,6 +520,36 @@ class OKXAdapter(ExchangeAdapter):
                 raise classify_ccxt_error(exc, operation="cancel_open_orders") from None
         return canceled
 
+    def fetch_pending_tpsl_map(self) -> dict[tuple[str, str], tuple[float | None, float | None]]:
+        """Batch-fetch pending SWAP conditional TP/SL prices using this adapter's bound client."""
+        result: dict[tuple[str, str], tuple[float | None, float | None]] = {}
+        try:
+            resp = self._client.privateGetTradePendingAlgoOrders({
+                "instType": "SWAP",
+                "ordType": "conditional",
+            })
+        except Exception as exc:
+            logger.debug("OKX fetch_pending_tpsl_map error: %s", redact_sensitive(exc))
+            return result
+        for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
+            state = str(order.get("state") or "").strip().lower()
+            if state and state not in ("live", "effective", "partially_effective"):
+                continue
+            inst_id = to_canonical_swap_symbol(str(order.get("instId") or ""))
+            if not inst_id:
+                continue
+            pos_side = str(order.get("posSide") or "").strip().lower()
+            sides = ("long", "short") if pos_side in ("", "net") else (pos_side,)
+            tp_val = float(order["tpTriggerPx"]) if order.get("tpTriggerPx") else None
+            sl_val = float(order["slTriggerPx"]) if order.get("slTriggerPx") else None
+            for s in sides:
+                cur_tp, cur_sl = result.get((inst_id, s), (None, None))
+                result[(inst_id, s)] = (
+                    tp_val if tp_val is not None else cur_tp,
+                    sl_val if sl_val is not None else cur_sl,
+                )
+        return result
+
     def fetch_position_tpsl(self, symbol: str, side: str) -> tuple[float | None, float | None]:
         target = to_canonical_swap_symbol(symbol)
         try:

@@ -234,8 +234,28 @@ def logs_page(
 
 
 @router.get("/positions")
-def positions_page(request: Request, db: Session = Depends(get_db)):
-    positions = db.query(Position).all()
+def positions_page(
+    request: Request,
+    exchange: str | None = None,
+    environment: str | None = None,
+    account_id: str | None = None,
+    include_legacy: bool | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.execution.context import normalize_environment, normalize_exchange
+
+    q = db.query(Position)
+    scoped = any(v is not None and str(v).strip() for v in (exchange, environment, account_id))
+    if exchange:
+        q = q.filter(Position.exchange == normalize_exchange(exchange))
+    if environment:
+        q = q.filter(Position.environment == normalize_environment(environment))
+    if account_id:
+        q = q.filter(Position.account_id == account_id.strip())
+    allow_legacy = (not scoped) if include_legacy is None else bool(include_legacy)
+    if not allow_legacy:
+        q = q.filter(Position.account_id != "LEGACY")
+    positions = q.all()
     strategy_names = _strategy_name_map(db)
 
     cfg = db.query(SystemConfig.okx_simulated).first()
@@ -451,7 +471,7 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
 
     latest = snapshots[-1] if snapshots else None
     from app.runtime_status import evaluate_positions_pnl_trust, snapshot
-    pnl_trust = evaluate_positions_pnl_trust(positions)
+    pnl_trust = evaluate_positions_pnl_trust(positions, db=db)
     position_pnl_trust = {p.id: pnl_trust["per_position"][id(p)] for p in positions}
     return templates.TemplateResponse(request, "overview.html", {
         "active_page": "overview", "latest": latest,

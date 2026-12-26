@@ -7,20 +7,88 @@ from app.runtime_status import snapshot
 from app.exchange_errors import explain
 
 class ReliabilityTests(unittest.TestCase):
+    def _make_scoped_db(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from app.config import encrypt_value
+        from app.execution.context import build_execution_context
+        from app.models import Base, Position, SystemConfig
+
+        eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(eng)
+        Session = sessionmaker(bind=eng)
+        db = Session()
+        cfg = SystemConfig(
+            id=1,
+            okx_simulated=True,
+            okx_sim_api_key_enc=encrypt_value("rel-sim-k"),
+            okx_sim_secret_key_enc=encrypt_value("rel-sim-s"),
+            okx_sim_passphrase_enc=encrypt_value("rel-sim-p"),
+        )
+        db.add(cfg)
+        db.commit()
+        ctx, _ = build_execution_context(cfg, exchange="okx", environment="demo")
+        db.add(Position(
+            exchange="okx", environment="demo", account_id=ctx.account_id,
+            symbol="BTC-USDT-SWAP", side="long", size=1.0, avg_price=90000.0,
+        ))
+        db.commit()
+        db.close()
+        return eng, Session
+
     def test_failed_fetch_does_not_clear_positions(self):
-        db=MagicMock()
-        with patch('app.engine.SessionLocal',return_value=db), patch('app.engine.fetch_positions',side_effect=RuntimeError('网络连接失败')):
-            self.assertFalse(sync_positions())
-        db.query.assert_not_called()
-        db.rollback.assert_called_once()
-        self.assertFalse(snapshot()['positions']['ok'])
+        from app.adapters.factory import (
+            clear_adapter_factory_overrides,
+            invalidate_adapter_cache,
+            register_adapter_factory_override,
+        )
+        from app.models import Position
+
+        eng, Session = self._make_scoped_db()
+        fake = MagicMock()
+        fake.fetch_positions.side_effect = RuntimeError("网络连接失败")
+        register_adapter_factory_override("okx", lambda ctx, creds, pub: fake)
+        try:
+            with patch("app.engine.SessionLocal", Session):
+                self.assertFalse(sync_positions())
+            check_db = Session()
+            try:
+                self.assertEqual(check_db.query(Position).count(), 1)
+            finally:
+                check_db.close()
+            self.assertFalse(snapshot()["positions"]["ok"])
+        finally:
+            clear_adapter_factory_overrides()
+            invalidate_adapter_cache()
+            eng.dispose()
+
     def test_empty_success_clears_positions(self):
-        db=MagicMock()
-        with patch('app.engine.SessionLocal',return_value=db),patch('app.engine.fetch_positions',return_value=[]):
-            self.assertTrue(sync_positions())
-        db.query.return_value.delete.assert_called_once()
-        db.commit.assert_called_once()
-        self.assertTrue(snapshot()['positions']['ok'])
+        from app.adapters.factory import (
+            clear_adapter_factory_overrides,
+            invalidate_adapter_cache,
+            register_adapter_factory_override,
+        )
+        from app.models import Position
+
+        eng, Session = self._make_scoped_db()
+        fake = MagicMock()
+        fake.fetch_positions.return_value = []
+        fake.fetch_pending_tpsl_map.return_value = {}
+        register_adapter_factory_override("okx", lambda ctx, creds, pub: fake)
+        try:
+            with patch("app.engine.SessionLocal", Session):
+                self.assertTrue(sync_positions())
+            check_db = Session()
+            try:
+                self.assertEqual(check_db.query(Position).count(), 0)
+            finally:
+                check_db.close()
+            self.assertTrue(snapshot()["positions"]["ok"])
+        finally:
+            clear_adapter_factory_overrides()
+            invalidate_adapter_cache()
+            eng.dispose()
     def test_password_hash(self):
         encoded=hash_password('test-password-123')
         self.assertTrue(verify_password('test-password-123',encoded))

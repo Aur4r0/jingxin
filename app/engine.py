@@ -2,13 +2,18 @@
 
 import json
 import logging
+import math
+import os
+import uuid
 from datetime import datetime
+from threading import Lock
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.models import (
-    SessionLocal, Strategy, StrategyLog, Trade, Position, EquitySnapshot, ExecutionFill, SystemConfig, RiskEvent
+    SessionLocal, Strategy, StrategyLog, Trade, Position, EquitySnapshot, ExecutionFill,
+    ExecutionIntent, PositionSyncScope, PositionSyncBatch, SystemConfig, RiskEvent,
 )
 from app.exchange import (
     fetch_ohlcv, fetch_ticker, fetch_balance, fetch_positions,
@@ -19,6 +24,7 @@ from app.adapters.factory import get_adapter
 from app.exceptions import ConfigurationError, redact_sensitive
 from app.execution.context import (
     build_execution_context,
+    normalize_environment,
     normalize_exchange,
     resolve_strategy_environment,
 )
@@ -271,11 +277,13 @@ def reconcile_unfinished_intents_job() -> list[dict]:
     from app.runtime_status import record
 
     db = SessionLocal()
+    touched_scopes: set[tuple[str, str, str]] = set()
     try:
         cfg = db.query(SystemConfig).first()
 
         def _resolve_adapter(exchange: str, environment: str, account_id: str):
             ctx, creds = build_execution_context(cfg, exchange=exchange, environment=environment)
+            touched_scopes.add((ctx.exchange, ctx.environment, account_id or ctx.account_id))
             if account_id and ctx.account_id != account_id:
                 raise ConfigurationError(
                     f"账户凭据与未完成意图不匹配 ({exchange}/{environment})，拒绝盲目对账"
@@ -286,9 +294,39 @@ def reconcile_unfinished_intents_job() -> list[dict]:
         reports = order_service.recover_unfinished_intents(db, _resolve_adapter)
         failed = [r for r in reports if r.get("error")]
         if failed:
-            record("reconciliation", False, f"未完成订单对账存在 {len(failed)} 项异常，已阻断相关账户开仓")
+            msg = f"未完成订单对账存在 {len(failed)} 项异常，已阻断相关账户开仓"
+            record("reconciliation", False, msg)
+            severity = "warning"
         else:
-            record("reconciliation", True, f"未完成订单对账正常（处理 {len(reports)} 笔）")
+            msg = f"未完成订单对账正常（处理 {len(reports)} 笔）"
+            record("reconciliation", True, msg)
+            severity = "info"
+
+        try:
+            if touched_scopes:
+                for ex, env, acct in sorted(touched_scopes):
+                    db.add(RiskEvent(
+                        exchange=ex,
+                        environment=env,
+                        account_id=acct,
+                        event_type="reconciliation",
+                        severity=severity,
+                        message=msg,
+                    ))
+            else:
+                db.add(RiskEvent(
+                    exchange="ALL",
+                    environment="ALL",
+                    account_id="ALL",
+                    event_type="reconciliation",
+                    severity=severity,
+                    message=msg,
+                ))
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.debug("记录对账 RiskEvent 失败（不影响对账结果）", exc_info=True)
+
         return reports
     except Exception as exc:
         logger.warning("Unfinished intent reconciliation warning: %s", redact_sensitive(exc))
@@ -1376,154 +1414,545 @@ def _execute_close(db, strategy: Strategy, symbol: str, side: str,
     logger.info(f"Submitted close {side} {symbol} qty={amount}; awaiting fills")
 
 
-def sync_positions():
-    """Sync positions from OKX to local database with explicit account scope."""
-    import uuid
-    from app.exchange import (
-        clear_last_fetched_positions_scope,
-        consume_last_fetched_positions_scope,
-        fetch_position_tpsl,
-    )
-    from app.runtime_status import (
-        has_explicit_finite_number,
-        invalidate_position_sync_provenance,
-        record,
-        record_position_sync_provenance,
-    )
-    db = SessionLocal()
-    resolved_scope = None
-    fetched_scope = None
+_position_sync_locks: dict[tuple[str, str, str], Lock] = {}
+_position_sync_locks_guard = Lock()
+
+
+def _get_position_sync_lock(scope: tuple[str, str, str]) -> Lock:
+    with _position_sync_locks_guard:
+        lock = _position_sync_locks.get(scope)
+        if lock is None:
+            lock = Lock()
+            _position_sync_locks[scope] = lock
+        return lock
+
+
+def _begin_sqlite_immediate(db) -> None:
+    """Acquire SQLite RESERVED write lock via BEGIN IMMEDIATE on a fresh session."""
     try:
-        # Fetch from exchange BEFORE touching DB so failed fetch never mutates or queries DB
-        clear_last_fetched_positions_scope()
-        exchange_positions = fetch_positions()
-        fetched_scope = consume_last_fetched_positions_scope()
+        conn = db.connection()
+        if conn.dialect.name != "sqlite":
+            return
+        raw = getattr(conn.connection, "dbapi_connection", None)
+        if raw is not None and getattr(raw, "in_transaction", False):
+            conn.exec_driver_sql("ROLLBACK")
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    except Exception:
+        # Fallback for mock/non-SQLite sessions
+        pass
 
-        env = "demo"
-        account_id = "LEGACY"
-        try:
-            cfg = db.query(SystemConfig).first()
-            if isinstance(cfg, SystemConfig):
-                env = "demo" if bool(cfg.okx_simulated) else "live"
-                ctx, _ = build_execution_context(cfg, exchange="okx", environment=env)
-                account_id = ctx.account_id
-        except Exception:
-            env, account_id = "demo", "LEGACY"
-        resolved_scope = ("okx", env, account_id)
 
-        # Clear old positions for this scope (and legacy rows)
-        if account_id == "LEGACY":
-            db.query(Position).delete()
-        else:
-            db.query(Position).filter(
-                ((Position.exchange == "okx") & (Position.environment == env) & (Position.account_id == account_id))
-                | (Position.account_id == "LEGACY")
-            ).delete(synchronize_session=False)
-
-        synced_rows = []
-        for p in exchange_positions:
-            raw_symbol = p.get("symbol", "")
-            symbol = _normalize_symbol(raw_symbol) or raw_symbol
-            side = _normalize_side(p.get("side", ""))
-            contracts = abs(_to_float(p.get("contracts"), 0.0))
-            if contracts <= 0:
-                continue
-
-            # Fetch current TP/SL directly from OKX for this position
-            tp_price, sl_price = fetch_position_tpsl(symbol, side)
-            pnl_explicit = has_explicit_finite_number(p.get("unrealizedPnl"))
-
-            pos = Position(
-                symbol=symbol,
-                side=side,
-                size=contracts,
-                avg_price=_to_float(p.get("entryPrice"), 0.0),
-                unrealized_pnl=_to_float(p.get("unrealizedPnl"), 0.0),
-                leverage=int(_to_float(p.get("leverage"), 1) or 1),
-                margin=_to_float(p.get("initialMargin"), 0.0),
-                tp_price=tp_price,
-                sl_price=sl_price,
-                exchange="okx",
-                environment=env,
-                account_id=account_id,
-            )
-
-            # Try to find strategy_id from recent open trades in the same scope
-            matched_trade = db.query(Trade).filter(
-                Trade.action == "open",
-                Trade.symbol == symbol,
-                Trade.side == side,
-            ).order_by(Trade.created_at.desc()).first()
-            if matched_trade:
-                pos.strategy_id = matched_trade.strategy_id
-
-            db.add(pos)
-            synced_rows.append((pos, pnl_explicit))
-
-        positions_meta = {}
-        if synced_rows:
-            db.flush()
-            for pos, pnl_explicit in synced_rows:
-                positions_meta[(pos.id, pos.symbol, pos.side)] = {
-                    "unrealized_pnl_explicit": pnl_explicit,
-                    "updated_at": pos.updated_at,
-                }
-
-        db.commit()
-        try:
-            record_position_sync_provenance(
-                resolved_scope,
-                ok=True,
-                batch_id=uuid.uuid4().hex,
-                positions_meta=positions_meta,
-                source_scope=fetched_scope,
-            )
-        except Exception:
-            logger.warning("记录持仓展示来源标记失败（不影响已提交同步结果）", exc_info=True)
-            try:
-                invalidate_position_sync_provenance(resolved_scope)
-            except Exception:
-                pass
-        record("positions", True)
+def _is_scope_config_drifted(
+    cur_cfg: SystemConfig | None,
+    *,
+    exchange: str,
+    target_env: str,
+    explicit_env: bool,
+    expected_account_id: str,
+) -> bool:
+    """Return True if target environment or target account_id drifted since sync started."""
+    if cur_cfg is None or not isinstance(cur_cfg, SystemConfig):
         return True
-    except Exception as e:
-        logger.error("持仓同步失败，保留原记录")
+    if not explicit_env:
+        cur_active_env = "demo" if bool(cur_cfg.okx_simulated) else "live"
+        if cur_active_env != target_env:
+            return True
+    try:
+        cur_ctx, cur_creds = build_execution_context(cur_cfg, exchange=exchange, environment=target_env)
+    except Exception:
+        return True
+    if not cur_creds.is_complete:
+        return True
+    if cur_ctx.account_id != expected_account_id:
+        return True
+    return False
+
+
+def _get_or_create_sync_scope(db, ex: str, env: str, acct: str) -> PositionSyncScope:
+    row = db.query(PositionSyncScope).filter(
+        PositionSyncScope.exchange == ex,
+        PositionSyncScope.environment == env,
+        PositionSyncScope.account_id == acct,
+    ).first()
+    if row is None:
+        row = PositionSyncScope(
+            exchange=ex,
+            environment=env,
+            account_id=acct,
+            current_generation=0,
+            last_ok_batch_id="",
+            last_ok_generation=0,
+            last_ok_keys_hash="",
+            last_ok_config_revision=0,
+            last_attempt_batch_id="",
+            last_attempt_status="NEVER_SYNCED",
+            last_error_message="",
+        )
+        db.add(row)
+        db.flush()
+    return row
+
+
+def _record_position_sync_non_ok_attempt(
+    *,
+    scope: tuple[str, str, str],
+    batch_id: str,
+    start_revision: int,
+    started_at: datetime,
+    status: str,
+    error_message: str,
+) -> None:
+    """Persist FAILED or ABORTED_CONFIG_CHANGED attempt without touching positions table."""
+    ex, env, acct = scope
+    now = utc_now_naive()
+    db = SessionLocal()
+    try:
+        _begin_sqlite_immediate(db)
+        scope_row = _get_or_create_sync_scope(db, ex, env, acct)
+        new_gen = int(scope_row.current_generation or 0) + 1
+        scope_row.current_generation = new_gen
+        scope_row.last_attempt_batch_id = batch_id
+        scope_row.last_attempt_status = status
+        scope_row.last_attempt_at = now
+        scope_row.last_error_message = error_message
+        scope_row.updated_at = now
+        db.add(PositionSyncBatch(
+            batch_id=batch_id,
+            exchange=ex,
+            environment=env,
+            account_id=acct,
+            source_exchange=ex,
+            source_environment=env,
+            source_account_id=acct,
+            config_revision=start_revision,
+            generation=new_gen,
+            status=status,
+            expected_count=None,
+            expected_keys_hash="",
+            started_at=started_at,
+            completed_at=now,
+            writer_pid=os.getpid(),
+            error_message=error_message,
+        ))
+        db.commit()
+    except Exception:
         db.rollback()
-        err_msg = str(e) if isinstance(e, RuntimeError) else "持仓保存失败，原记录已保留"
-        try:
-            record_position_sync_provenance(resolved_scope, ok=False, message=err_msg, exchange_fallback="okx")
-        except Exception:
-            logger.warning("记录持仓失败展示来源标记异常", exc_info=True)
-        record("positions", False, err_msg)
-        return False
+        logger.warning("持久化持仓同步异常批次失败", exc_info=True)
     finally:
         db.close()
 
 
-def record_equity_snapshot():
-    """Record equity for chart with explicit account scope."""
+def _prune_old_sync_batches(db, ex: str, env: str, acct: str, keep: int = 200) -> None:
+    """Keep at most `keep` most recent PositionSyncBatch rows per scope."""
+    cutoff_rows = (
+        db.query(PositionSyncBatch.id)
+        .filter(
+            PositionSyncBatch.exchange == ex,
+            PositionSyncBatch.environment == env,
+            PositionSyncBatch.account_id == acct,
+        )
+        .order_by(PositionSyncBatch.generation.desc())
+        .offset(keep)
+        .all()
+    )
+    if cutoff_rows:
+        ids = [r[0] for r in cutoff_rows]
+        db.query(PositionSyncBatch).filter(PositionSyncBatch.id.in_(ids)).delete(synchronize_session=False)
+
+
+def _has_explicit_equity(balance: dict) -> bool:
+    """Return True if raw balance payload explicitly includes a finite numeric USDT/totalEq value."""
+    from app.runtime_status import has_explicit_finite_number
+
+    if not isinstance(balance, dict) or not balance:
+        return False
+    candidates = [
+        (balance.get("total") or {}).get("USDT") if isinstance(balance.get("total"), dict) else None,
+        (balance.get("USDT") or {}).get("total") if isinstance(balance.get("USDT"), dict) else None,
+    ]
+    info = balance.get("info", {})
+    if isinstance(info, dict):
+        data = info.get("data", [])
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            d0 = data[0]
+            candidates.extend([d0.get("totalEq"), d0.get("adjEq")])
+            details = d0.get("details", [])
+            if isinstance(details, list):
+                for d in details:
+                    if isinstance(d, dict) and d.get("ccy") == "USDT":
+                        candidates.extend([d.get("eq"), d.get("eqUsd"), d.get("cashBal")])
+                        break
+    return any(has_explicit_finite_number(c) for c in candidates)
+
+
+def sync_positions(*, exchange: str = "okx", environment: str | None = None) -> bool:
+    """Sync positions from exchange to local DB using immutable ExecutionContext + atomic SQLite provenance."""
+    from app.runtime_status import (
+        compute_positions_keys_hash,
+        has_explicit_finite_number,
+        record,
+    )
+
+    started_at = utc_now_naive()
+    batch_id = uuid.uuid4().hex
+    writer_pid = os.getpid()
+
+    # Step 1: Short read-only transaction to freeze target scope, credentials, and config_revision
+    cfg_db = SessionLocal()
+    try:
+        cfg = cfg_db.query(SystemConfig).first()
+        if cfg is None or not isinstance(cfg, SystemConfig):
+            msg = "系统配置未初始化，已拒绝同步持仓（保留原记录）"
+            record("positions", False, msg)
+            return False
+        target_exchange = normalize_exchange(exchange or "okx")
+        explicit_env = environment is not None
+        target_env = normalize_environment(environment) if explicit_env else ("demo" if bool(cfg.okx_simulated) else "live")
+        start_revision = int(getattr(cfg, "config_revision", 1) or 1)
+        try:
+            ctx, creds = build_execution_context(cfg, exchange=target_exchange, environment=target_env)
+        except Exception as exc:
+            msg = f"凭据解密失败，已拒绝同步持仓（保留原记录）: {redact_sensitive(exc)}"
+            logger.error("持仓同步前置解密失败，保留原记录")
+            record("positions", False, msg)
+            return False
+        if not creds.is_complete:
+            env_label = "模拟盘" if target_env == "demo" else "实盘"
+            msg = f"{target_exchange.upper()} {env_label} 凭据未配置完整，已拒绝同步持仓（保留原记录）"
+            record("positions", False, msg)
+            return False
+    except Exception as exc:
+        msg = f"读取持仓同步配置失败: {redact_sensitive(exc)}"
+        logger.error("持仓同步读取配置失败，保留原记录")
+        record("positions", False, msg)
+        return False
+    finally:
+        cfg_db.close()
+
+    scope = (ctx.exchange, ctx.environment, ctx.account_id)
+    ex, env, acct = scope
+
+    # Step 2: Serialize same-scope syncs in-process; all HTTP IO stays outside SQLite write transactions
+    scope_lock = _get_position_sync_lock(scope)
+    with scope_lock:
+        try:
+            adapter = get_adapter(ctx, creds, public_only=False)
+            exchange_positions = adapter.fetch_positions()
+            if not isinstance(exchange_positions, list):
+                raise RuntimeError("交易所持仓返回格式无效")
+
+            # Batch-fetch pending TP/SL on the SAME bound adapter (eliminates N+1 and W-03 cross-scope drift)
+            tpsl_map: dict[tuple[str, str], tuple[float | None, float | None]] | None = None
+            if hasattr(adapter, "fetch_pending_tpsl_map"):
+                tpsl_map = adapter.fetch_pending_tpsl_map()
+
+            normalized_items = []
+            for p in exchange_positions:
+                raw_symbol = p.get("symbol", "")
+                symbol = _normalize_symbol(raw_symbol) or raw_symbol
+                side = _normalize_side(p.get("side", ""))
+                contracts = abs(_to_float(p.get("contracts"), 0.0))
+                if contracts <= 0:
+                    continue
+
+                if tpsl_map is not None:
+                    tp_price, sl_price = tpsl_map.get((symbol, side), (None, None))
+                elif hasattr(adapter, "fetch_position_tpsl"):
+                    tp_price, sl_price = adapter.fetch_position_tpsl(symbol, side)
+                else:
+                    tp_price, sl_price = (None, None)
+
+                raw_pnl = p.get("unrealizedPnl")
+                pnl_explicit = 1 if has_explicit_finite_number(raw_pnl) else 0
+                pnl_val = _to_float(raw_pnl, 0.0) if pnl_explicit else 0.0
+                if not math.isfinite(pnl_val):
+                    pnl_explicit = 0
+                    pnl_val = 0.0
+
+                normalized_items.append({
+                    "symbol": symbol,
+                    "side": side,
+                    "size": contracts,
+                    "avg_price": _to_float(p.get("entryPrice"), 0.0),
+                    "unrealized_pnl": pnl_val,
+                    "unrealized_pnl_explicit": pnl_explicit,
+                    "leverage": max(1, int(_to_float(p.get("leverage"), 1) or 1)),
+                    "margin": _to_float(p.get("initialMargin"), 0.0),
+                    "tp_price": tp_price,
+                    "sl_price": sl_price,
+                })
+        except Exception as exc:
+            err_msg = redact_sensitive(exc) or "持仓拉取失败，原记录已保留"
+            logger.error("持仓同步失败，保留原记录")
+            _record_position_sync_non_ok_attempt(
+                scope=scope,
+                batch_id=batch_id,
+                start_revision=start_revision,
+                started_at=started_at,
+                status="FAILED",
+                error_message=err_msg,
+            )
+            record("positions", False, err_msg)
+            return False
+
+        # Step 3: Atomic BEGIN IMMEDIATE write transaction (config drift check + scoped replace + provenance)
+        db = SessionLocal()
+        try:
+            _begin_sqlite_immediate(db)
+            cur_cfg = db.query(SystemConfig).first()
+            drifted = _is_scope_config_drifted(
+                cur_cfg,
+                exchange=ex,
+                target_env=env,
+                explicit_env=explicit_env,
+                expected_account_id=acct,
+            )
+            now = utc_now_naive()
+            if drifted:
+                abort_msg = "同步期间配置已变更，已放弃旧批次写入，请重试"
+                scope_row = _get_or_create_sync_scope(db, ex, env, acct)
+                new_gen = int(scope_row.current_generation or 0) + 1
+                scope_row.current_generation = new_gen
+                scope_row.last_attempt_batch_id = batch_id
+                scope_row.last_attempt_status = "ABORTED_CONFIG_CHANGED"
+                scope_row.last_attempt_at = now
+                scope_row.last_error_message = abort_msg
+                scope_row.updated_at = now
+                db.add(PositionSyncBatch(
+                    batch_id=batch_id,
+                    exchange=ex,
+                    environment=env,
+                    account_id=acct,
+                    source_exchange=ex,
+                    source_environment=env,
+                    source_account_id=acct,
+                    config_revision=start_revision,
+                    generation=new_gen,
+                    status="ABORTED_CONFIG_CHANGED",
+                    expected_count=None,
+                    expected_keys_hash="",
+                    started_at=started_at,
+                    completed_at=now,
+                    writer_pid=writer_pid,
+                    error_message=abort_msg,
+                ))
+                db.commit()
+                record("positions", False, abort_msg)
+                return False
+
+            scope_row = _get_or_create_sync_scope(db, ex, env, acct)
+            new_gen = int(scope_row.current_generation or 0) + 1
+            scope_row.current_generation = new_gen
+
+            # Strictly scoped delete: NEVER full-table delete, NEVER touch other scopes or LEGACY
+            db.query(Position).filter(
+                Position.exchange == ex,
+                Position.environment == env,
+                Position.account_id == acct,
+            ).delete(synchronize_session=False)
+
+            new_positions: list[Position] = []
+            for item in normalized_items:
+                sym = item["symbol"]
+                side = item["side"]
+                strategy_id = None
+
+                # Prefer same-scope filled ExecutionIntent; fall back to same-scope open Trade (excluding LEGACY)
+                matched_intent = (
+                    db.query(ExecutionIntent)
+                    .filter(
+                        ExecutionIntent.exchange == ex,
+                        ExecutionIntent.environment == env,
+                        ExecutionIntent.account_id == acct,
+                        ExecutionIntent.symbol == sym,
+                        ExecutionIntent.side == side,
+                        ExecutionIntent.order_state.in_(("FILLED", "PARTIALLY_FILLED")),
+                    )
+                    .order_by(ExecutionIntent.created_at.desc())
+                    .first()
+                )
+                if matched_intent is not None and matched_intent.strategy_id is not None:
+                    strategy_id = matched_intent.strategy_id
+                else:
+                    matched_trade = (
+                        db.query(Trade)
+                        .filter(
+                            Trade.exchange == ex,
+                            Trade.environment == env,
+                            Trade.account_id == acct,
+                            Trade.account_id != "LEGACY",
+                            Trade.action == "open",
+                            Trade.symbol == sym,
+                            Trade.side == side,
+                        )
+                        .order_by(Trade.created_at.desc())
+                        .first()
+                    )
+                    if matched_trade is not None:
+                        strategy_id = matched_trade.strategy_id
+
+                pos = Position(
+                    strategy_id=strategy_id,
+                    symbol=sym,
+                    side=side,
+                    size=item["size"],
+                    avg_price=item["avg_price"],
+                    unrealized_pnl=item["unrealized_pnl"],
+                    leverage=item["leverage"],
+                    margin=item["margin"],
+                    tp_price=item["tp_price"],
+                    sl_price=item["sl_price"],
+                    exchange=ex,
+                    environment=env,
+                    account_id=acct,
+                    sync_batch_id=batch_id,
+                    sync_generation=new_gen,
+                    unrealized_pnl_explicit=item["unrealized_pnl_explicit"],
+                    synced_at=now,
+                )
+                db.add(pos)
+                new_positions.append(pos)
+
+            db.flush()
+            keys_hash = compute_positions_keys_hash(
+                (p.id, p.symbol, p.side) for p in new_positions
+            )
+
+            db.add(PositionSyncBatch(
+                batch_id=batch_id,
+                exchange=ex,
+                environment=env,
+                account_id=acct,
+                source_exchange=ex,
+                source_environment=env,
+                source_account_id=acct,
+                config_revision=start_revision,
+                generation=new_gen,
+                status="OK",
+                expected_count=len(new_positions),
+                expected_keys_hash=keys_hash,
+                started_at=started_at,
+                completed_at=now,
+                writer_pid=writer_pid,
+                error_message="",
+            ))
+
+            scope_row.last_ok_batch_id = batch_id
+            scope_row.last_ok_generation = new_gen
+            scope_row.last_ok_at = now
+            scope_row.last_ok_expected_count = len(new_positions)
+            scope_row.last_ok_keys_hash = keys_hash
+            scope_row.last_ok_config_revision = start_revision
+            scope_row.last_attempt_batch_id = batch_id
+            scope_row.last_attempt_status = "OK"
+            scope_row.last_attempt_at = now
+            scope_row.last_error_message = ""
+            scope_row.updated_at = now
+
+            _prune_old_sync_batches(db, ex, env, acct, keep=200)
+            db.commit()
+            record("positions", True)
+            return True
+        except Exception as exc:
+            logger.error("持仓同步写库失败，保留原记录")
+            db.rollback()
+            err_msg = redact_sensitive(exc) or "持仓保存失败，原记录已保留"
+            _record_position_sync_non_ok_attempt(
+                scope=scope,
+                batch_id=batch_id,
+                start_revision=start_revision,
+                started_at=started_at,
+                status="FAILED",
+                error_message=err_msg,
+            )
+            record("positions", False, err_msg)
+            return False
+        finally:
+            db.close()
+
+
+def record_equity_snapshot(*, exchange: str = "okx", environment: str | None = None) -> bool:
+    """Record equity snapshot with frozen ExecutionContext and pre-commit config drift check."""
+    from app.runtime_status import record
+
+    batch_id = uuid.uuid4().hex
+
+    # Step 1: Short read-only transaction to freeze scope & credentials
+    cfg_db = SessionLocal()
+    try:
+        cfg = cfg_db.query(SystemConfig).first()
+        if cfg is None or not isinstance(cfg, SystemConfig):
+            record("equity", False, "系统配置未初始化，已跳过权益快照")
+            return False
+        target_exchange = normalize_exchange(exchange or "okx")
+        explicit_env = environment is not None
+        target_env = normalize_environment(environment) if explicit_env else ("demo" if bool(cfg.okx_simulated) else "live")
+        start_revision = int(getattr(cfg, "config_revision", 1) or 1)
+        ctx, creds = build_execution_context(cfg, exchange=target_exchange, environment=target_env)
+        if not creds.is_complete:
+            record("equity", False, f"{target_exchange.upper()} {target_env} 凭据未配置完整，已跳过权益快照")
+            return False
+    except Exception as exc:
+        logger.error("Equity snapshot config error: %s", redact_sensitive(exc))
+        record("equity", False, f"权益快照配置异常: {redact_sensitive(exc)}")
+        return False
+    finally:
+        cfg_db.close()
+
+    # Step 2: Fetch balance outside DB write transaction using bound immutable adapter
+    try:
+        adapter = get_adapter(ctx, creds, public_only=False)
+        balance = adapter.fetch_balance()
+        if not balance or not _has_explicit_equity(balance):
+            record("equity", False, "余额返回缺少有效权益字段，已跳过权益快照")
+            return False
+        equity, available = _extract_usdt_balance(balance)
+        if not (math.isfinite(equity) and equity >= 0.0):
+            record("equity", False, "余额权益值无效，已跳过权益快照")
+            return False
+        if not (math.isfinite(available) and available >= 0.0):
+            available = 0.0
+    except Exception as exc:
+        logger.error("Equity snapshot fetch error: %s", redact_sensitive(exc))
+        record("equity", False, f"权益快照拉取失败: {redact_sensitive(exc)}")
+        return False
+
+    # Step 3: BEGIN IMMEDIATE + config drift check before insert
     db = SessionLocal()
     try:
-        cfg = db.query(SystemConfig).first()
-        env = "demo" if (cfg is None or bool(cfg.okx_simulated)) else "live"
-        ctx, _ = build_execution_context(cfg, exchange="okx", environment=env)
-        balance = fetch_balance()
-        if not balance:
-            return
-        equity, available = _extract_usdt_balance(balance)
-        if equity > 0:
-            snap = EquitySnapshot(
-                total_equity=equity,
-                available_balance=available,
-                exchange="okx",
-                environment=env,
-                account_id=ctx.account_id,
-            )
-            db.add(snap)
-            db.commit()
-    except Exception as e:
-        logger.error(f"Equity snapshot error: {e}")
+        _begin_sqlite_immediate(db)
+        cur_cfg = db.query(SystemConfig).first()
+        if _is_scope_config_drifted(
+            cur_cfg,
+            exchange=ctx.exchange,
+            target_env=ctx.environment,
+            explicit_env=explicit_env,
+            expected_account_id=ctx.account_id,
+        ):
+            db.rollback()
+            msg = "同步期间配置已变更，已放弃旧权益快照写入"
+            logger.warning(msg)
+            record("equity", False, msg)
+            return False
+
+        snap = EquitySnapshot(
+            total_equity=equity,
+            available_balance=available,
+            exchange=ctx.exchange,
+            environment=ctx.environment,
+            account_id=ctx.account_id,
+            sync_batch_id=batch_id,
+            config_revision=start_revision,
+        )
+        db.add(snap)
+        db.commit()
+        record("equity", True)
+        return True
+    except Exception as exc:
+        logger.error("Equity snapshot commit error: %s", redact_sensitive(exc))
         db.rollback()
+        record("equity", False, f"权益快照保存失败: {redact_sensitive(exc)}")
+        return False
     finally:
         db.close()
 

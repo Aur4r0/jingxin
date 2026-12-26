@@ -113,9 +113,62 @@ def sync_fills_now(db: Session = Depends(get_db)):
 
 # ──────────── Positions ────────────
 
+def _serialize_positions_with_trust(db: Session, positions: list[Position], *, scope=None) -> list[PositionOut]:
+    from app.runtime_status import evaluate_positions_pnl_trust
+
+    trust = evaluate_positions_pnl_trust(positions, db=db, scope=scope)
+    per_pos = trust.get("per_position") or {}
+    out: list[PositionOut] = []
+    for p in positions:
+        p_trust = per_pos.get(id(p), {})
+        out.append(PositionOut(
+            id=p.id,
+            strategy_id=p.strategy_id,
+            symbol=p.symbol,
+            side=p.side,
+            size=p.size,
+            avg_price=p.avg_price,
+            unrealized_pnl=p.unrealized_pnl,
+            leverage=p.leverage,
+            margin=p.margin,
+            tp_price=p.tp_price,
+            sl_price=p.sl_price,
+            exchange=getattr(p, "exchange", "LEGACY") or "LEGACY",
+            environment=getattr(p, "environment", "LEGACY") or "LEGACY",
+            source_trusted=bool(p_trust.get("source_trusted", False)),
+            source_status=p_trust.get("source_status", "UNKNOWN"),
+            updated_at=p.updated_at,
+        ))
+    return out
+
+
 @router.get("/positions", response_model=list[PositionOut])
-def list_positions(db: Session = Depends(get_db)):
-    return db.query(Position).all()
+def list_positions(
+    exchange: str | None = None,
+    environment: str | None = None,
+    account_id: str | None = None,
+    include_legacy: bool | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.execution.context import normalize_environment, normalize_exchange
+
+    q = db.query(Position)
+    scoped = any(v is not None and str(v).strip() for v in (exchange, environment, account_id))
+    ex = normalize_exchange(exchange) if exchange else None
+    env = normalize_environment(environment) if environment else None
+    acct = account_id.strip() if account_id else None
+    if ex:
+        q = q.filter(Position.exchange == ex)
+    if env:
+        q = q.filter(Position.environment == env)
+    if acct:
+        q = q.filter(Position.account_id == acct)
+    allow_legacy = (not scoped) if include_legacy is None else bool(include_legacy)
+    if not allow_legacy:
+        q = q.filter(Position.account_id != "LEGACY")
+    rows = q.all()
+    scope_tuple = (ex, env, acct) if (ex and env and acct) else None
+    return _serialize_positions_with_trust(db, rows, scope=scope_tuple)
 
 
 @router.get("/positions/live", response_model=list[PositionOut])
@@ -123,7 +176,7 @@ def list_positions_live(db: Session = Depends(get_db)):
     """Realtime positions for UI: sync from exchange then return latest snapshot."""
     if not sync_positions():
         raise HTTPException(502, "同步失败，原持仓记录已保留；请查看运行状态")
-    return db.query(Position).all()
+    return _serialize_positions_with_trust(db, db.query(Position).all())
 
 
 @router.post("/positions/sync")
@@ -258,9 +311,26 @@ def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
 @router.get("/equity", response_model=list[EquitySnapshotOut])
 def list_equity(
     limit: int = Query(288, ge=1, le=10000),  # default ~24h at 5min intervals
+    exchange: str | None = None,
+    environment: str | None = None,
+    account_id: str | None = None,
+    aggregate: bool = False,
     db: Session = Depends(get_db),
 ):
-    return db.query(EquitySnapshot).order_by(
+    from app.execution.context import normalize_environment, normalize_exchange
+
+    q = db.query(EquitySnapshot)
+    if not aggregate:
+        scoped = any(v is not None and str(v).strip() for v in (exchange, environment, account_id))
+        if exchange:
+            q = q.filter(EquitySnapshot.exchange == normalize_exchange(exchange))
+        if environment:
+            q = q.filter(EquitySnapshot.environment == normalize_environment(environment))
+        if account_id:
+            q = q.filter(EquitySnapshot.account_id == account_id.strip())
+        if scoped:
+            q = q.filter(EquitySnapshot.account_id != "LEGACY")
+    return q.order_by(
         EquitySnapshot.timestamp.desc()
     ).limit(limit).all()[::-1]
 

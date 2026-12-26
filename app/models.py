@@ -79,6 +79,9 @@ class SystemConfig(Base):
     emergency_stop_scope = Column(Text, default="{}")
     emergency_stop_at = Column(DateTime, nullable=True)
 
+    # Monotonic configuration revision for conditional sync writes (v2.1.3)
+    config_revision = Column(Integer, default=1, nullable=False)
+
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
@@ -281,6 +284,11 @@ class Position(Base):
     environment = Column(String(10), default="LEGACY")
     account_id = Column(String(80), default="LEGACY")
 
+    sync_batch_id = Column(String(64), default="", nullable=False)
+    sync_generation = Column(Integer, default=0, nullable=False)
+    unrealized_pnl_explicit = Column(Integer, default=0, nullable=False)
+    synced_at = Column(DateTime, nullable=True)
+
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
@@ -294,7 +302,60 @@ class EquitySnapshot(Base):
     exchange = Column(String(20), default="LEGACY")
     environment = Column(String(10), default="LEGACY")
     account_id = Column(String(80), default="LEGACY")
+    sync_batch_id = Column(String(64), default="", nullable=False)
+    config_revision = Column(Integer, default=0, nullable=False)
     timestamp = Column(DateTime, default=utc_now_naive)
+
+
+class PositionSyncScope(Base):
+    """Persistent per-scope position sync provenance & generation anchor (v2.1.3)."""
+    __tablename__ = "position_sync_scopes"
+    __table_args__ = (
+        UniqueConstraint("exchange", "environment", "account_id", name="uq_position_sync_scope"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    exchange = Column(String(20), nullable=False)
+    environment = Column(String(10), nullable=False)
+    account_id = Column(String(80), nullable=False)
+    current_generation = Column(Integer, nullable=False, default=0)
+    last_ok_batch_id = Column(String(64), nullable=False, default="")
+    last_ok_generation = Column(Integer, nullable=False, default=0)
+    last_ok_at = Column(DateTime, nullable=True)
+    last_ok_expected_count = Column(Integer, nullable=True)
+    last_ok_keys_hash = Column(String(64), nullable=False, default="")
+    last_ok_config_revision = Column(Integer, nullable=False, default=0)
+    last_attempt_batch_id = Column(String(64), nullable=False, default="")
+    last_attempt_status = Column(String(30), nullable=False, default="NEVER_SYNCED")
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_error_message = Column(Text, nullable=False, default="")
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
+
+
+class PositionSyncBatch(Base):
+    """Persistent audit log of position sync attempts and committed batches (v2.1.3)."""
+    __tablename__ = "position_sync_batches"
+    __table_args__ = (
+        UniqueConstraint("exchange", "environment", "account_id", "generation", name="uq_position_sync_batch_scope_gen"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(String(64), unique=True, nullable=False)
+    exchange = Column(String(20), nullable=False)
+    environment = Column(String(10), nullable=False)
+    account_id = Column(String(80), nullable=False)
+    source_exchange = Column(String(20), nullable=False)
+    source_environment = Column(String(10), nullable=False)
+    source_account_id = Column(String(80), nullable=False)
+    config_revision = Column(Integer, nullable=False, default=0)
+    generation = Column(Integer, nullable=False)
+    status = Column(String(30), nullable=False)  # OK | FAILED | ABORTED_CONFIG_CHANGED
+    expected_count = Column(Integer, nullable=True)
+    expected_keys_hash = Column(String(64), nullable=False, default="")
+    started_at = Column(DateTime, default=utc_now_naive)
+    completed_at = Column(DateTime, default=utc_now_naive)
+    writer_pid = Column(Integer, nullable=False, default=0)
+    error_message = Column(Text, nullable=False, default="")
 
 
 class PromptTemplate(Base):

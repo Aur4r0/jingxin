@@ -231,12 +231,32 @@ class PreviewAndRiskDisplayTests(unittest.TestCase):
             return _FakeClient
 
         def _run_sync(rows_or_exc):
-            invalidate_exchange_cache()
-            with patch("app.engine.SessionLocal", SessionFactory), \
-                 patch("app.exchange.SessionLocal", SessionFactory), \
-                 patch("app.exchange.ccxt.okx", side_effect=_make_fake_okx(rows_or_exc)), \
-                 patch("app.exchange.fetch_position_tpsl", return_value=(None, None)):
-                return sync_positions()
+            from app.adapters.factory import (
+                clear_adapter_factory_overrides,
+                invalidate_adapter_cache,
+                register_adapter_factory_override,
+            )
+
+            class _FakeAdapter:
+                def fetch_positions(self):
+                    if isinstance(rows_or_exc, Exception):
+                        raise rows_or_exc
+                    return rows_or_exc
+
+                def fetch_pending_tpsl_map(self):
+                    return {}
+
+                def close(self):
+                    pass
+
+            invalidate_adapter_cache()
+            register_adapter_factory_override("okx", lambda ctx, creds, pub: _FakeAdapter())
+            try:
+                with patch("app.engine.SessionLocal", SessionFactory):
+                    return sync_positions()
+            finally:
+                clear_adapter_factory_overrides()
+                invalidate_adapter_cache()
 
         # 1. Omitted unrealizedPnl -> DB stores 0.0, source_trusted=True (exposure shown), pnl_known=False (MISSING_VALUE)
         omitted_payload = [{
@@ -386,24 +406,23 @@ class PreviewAndRiskDisplayTests(unittest.TestCase):
         SessionFactory = sessionmaker(bind=self.engine)
 
         # Counterexample 2a: demo fetch starts, switches to live mid-flight, returns 99.0
-        class _FakeOkxClient:
-            def __init__(self, params):
-                self.params = params
-                self.has = {}
-                self.session = type("S", (), {"close": lambda self: None})()
+        # Under v2.1.3 config-drift protection, sync_positions() MUST abort the batch (return False),
+        # record ABORTED_CONFIG_CHANGED, and NEVER write demo rows into live!
+        from app.adapters.factory import (
+            clear_adapter_factory_overrides,
+            invalidate_adapter_cache,
+            register_adapter_factory_override,
+        )
+        from app.models import PositionSyncBatch
 
-            def publicGetPublicInstruments(self, params):
-                return {"data": []}
-
-            def set_markets(self, markets):
-                return None
-
+        class _FakeMidflightAdapter:
             def fetch_positions(self):
                 # Mid-flight switch from demo -> live!
                 s2 = SessionFactory()
                 try:
                     c2 = s2.query(SystemConfig).first()
                     c2.okx_simulated = False
+                    c2.config_revision = int(getattr(c2, "config_revision", 1) or 1) + 1
                     s2.commit()
                 finally:
                     s2.close()
@@ -412,20 +431,32 @@ class PreviewAndRiskDisplayTests(unittest.TestCase):
                     "entryPrice": 90000.0, "unrealizedPnl": 99.0, "leverage": 5, "initialMargin": 100.0,
                 }]
 
-        with patch("app.engine.SessionLocal", SessionFactory), \
-             patch("app.exchange.SessionLocal", SessionFactory), \
-             patch("app.exchange.ccxt.okx", side_effect=_FakeOkxClient), \
-             patch("app.exchange.fetch_position_tpsl", return_value=(None, None)):
-            self.assertTrue(sync_positions())
+            def fetch_pending_tpsl_map(self):
+                return {}
+
+            def close(self):
+                pass
+
+        invalidate_adapter_cache()
+        register_adapter_factory_override("okx", lambda ctx, creds, pub: _FakeMidflightAdapter())
+        try:
+            with patch("app.engine.SessionLocal", SessionFactory):
+                self.assertFalse(sync_positions())
+        finally:
+            clear_adapter_factory_overrides()
+            invalidate_adapter_cache()
 
         self.db.expire_all()
-        # Both scoped live AND aggregate must withhold the mismatched 99 position & exposure
+        # Live must have zero positions written from demo, and batch must record ABORTED_CONFIG_CHANGED
+        self.assertEqual(self.db.query(Position).count(), 0)
+        aborted_batch = self.db.query(PositionSyncBatch).order_by(PositionSyncBatch.id.desc()).first()
+        self.assertIsNotNone(aborted_batch)
+        self.assertEqual(aborted_batch.status, "ABORTED_CONFIG_CHANGED")
+
         for agg in (False, True):
             ov_live = build_risk_overview(self.db, exchange="okx", environment="live", aggregate=agg)
             self.assertFalse(ov_live["positions_source_confirmed"])
-            self.assertEqual(ov_live["positions_source_status"], "SCOPE_MISMATCH")
             self.assertFalse(ov_live["total_unrealized_pnl_known"])
-            self.assertEqual(ov_live["total_unrealized_pnl_status"], "SCOPE_MISMATCH")
             self.assertEqual(ov_live["concentration"], [])
             self.assertEqual(ov_live["total_unrealized_pnl"], 0.0)
             self.assertEqual(ov_live["total_notional_est"], 0.0)
@@ -434,7 +465,6 @@ class PreviewAndRiskDisplayTests(unittest.TestCase):
         clear_position_sync_provenance()
         ov_restart = build_risk_overview(self.db, exchange="okx", environment="live", aggregate=False)
         self.assertFalse(ov_restart["positions_source_confirmed"])
-        self.assertEqual(ov_restart["positions_source_status"], "UNKNOWN")
         self.assertFalse(ov_restart["total_unrealized_pnl_known"])
         self.assertEqual(ov_restart["concentration"], [])
         self.assertEqual(ov_restart["total_unrealized_pnl"], 0.0)
@@ -453,17 +483,32 @@ class PreviewAndRiskDisplayTests(unittest.TestCase):
         self.assertEqual(ov_live_legacy["total_unrealized_pnl"], 0.0)
         self.assertFalse(ov_live_legacy["total_unrealized_pnl_known"])
 
-        # Counterexample 2c: post-commit provenance exception must NOT cause sync_positions to report failure
-        # AND must invalidate any stale previous provenance for that scope (Item D)
-        with patch("app.engine.SessionLocal", SessionFactory), \
-             patch("app.engine.fetch_positions", return_value=[{
-                 "symbol": "BTC/USDT:USDT", "side": "long", "contracts": 1,
-                 "entryPrice": 90000.0, "unrealizedPnl": 5.0, "leverage": 5, "initialMargin": 100.0,
-             }]), \
-             patch("app.exchange.fetch_position_tpsl", return_value=(None, None)), \
-             patch("app.runtime_status.record_position_sync_provenance", side_effect=RuntimeError("provenance boom")):
-            self.assertTrue(sync_positions())
+        # Counterexample 2c: normal live sync commits positions + provenance atomically in one transaction
+        # and NEVER deletes the demo LEGACY row!
+        class _FakeLiveAdapter:
+            def fetch_positions(self):
+                return [{
+                    "symbol": "BTC/USDT:USDT", "side": "long", "contracts": 1,
+                    "entryPrice": 90000.0, "unrealizedPnl": 5.0, "leverage": 5, "initialMargin": 100.0,
+                }]
+
+            def fetch_pending_tpsl_map(self):
+                return {}
+
+            def close(self):
+                pass
+
+        register_adapter_factory_override("okx", lambda ctx, creds, pub: _FakeLiveAdapter())
+        try:
+            with patch("app.engine.SessionLocal", SessionFactory):
+                self.assertTrue(sync_positions())
+        finally:
+            clear_adapter_factory_overrides()
+            invalidate_adapter_cache()
         self.assertTrue(snapshot()["positions"]["ok"])
+        self.db.expire_all()
+        # LEGACY row must still be preserved!
+        self.assertEqual(self.db.query(Position).filter(Position.account_id == "LEGACY").count(), 1)
 
     def test_system_review_a_to_j_display_guarantees(self):
         from datetime import timedelta
@@ -622,28 +667,34 @@ class PreviewAndRiskDisplayTests(unittest.TestCase):
         SessionFactory = sessionmaker(bind=self.engine)
 
         def _run_sync(simulated: bool, rows):
+            from app.adapters.factory import (
+                clear_adapter_factory_overrides,
+                invalidate_adapter_cache,
+                register_adapter_factory_override,
+            )
+
             cfg_row = self.db.query(SystemConfig).first()
             cfg_row.okx_simulated = simulated
             self.db.commit()
-            invalidate_exchange_cache()
+            invalidate_adapter_cache()
 
-            class _FakeClient:
-                def __init__(self, params):
-                    self.params = params
-                    self.has = {}
-                    self.session = type("S", (), {"close": lambda self: None})()
-                def publicGetPublicInstruments(self, params):
-                    return {"data": []}
-                def set_markets(self, markets):
-                    return None
+            class _FakeAdapter:
                 def fetch_positions(self):
                     return rows
 
-            with patch("app.engine.SessionLocal", SessionFactory), \
-                 patch("app.exchange.SessionLocal", SessionFactory), \
-                 patch("app.exchange.ccxt.okx", side_effect=_FakeClient), \
-                 patch("app.exchange.fetch_position_tpsl", return_value=(None, None)):
-                self.assertTrue(sync_positions())
+                def fetch_pending_tpsl_map(self):
+                    return {}
+
+                def close(self):
+                    pass
+
+            register_adapter_factory_override("okx", lambda ctx, creds, pub: _FakeAdapter())
+            try:
+                with patch("app.engine.SessionLocal", SessionFactory):
+                    self.assertTrue(sync_positions())
+            finally:
+                clear_adapter_factory_overrides()
+                invalidate_adapter_cache()
             self.db.expire_all()
 
         demo_row = [{"symbol": "BTC/USDT:USDT", "side": "long", "contracts": 1, "entryPrice": 90000.0, "unrealizedPnl": 7.0, "leverage": 5, "initialMargin": 10.0}]

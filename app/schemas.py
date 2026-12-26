@@ -176,6 +176,10 @@ class PositionOut(BaseModel):
     margin: float
     tp_price: Optional[float]
     sl_price: Optional[float]
+    exchange: str = "LEGACY"
+    environment: str = "LEGACY"
+    source_trusted: Optional[bool] = None
+    source_status: Optional[str] = None
     updated_at: datetime
 
     class Config:
@@ -270,6 +274,7 @@ class SystemConfigOut(BaseModel):
     tg_chat_id: str
     tg_proxy: str
     encryption_warning: str = ""
+    config_revision: int = 1
     updated_at: Optional[datetime]
 
 

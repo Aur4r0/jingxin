@@ -1,4 +1,6 @@
-"""进程级运行状态与展示用只读来源标记；重启后为未知，不伪造历史成功。"""
+"""进程级运行状态与持久化/展示用只读来源标记；持久化证明支持重启恢复与多进程快照读。"""
+import hashlib
+import json
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from threading import Lock
@@ -35,6 +37,34 @@ def has_explicit_finite_number(value) -> bool:
     try:
         return Decimal(str(value)).is_finite()
     except (InvalidOperation, TypeError, ValueError):
+        return False
+
+
+def compute_positions_keys_hash(keys) -> str:
+    """Deterministic SHA256 digest over sorted (id, symbol, side) tuples."""
+    normalized = sorted(
+        (
+            int(k[0]) if k[0] is not None else -1,
+            str(k[1] or ""),
+            str(k[2] or ""),
+        )
+        for k in keys
+    )
+    payload = json.dumps(normalized, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_utc_naive_fresh(dt: datetime | None, ttl_seconds: int = POSITION_PROVENANCE_TTL_SECONDS) -> bool:
+    if dt is None:
+        return False
+    try:
+        if dt.tzinfo is not None:
+            dt_naive = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        else:
+            dt_naive = dt
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        return (now_naive - dt_naive).total_seconds() <= ttl_seconds
+    except (ValueError, TypeError):
         return False
 
 
@@ -163,23 +193,62 @@ def snapshot_position_sync_provenance() -> dict[tuple[str, str, str], dict]:
         return out
 
 
-def evaluate_positions_pnl_trust(positions, *, scope=None) -> dict:
+def evaluate_positions_pnl_trust(positions, *, db=None, scope=None) -> dict:
     """Unified read-only position source trust and unrealized PnL trust evaluator.
 
-    Separates position source trustworthiness (source_trusted / source_status) from whether
-    the exchange explicitly returned unrealizedPnl (known / status). Verifies complete batch
-    key-set integrity across every scope (including expected non-empty scopes in aggregate/overview
-    even when an entire scope's rows disappear without a confirmed empty batch).
+    When `db` is provided, reads authoritative SQLite `position_sync_scopes` (enabling
+    multiprocess snapshot reads and restart recovery) and falls back to process-local
+    provenance only for scopes without a persisted DB row.
     """
     req_scope = _norm_scope(scope) if scope is not None else None
     all_prov = snapshot_position_sync_provenance()
+    db_scopes: dict[tuple[str, str, str], object] = {}
+    if db is not None:
+        from app.models import PositionSyncScope
+        for row in db.query(PositionSyncScope).all():
+            sc = _norm_scope((row.exchange, row.environment, row.account_id))
+            if sc is not None:
+                db_scopes[sc] = row
+
+    def _db_scope_is_expected_nonempty(row) -> bool:
+        return (
+            (row.last_attempt_status or '').strip().upper() == 'OK'
+            and bool(row.last_ok_batch_id)
+            and row.last_ok_batch_id == row.last_attempt_batch_id
+            and (row.last_ok_expected_count or 0) > 0
+        )
+
     per_position = {}
     if not positions:
         if req_scope is not None:
+            db_row = db_scopes.get(req_scope)
             prov = all_prov.get(req_scope)
             if _is_unconfirmed_account(req_scope[2]):
-                status = 'UNSYNCED' if prov is None else 'UNKNOWN'
+                status = 'UNSYNCED' if (db_row is None and prov is None) else 'UNKNOWN'
                 source_confirmed = False
+            elif db_row is not None:
+                attempt = (db_row.last_attempt_status or 'NEVER_SYNCED').strip().upper()
+                if attempt == 'NEVER_SYNCED':
+                    status = 'UNSYNCED'
+                    source_confirmed = False
+                elif attempt == 'FAILED':
+                    status = 'SYNC_FAILED'
+                    source_confirmed = False
+                elif attempt != 'OK':
+                    status = 'UNKNOWN'
+                    source_confirmed = False
+                elif not db_row.last_ok_batch_id or db_row.last_ok_batch_id != db_row.last_attempt_batch_id:
+                    status = 'UNKNOWN'
+                    source_confirmed = False
+                elif not _is_utc_naive_fresh(db_row.last_ok_at):
+                    status = 'STALE'
+                    source_confirmed = False
+                elif db_row.last_ok_expected_count != 0:
+                    status = 'UNKNOWN'
+                    source_confirmed = False
+                else:
+                    status = 'NO_POSITIONS'
+                    source_confirmed = True
             elif prov is None:
                 status = 'UNSYNCED'
                 source_confirmed = False
@@ -204,8 +273,12 @@ def evaluate_positions_pnl_trust(positions, *, scope=None) -> dict:
         else:
             # Aggregate / overview empty check: if any verified non-empty batch disappeared without confirmed empty sync -> UNKNOWN
             missing_expected = [
+                sc for sc, row in db_scopes.items()
+                if _db_scope_is_expected_nonempty(row)
+            ] + [
                 sc for sc, p in all_prov.items()
-                if p.get('ok') and p.get('has_verified_source') and not p.get('scope_mismatch')
+                if sc not in db_scopes
+                and p.get('ok') and p.get('has_verified_source') and not p.get('scope_mismatch')
                 and (p.get('expected_count') or 0) > 0
             ]
             if missing_expected:
@@ -223,8 +296,9 @@ def evaluate_positions_pnl_trust(positions, *, scope=None) -> dict:
             'per_position': per_position,
         }
 
-    # Collect observed keys per scope
+    # Collect observed keys & rows per scope
     observed_keys_by_scope: dict[tuple[str, str, str], set] = {}
+    observed_rows_by_scope: dict[tuple[str, str, str], list] = {}
     pos_scopes: dict[int, tuple[str, str, str]] = {}
     pos_keys: dict[int, tuple] = {}
     for p in positions:
@@ -237,6 +311,7 @@ def evaluate_positions_pnl_trust(positions, *, scope=None) -> dict:
         pos_scopes[id(p)] = p_scope
         pos_keys[id(p)] = key
         observed_keys_by_scope.setdefault(p_scope, set()).add(key)
+        observed_rows_by_scope.setdefault(p_scope, []).append(p)
 
     incomplete_scopes: set[tuple[str, str, str]] = set()
     missing_whole_scopes: set[tuple[str, str, str]] = set()
@@ -245,19 +320,44 @@ def evaluate_positions_pnl_trust(positions, *, scope=None) -> dict:
         scopes_to_check.add(req_scope)
     else:
         # In aggregate / overview mode, union with ALL expected non-empty provenanced scopes
+        for sc, row in db_scopes.items():
+            if _db_scope_is_expected_nonempty(row):
+                scopes_to_check.add(sc)
         for sc, prov in all_prov.items():
-            if prov.get('ok') and prov.get('has_verified_source') and not prov.get('scope_mismatch') and (prov.get('expected_count') or 0) > 0:
+            if sc not in db_scopes and prov.get('ok') and prov.get('has_verified_source') and not prov.get('scope_mismatch') and (prov.get('expected_count') or 0) > 0:
                 scopes_to_check.add(sc)
 
     for sc in scopes_to_check:
-        prov = all_prov.get(sc)
-        if prov is not None and prov.get('ok') and prov.get('has_verified_source') and not prov.get('scope_mismatch'):
-            expected_keys = prov.get('expected_keys') or frozenset()
-            observed_keys = observed_keys_by_scope.get(sc, set())
-            if expected_keys != observed_keys:
-                incomplete_scopes.add(sc)
-                if req_scope is None and expected_keys and not observed_keys:
-                    missing_whole_scopes.add(sc)
+        db_row = db_scopes.get(sc)
+        if db_row is not None:
+            if (
+                (db_row.last_attempt_status or '').strip().upper() == 'OK'
+                and bool(db_row.last_ok_batch_id)
+                and db_row.last_ok_batch_id == db_row.last_attempt_batch_id
+            ):
+                obs_rows = observed_rows_by_scope.get(sc, [])
+                obs_keys = observed_keys_by_scope.get(sc, set())
+                expected_cnt = db_row.last_ok_expected_count
+                batch_ok = all(
+                    (getattr(r, 'sync_batch_id', '') or '') == db_row.last_ok_batch_id
+                    and int(getattr(r, 'sync_generation', 0) or 0) == int(db_row.last_ok_generation or 0)
+                    for r in obs_rows
+                )
+                count_ok = (expected_cnt is not None and len(obs_rows) == expected_cnt)
+                hash_ok = (compute_positions_keys_hash(obs_keys) == (db_row.last_ok_keys_hash or ''))
+                if not (batch_ok and count_ok and hash_ok):
+                    incomplete_scopes.add(sc)
+                    if req_scope is None and (expected_cnt or 0) > 0 and not obs_rows:
+                        missing_whole_scopes.add(sc)
+        else:
+            prov = all_prov.get(sc)
+            if prov is not None and prov.get('ok') and prov.get('has_verified_source') and not prov.get('scope_mismatch'):
+                expected_keys = prov.get('expected_keys') or frozenset()
+                observed_keys = observed_keys_by_scope.get(sc, set())
+                if expected_keys != observed_keys:
+                    incomplete_scopes.add(sc)
+                    if req_scope is None and expected_keys and not observed_keys:
+                        missing_whole_scopes.add(sc)
 
     confirmed_values = []
     source_statuses = []
@@ -280,6 +380,52 @@ def evaluate_positions_pnl_trust(positions, *, scope=None) -> dict:
                 'known': False,
                 'status': 'UNKNOWN',
             }
+        elif p_scope in db_scopes:
+            db_row = db_scopes[p_scope]
+            attempt = (db_row.last_attempt_status or 'NEVER_SYNCED').strip().upper()
+            if attempt == 'FAILED':
+                item = {
+                    'source_trusted': False,
+                    'source_status': 'SYNC_FAILED',
+                    'known': False,
+                    'status': 'SYNC_FAILED',
+                }
+            elif attempt != 'OK' or not db_row.last_ok_batch_id or db_row.last_ok_batch_id != db_row.last_attempt_batch_id:
+                item = {
+                    'source_trusted': False,
+                    'source_status': 'UNKNOWN',
+                    'known': False,
+                    'status': 'UNKNOWN',
+                }
+            elif p_scope in incomplete_scopes:
+                item = {
+                    'source_trusted': False,
+                    'source_status': 'UNKNOWN',
+                    'known': False,
+                    'status': 'UNKNOWN',
+                }
+            elif not _is_utc_naive_fresh(db_row.last_ok_at):
+                item = {
+                    'source_trusted': False,
+                    'source_status': 'STALE',
+                    'known': False,
+                    'status': 'STALE',
+                }
+            elif not has_explicit_finite_number(raw_pnl) or not bool(getattr(p, 'unrealized_pnl_explicit', 0)):
+                item = {
+                    'source_trusted': True,
+                    'source_status': 'CONFIRMED',
+                    'known': False,
+                    'status': 'MISSING_VALUE',
+                }
+            else:
+                item = {
+                    'source_trusted': True,
+                    'source_status': 'CONFIRMED',
+                    'known': True,
+                    'status': 'CONFIRMED',
+                }
+                confirmed_values.append(Decimal(str(raw_pnl)))
         else:
             prov = all_prov.get(p_scope)
             if prov is None:

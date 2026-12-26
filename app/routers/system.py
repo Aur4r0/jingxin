@@ -4,6 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import SystemConfig, get_db
@@ -31,10 +32,20 @@ def _is_okx_mode_switch_blocked(error_text: str) -> bool:
 def get_config(db: Session = Depends(get_db)):
     cfg = db.query(SystemConfig).first()
     if not cfg:
-        cfg = SystemConfig(id=1)
-        db.add(cfg)
-        db.commit()
-        db.refresh(cfg)
+        # Pure read-only: return transient defaults without mutating the database
+        cfg = SystemConfig(
+            id=1,
+            okx_simulated=True,
+            okx_proxy="",
+            binance_proxy="",
+            bybit_proxy="",
+            ai_default_provider="deepseek",
+            ai_default_base_url="https://api.deepseek.com/v1",
+            ai_default_model="deepseek-chat",
+            tg_chat_id="",
+            tg_proxy="",
+            config_revision=1,
+        )
 
     return _build_config_out(cfg)
 
@@ -130,6 +141,7 @@ def _build_config_out(cfg) -> SystemConfigOut:
         tg_chat_id=cfg.tg_chat_id or "",
         tg_proxy=cfg.tg_proxy or "",
         encryption_warning=warning,
+        config_revision=int(getattr(cfg, "config_revision", 1) or 1),
         updated_at=cfg.updated_at,
     )
 
@@ -195,6 +207,7 @@ def update_config(data: SystemConfigUpdate, db: Session = Depends(get_db)):
     if data.tg_proxy is not None:
         cfg.tg_proxy = data.tg_proxy
 
+    cfg.config_revision = func.coalesce(SystemConfig.config_revision, 0) + 1
     db.commit()
     db.refresh(cfg)
 
