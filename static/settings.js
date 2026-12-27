@@ -1,7 +1,9 @@
 let savedEnvironment;
+let savedConfigRevision;
 const accountForm = document.getElementById('configForm');
 const simSwitch = document.getElementById('simSwitch');
 savedEnvironment = simSwitch.checked;
+savedConfigRevision = accountForm && accountForm.dataset.configRevision ? Number(accountForm.dataset.configRevision) : undefined;
 const secretNames = new Set(['okx_live_api_key','okx_live_secret_key','okx_live_passphrase','okx_sim_api_key','okx_sim_secret_key','okx_sim_passphrase','ai_default_api_key','tg_bot_token','binance_live_api_key','binance_live_secret_key','binance_sim_api_key','binance_sim_secret_key','bybit_live_api_key','bybit_live_secret_key','bybit_sim_api_key','bybit_sim_secret_key']);
 let revealOther = false;
 function toggleSimWarning(){
@@ -23,6 +25,9 @@ window.syncSavedEnvironmentFromConfig = function(config) {
   }
   const wasDirty = accountForm && accountForm.dataset.dirty === 'true';
   savedEnvironment = config.okx_simulated;
+  if (typeof config.config_revision === 'number') {
+    savedConfigRevision = config.config_revision;
+  }
   if (!wasDirty && simSwitch) {
     simSwitch.checked = config.okx_simulated;
   }
@@ -45,6 +50,9 @@ async function saveSection(event,form){
     const config = (typeof window.submitSystemConfigUpdate === 'function')
       ? await window.submitSystemConfigUpdate(payload, 'settings')
       : await api('PUT','/system/config',payload);
+    if (config && typeof config.config_revision === 'number') {
+      savedConfigRevision = config.config_revision;
+    }
     if(form.dataset.section==='account'){
       savedEnvironment=config.okx_simulated;
       document.getElementById('savedLiveWarning')?.classList.toggle('d-none',config.okx_simulated);
@@ -66,12 +74,14 @@ async function testTelegram(button){
   try{const data=await api('POST','/system/test-telegram',Object.fromEntries(fd));result.textContent=data.message;result.classList.add(data.ok?'text-success':'text-danger');}catch(error){result.textContent='测试消息发送失败：'+error.message+'。请检查机器人、接收人和代理设置。';result.classList.add('text-danger');}finally{setLoading(button,false);}
 }
 function renderPositionMode(mode){document.getElementById('positionModeBadge').textContent=mode==='long_short_mode'?'双向持仓':'单向持仓';document.getElementById('positionModeSelect').value=mode;}
-async function loadPositionMode(){try{const data=await api('GET','/system/position-mode');renderPositionMode(data.mode);}catch(error){document.getElementById('positionModeBadge').textContent='读取失败';document.getElementById('positionModeTip').textContent='无法读取已保存账户的持仓模式：'+error.message;}}
+function getSavedOkxEnv(){return savedEnvironment===false?'live':'demo';}
+async function loadPositionMode(){const env=getSavedOkxEnv();try{const data=await api('GET',`/system/position-mode?environment=${encodeURIComponent(env)}`);renderPositionMode(data.mode);}catch(error){document.getElementById('positionModeBadge').textContent='读取失败';document.getElementById('positionModeTip').textContent='无法读取已保存账户的持仓模式：'+error.message;}}
 async function setPositionMode(){
   const mode=document.getElementById('positionModeSelect').value;const label=mode==='long_short_mode'?'双向持仓':'单向持仓';
-  if(!await confirmAction({title:'修改账户持仓模式',detail:`将已保存账户切换为${label}，会直接修改交易所账户设置。存在持仓或挂单时，交易所可能拒绝操作。此操作不使用尚未保存的账户配置。`,confirmText:'应用持仓模式',danger:true}))return;
+  const env=getSavedOkxEnv();const envLabel=env==='live'?'实盘 · 涉及真实资金':'模拟盘';
+  if(!await confirmAction({title:`修改账户持仓模式（OKX · ${envLabel}）`,detail:`将已保存的 OKX ${envLabel}账户切换为${label}，会直接修改交易所账户设置。存在持仓或挂单时，交易所可能拒绝操作。此操作不使用尚未保存的账户配置。`,confirmText:'应用持仓模式',danger:true}))return;
   const button=document.getElementById('setPositionModeBtn');setLoading(button,true);
-  try{const data=await api('PUT','/system/position-mode',{mode});renderPositionMode(data.mode||mode);document.getElementById('positionModeTip').textContent=data.message||'持仓模式已更新';}catch(error){document.getElementById('positionModeTip').textContent='切换失败：'+error.message;}finally{setLoading(button,false);}
+  try{const payload={mode,environment:env};if(typeof savedConfigRevision==='number'&&!Number.isNaN(savedConfigRevision))payload.expected_config_revision=savedConfigRevision;const data=await api('PUT','/system/position-mode',payload);renderPositionMode(data.mode||mode);document.getElementById('positionModeTip').textContent=data.message||'持仓模式已更新';}catch(error){document.getElementById('positionModeTip').textContent='切换失败：'+error.message;}finally{setLoading(button,false);}
 }
 toggleSimWarning();
 document.getElementById('advancedSettings').addEventListener('toggle',function(){if(this.open)loadPositionMode();});

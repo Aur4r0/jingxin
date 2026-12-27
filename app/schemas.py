@@ -293,9 +293,15 @@ class EquitySnapshotOut(BaseModel):
 
 class ManualCloseRequest(BaseModel):
     symbol: str
-    side: str  # long / short
-    exchange: str = "okx"
+    side: str  # 服务端严格归一化并校验仅允许 "long" | "short"
+    exchange: Optional[str] = None
     environment: Optional[str] = None
+    account_id: Optional[str] = None
+    position_id: Optional[int] = None
+    expected_config_revision: Optional[int] = None
+    confirm_live: Optional[bool] = None
+    idempotency_key: Optional[str] = None
+    cancel_tpsl_if_flat: bool = True
 
 
 class RunStrategyRequest(BaseModel):

@@ -8,7 +8,6 @@ from app.models import StrategyLog, Trade, Position, EquitySnapshot, get_db
 from app.schemas import (
     StrategyLogOut, TradeOut, PositionOut, EquitySnapshotOut, ManualCloseRequest,
 )
-from app.exchange import close_position as exchange_close_position, fetch_positions
 from app.engine import sync_positions
 
 router = APIRouter(prefix="/api", tags=["trading"])
@@ -191,119 +190,351 @@ def sync_positions_now():
         raise HTTPException(500, f"同步失败: {str(e)}")
 
 
+def _norm_pos_side(raw_side) -> str:
+    s = str(raw_side or "").strip().lower()
+    if s in ("buy", "long"):
+        return "long"
+    if s in ("sell", "short"):
+        return "short"
+    return s
+
+
 @router.post("/positions/close")
 def manual_close(data: ManualCloseRequest, db: Session = Depends(get_db)):
-    """Manually close a position on its bound exchange and environment (P0-01)."""
+    """Manually close a position strictly via bound ExecutionContext + ExchangeAdapter (W-08)."""
+    import hashlib
+    import json
     from decimal import Decimal
     from app.adapters.base import to_canonical_swap_symbol
     from app.adapters.factory import get_adapter
     from app.decimal_utils import to_decimal
+    from app.exceptions import ConfigurationError, OrderUnknownError, redact_sensitive
     from app.execution.context import build_execution_context, normalize_environment, normalize_exchange
-    from app.models import SystemConfig
+    from app.models import ExecutionIntent, RiskEvent, SystemConfig
 
-    venue = normalize_exchange(getattr(data, "exchange", None) or "okx")
-    cfg = db.query(SystemConfig).first()
-    env = normalize_environment(
-        data.environment or ("demo" if (cfg is None or bool(cfg.okx_simulated)) else "live")
-    )
+    # Step 1: Strict input normalization & whitelist validation
+    side = str(data.side or "").strip().lower()
+    if side not in ("long", "short"):
+        raise HTTPException(400, f"无效的持仓方向: {data.side!r}（仅支持 long / short）")
+
     norm_sym = to_canonical_swap_symbol(data.symbol)
+    if not norm_sym:
+        raise HTTPException(400, "交易对不能为空")
 
-    # Find position in DB
+    # Step 2: Read SystemConfig & freeze scope (Fail-Closed)
+    cfg = db.query(SystemConfig).first()
+    if cfg is None:
+        raise HTTPException(409, "系统配置未初始化，无法执行手动平仓")
+
+    current_rev = int(getattr(cfg, "config_revision", 1) or 1)
+    if data.expected_config_revision is not None and int(data.expected_config_revision) != current_rev:
+        raise HTTPException(409, "配置已变更，请刷新页面核对环境后重试")
+
+    if data.account_id is not None and str(data.account_id).strip().upper() == "LEGACY":
+        raise HTTPException(409, "该持仓为历史未归属记录（LEGACY），请先执行持仓同步确认真实账户归属")
+
+    pos_by_id = None
+    if data.position_id is not None:
+        pos_by_id = db.query(Position).filter(Position.id == data.position_id).first()
+        if pos_by_id is None:
+            raise HTTPException(404, "未找到指定的本地持仓记录")
+
+        pos_ex = str(getattr(pos_by_id, "exchange", "") or "").strip().lower()
+        pos_env = str(getattr(pos_by_id, "environment", "") or "").strip().lower()
+        pos_acct = str(getattr(pos_by_id, "account_id", "") or "").strip()
+        if (
+            pos_ex in ("", "legacy")
+            or pos_env not in ("demo", "live")
+            or not pos_acct
+            or pos_acct.upper() == "LEGACY"
+        ):
+            raise HTTPException(409, "该持仓为历史未归属记录（LEGACY），请先执行持仓同步确认真实账户归属")
+
+        if to_canonical_swap_symbol(pos_by_id.symbol) != norm_sym or str(pos_by_id.side or "").strip().lower() != side:
+            raise HTTPException(409, "持仓记录与请求的交易对或方向不一致，请刷新页面后重试")
+
+        if data.exchange is not None and str(data.exchange).strip():
+            try:
+                req_ex = normalize_exchange(data.exchange)
+                pos_ex_norm = normalize_exchange(pos_ex)
+            except ConfigurationError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if req_ex != pos_ex_norm:
+                raise HTTPException(409, "持仓记录与请求的交易所不一致，请刷新页面后重试")
+
+        if data.environment is not None and str(data.environment).strip():
+            try:
+                req_env = normalize_environment(data.environment)
+                pos_env_norm = normalize_environment(pos_env)
+            except ConfigurationError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if req_env != pos_env_norm:
+                raise HTTPException(409, "持仓记录与请求的执行环境不一致，请刷新页面后重试")
+
+        if data.account_id is not None and str(data.account_id).strip():
+            if str(data.account_id).strip() != pos_acct:
+                raise HTTPException(409, "持仓记录与请求的账户标识不一致，请刷新页面后重试")
+
+    raw_exchange = (
+        data.exchange
+        if (data.exchange is not None and str(data.exchange).strip())
+        else (pos_by_id.exchange if pos_by_id is not None else "okx")
+    )
+    try:
+        venue = normalize_exchange(raw_exchange)
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+    if data.environment is not None and str(data.environment).strip():
+        try:
+            env = normalize_environment(data.environment)
+        except ConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from None
+    elif pos_by_id is not None:
+        try:
+            env = normalize_environment(pos_by_id.environment)
+        except ConfigurationError as exc:
+            raise HTTPException(409, str(exc)) from None
+    else:
+        if not bool(cfg.okx_simulated):
+            raise HTTPException(409, "当前为实盘模式，手动平仓必须显式指定 environment='live' 并确认实盘操作")
+        env = "demo"
+
+    # Step 3: Build immutable ExecutionContext + VenueCredentials (unified across all exchanges)
+    try:
+        ctx, creds = build_execution_context(cfg, exchange=venue, environment=env)
+        creds.require_complete()
+    except Exception as exc:
+        raise HTTPException(409, redact_sensitive(exc)) from None
+
+    expected_acct = (
+        str(data.account_id).strip()
+        if (data.account_id is not None and str(data.account_id).strip())
+        else (str(pos_by_id.account_id).strip() if pos_by_id is not None else "")
+    )
+    if expected_acct and expected_acct != ctx.account_id:
+        raise HTTPException(409, "账户配置已变更（account_id 不匹配），请刷新页面核对账户后重试")
+
+    # Step 4: Live double guardrail
+    if ctx.is_live and data.confirm_live is not True:
+        raise HTTPException(409, "实盘平仓涉及真实资金，请传入 confirm_live=true 确认")
+
+    # Step 5: Obtain bound ExchangeAdapter & verify real-time exchange position quantity
+    try:
+        adapter = get_adapter(ctx, creds, public_only=False)
+    except Exception as exc:
+        raise HTTPException(409, f"无法初始化交易所适配器: {redact_sensitive(exc)}") from None
+
     pos = db.query(Position).filter(
+        Position.exchange == ctx.exchange,
+        Position.environment == ctx.environment,
+        Position.account_id == ctx.account_id,
         Position.symbol == norm_sym,
-        Position.side == data.side,
+        Position.side == side,
     ).first()
 
-    strategy_id = None
+    try:
+        exchange_pos = adapter.fetch_positions(norm_sym)
+    except Exception as exc:
+        raise HTTPException(502, f"查询交易所实时持仓失败，已中止平仓: {redact_sensitive(exc)}") from None
+
+    live_qty = Decimal("0")
     entry_price = 0.0
+    for p in exchange_pos or []:
+        if to_canonical_swap_symbol(p.get("symbol", "")) == norm_sym and _norm_pos_side(p.get("side")) == side:
+            qty_part = abs(to_decimal(p.get("contracts"), default=Decimal("0")))
+            if qty_part > 0:
+                live_qty += qty_part
+                if entry_price <= 0:
+                    entry_price = _to_float(p.get("entryPrice"), 0.0)
 
-    adapter = None
-    ctx = None
-    if venue != "okx":
-        ctx, creds = build_execution_context(cfg, exchange=venue, environment=env)
-        adapter = get_adapter(ctx, creds, public_only=False)
+    if live_qty <= 0:
+        try:
+            sync_positions(exchange=ctx.exchange, environment=ctx.environment)
+        except Exception:
+            pass
+        raise HTTPException(404, "交易所当前无该方向持仓，已尝试刷新本地记录")
 
-    if not pos or pos.size <= 0:
-        # Try fetching from exchange directly
-        exchange_pos = adapter.fetch_positions() if adapter is not None else fetch_positions()
-        target = None
-        for p in exchange_pos:
-            if to_canonical_swap_symbol(p.get("symbol", "")) == norm_sym and str(p.get("side", "")).lower() == data.side:
-                target = p
-                break
-        if not target:
-            raise HTTPException(404, "未找到该持仓")
-        amount = _to_float(target.get("contracts"), 0.0)
-        entry_price = _to_float(target.get("entryPrice"), 0.0)
-    else:
-        amount = pos.size
+    if entry_price <= 0 and pos is not None:
         entry_price = _to_float(pos.avg_price, 0.0)
-        strategy_id = pos.strategy_id
+    amount = float(live_qty)
 
-    if amount <= 0:
-        raise HTTPException(400, "持仓数量无效，无法平仓")
+    # Step 6: Scoped strategy_id attribution (never cross-scope or cross-side)
+    strategy_id = pos.strategy_id if pos is not None else None
+    if strategy_id is None:
+        matched_intent = db.query(ExecutionIntent).filter(
+            ExecutionIntent.exchange == ctx.exchange,
+            ExecutionIntent.environment == ctx.environment,
+            ExecutionIntent.account_id == ctx.account_id,
+            ExecutionIntent.symbol == norm_sym,
+            ExecutionIntent.side == side,
+            ExecutionIntent.action.in_(["open_long", "open_short"]),
+            ExecutionIntent.strategy_id.isnot(None),
+        ).order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc()).first()
+        if matched_intent is not None:
+            strategy_id = matched_intent.strategy_id
 
     if strategy_id is None:
         matched_open = db.query(Trade).filter(
+            Trade.exchange == ctx.exchange,
+            Trade.environment == ctx.environment,
+            Trade.account_id == ctx.account_id,
+            Trade.account_id != "LEGACY",
             Trade.action == "open",
             Trade.symbol == norm_sym,
-            Trade.side == data.side,
-        ).order_by(Trade.created_at.desc()).first()
-        if matched_open:
+            Trade.side == side,
+        ).order_by(Trade.created_at.desc(), Trade.id.desc()).first()
+        if matched_open is not None:
             strategy_id = matched_open.strategy_id
 
-    if strategy_id is None:
-        matched_any = db.query(Trade).filter(
-            Trade.action == "open",
-            Trade.symbol == norm_sym,
-        ).order_by(Trade.created_at.desc()).first()
-        if matched_any:
-            strategy_id = matched_any.strategy_id
+    # Step 7: Submit reduce-only close order with idempotent client_order_id + OrderUnknownError handling
+    idem_seed = (data.idempotency_key or "").strip() or ctx.execution_id
+    cid_hash = hashlib.sha256(
+        f"mc:{ctx.exchange}:{ctx.environment}:{ctx.account_id}:{norm_sym}:{side}:{idem_seed}".encode("utf-8")
+    ).hexdigest()[:24]
+    cid = f"jxM{cid_hash}"[:32]
 
     try:
-        if adapter is not None:
-            order = adapter.close_position(norm_sym, data.side, to_decimal(amount))
-        else:
-            order = exchange_close_position(norm_sym, data.side, amount)
-        order_dict = _as_dict(order)
-        trade_recorded = False
-        warning = ""
+        order = adapter.close_position(norm_sym, side, live_qty, client_order_id=cid)
+    except OrderUnknownError as exc:
+        err_msg = redact_sensitive(exc)
+        db.add(RiskEvent(
+            exchange=ctx.exchange,
+            environment=ctx.environment,
+            account_id=ctx.account_id,
+            strategy_id=strategy_id,
+            execution_id=ctx.execution_id,
+            event_type="manual_close_unknown",
+            severity="critical",
+            symbol=norm_sym,
+            message=f"手动平仓请求超时或状态未知: {err_msg}",
+            details_json=json.dumps({
+                "symbol": norm_sym,
+                "side": side,
+                "amount": str(live_qty),
+                "client_order_id": cid,
+                "status": "UNKNOWN",
+                "error": err_msg,
+            }, ensure_ascii=False),
+        ))
+        db.commit()
+        unknown_msg = "平仓请求已发出但交易所响应超时，请先核对交易所实际仓位，切勿盲目重复平仓"
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "UNKNOWN",
+                "message": unknown_msg,
+                "detail": unknown_msg,
+                "order_id": "",
+                "client_order_id": cid,
+                "exchange": ctx.exchange,
+                "environment": ctx.environment,
+                "account_id": ctx.account_id,
+                "trade_recorded": False,
+                "warning": f"状态未知（已保留原有保护单）：{err_msg}",
+            },
+        )
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(500, f"平仓失败: {redact_sensitive(exc)}") from None
 
+    order_dict = _as_dict(order)
+    warnings: list[str] = []
+    canceled_tpsl = 0
+
+    # Re-verify position is flat before canceling TP/SL protection orders
+    if data.cancel_tpsl_if_flat:
+        try:
+            post_positions = adapter.fetch_positions(norm_sym)
+            rem_qty = Decimal("0")
+            for pp in post_positions or []:
+                if to_canonical_swap_symbol(pp.get("symbol", "")) == norm_sym and _norm_pos_side(pp.get("side")) == side:
+                    rem_qty += abs(to_decimal(pp.get("contracts"), default=Decimal("0")))
+            if rem_qty <= 0:
+                try:
+                    canceled_tpsl = adapter.cancel_position_tpsl(norm_sym, side)
+                except Exception as tpsl_exc:
+                    warnings.append(f"仓位已归零，但清理保护单失败，请人工核对：{redact_sensitive(tpsl_exc)}")
+            else:
+                warnings.append(f"平仓后仍检测到剩余仓位 {rem_qty} 张，已保留原有保护单，请人工核对处理")
+        except Exception as verify_exc:
+            warnings.append(f"平仓后仓位复核失败，已保留原有保护单，请人工核对：{redact_sensitive(verify_exc)}")
+
+    # Step 8: Scoped Trade record + unconditional RiskEvent audit + scoped sync_positions
+    trade_recorded = False
+    try:
         if strategy_id is not None:
             close_price = _to_float(order_dict.get("price"), 0.0) or _to_float(order_dict.get("average"), 0.0) or entry_price
-
             trade = Trade(
                 strategy_id=strategy_id,
                 symbol=norm_sym,
-                side=data.side,
+                side=side,
                 action="close",
                 price=close_price,
                 quantity=amount,
                 order_id=order_dict.get("id", ""),
+                client_order_id=cid,
                 pnl=None,
                 status="submitted",
                 fee=_fee_cost(order_dict),
-                exchange=venue,
-                environment=env,
-                account_id=ctx.account_id if ctx is not None else "LEGACY",
+                exchange=ctx.exchange,
+                environment=ctx.environment,
+                account_id=ctx.account_id,
+                execution_id=ctx.execution_id,
             )
             db.add(trade)
-            db.commit()
             trade_recorded = True
         else:
-            warning = "已平仓，但未找到对应策略，未写入交易记录"
+            warnings.append("已平仓，但未找到同作用域对应策略，未写入交易记录")
 
-        if venue == "okx":
-            sync_positions()
-        return {
-            "message": f"已提交平仓请求 {venue.upper()} {norm_sym} {data.side}，成交结果以成交同步为准",
-            "order_id": order_dict.get("id", ""),
-            "trade_recorded": trade_recorded,
-            "warning": warning,
-        }
-    except Exception as e:
+        warning_text = "；".join(warnings)
+        db.add(RiskEvent(
+            exchange=ctx.exchange,
+            environment=ctx.environment,
+            account_id=ctx.account_id,
+            strategy_id=strategy_id,
+            execution_id=ctx.execution_id,
+            event_type="manual_close",
+            severity="warning" if ctx.is_demo else "critical",
+            symbol=norm_sym,
+            message=f"手动平仓 {ctx.exchange.upper()} {ctx.environment} {norm_sym} {side} qty={live_qty}",
+            details_json=json.dumps({
+                "exchange": ctx.exchange,
+                "environment": ctx.environment,
+                "account_id": ctx.account_id,
+                "symbol": norm_sym,
+                "side": side,
+                "amount": str(live_qty),
+                "order_id": order_dict.get("id", ""),
+                "client_order_id": cid,
+                "trade_recorded": trade_recorded,
+                "canceled_tpsl": canceled_tpsl,
+                "warning": warning_text,
+            }, ensure_ascii=False),
+        ))
+        db.commit()
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(500, f"平仓失败: {str(e)}")
+        raise HTTPException(500, f"平仓已提交但本地记账失败: {redact_sensitive(exc)}") from None
+
+    try:
+        sync_positions(exchange=ctx.exchange, environment=ctx.environment)
+    except Exception:
+        pass
+
+    env_label = "模拟盘" if ctx.is_demo else "实盘"
+    return {
+        "status": "SUBMITTED",
+        "message": f"已提交平仓请求 {ctx.exchange.upper()} ({env_label}) {norm_sym} {side}，成交结果以成交同步为准",
+        "order_id": order_dict.get("id", ""),
+        "client_order_id": cid,
+        "exchange": ctx.exchange,
+        "environment": ctx.environment,
+        "account_id": ctx.account_id,
+        "canceled_tpsl": canceled_tpsl,
+        "trade_recorded": trade_recorded,
+        "warning": warning_text,
+    }
 
 
 # ──────────── Equity ────────────

@@ -39,6 +39,10 @@ class EmergencyCloseRequest(BaseModel):
 
 
 class EmergencyResumeRequest(BaseModel):
+    exchanges: list[str] = []
+    environment: Optional[str] = None
+    account_id: Optional[str] = None
+    clear_all: bool = False
     reason: str = "用户手动解除紧急停止"
 
 
@@ -84,10 +88,22 @@ def api_resume_trading(
     req: Optional[EmergencyResumeRequest] = Body(default=None),
     db: Session = Depends(get_db),
 ):
-    """Explicitly clear persistent emergency stop (paused strategies remain disabled until manually re-enabled)."""
+    """Explicitly clear persistent emergency stop for the requested scope (paused strategies remain disabled until manually re-enabled)."""
+    from app.exceptions import ConfigurationError
+
     body = req or EmergencyResumeRequest()
     svc = EmergencyService(stop_job_callback=update_strategy_job)
-    return svc.resume_trading(db, reason=body.reason)
+    try:
+        return svc.resume_trading(
+            db,
+            exchanges=tuple(body.exchanges or ()),
+            environment=body.environment,
+            account_id=body.account_id,
+            clear_all=bool(body.clear_all),
+            reason=body.reason,
+        )
+    except ConfigurationError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @router.post("/reset-errors/{strategy_id}")

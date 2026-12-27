@@ -296,28 +296,174 @@ class EmergencyService:
         db.commit()
         return payload
 
-    def resume_trading(self, db, *, reason: str = "用户手动解除紧急停止") -> dict[str, Any]:
+    def resume_trading(
+        self,
+        db,
+        *,
+        exchanges: tuple[str, ...] = (),
+        environment: str | None = None,
+        account_id: str | None = None,
+        clear_all: bool = False,
+        reason: str = "用户手动解除紧急停止",
+    ) -> dict[str, Any]:
         cfg = db.query(SystemConfig).first()
-        if not cfg:
-            return {"ok": True, "emergency_stop_active": False, "message": "当前未处于紧急停止状态"}
-        cfg.emergency_stop_active = False
-        cfg.emergency_stop_reason = ""
-        cfg.emergency_stop_scope = "{}"
-        cfg.emergency_stop_at = None
+        if not cfg or not bool(getattr(cfg, "emergency_stop_active", False)):
+            return {"ok": True, "emergency_stop_active": False, "remaining_scopes": [], "message": "当前未处于紧急停止状态"}
+
+        req_exchanges = tuple(normalize_exchange(e) for e in exchanges if str(e or "").strip())
+        req_env = normalize_environment(environment) if (environment is not None and str(environment).strip()) else None
+        req_acct = account_id.strip() if (account_id is not None and str(account_id).strip()) else None
+        has_scope_filter = bool(req_exchanges or req_env or req_acct)
+
+        if clear_all or not has_scope_filter:
+            cfg.emergency_stop_active = False
+            cfg.emergency_stop_reason = ""
+            cfg.emergency_stop_scope = "{}"
+            cfg.emergency_stop_at = None
+            db.add(RiskEvent(
+                exchange="ALL",
+                environment="ALL",
+                account_id="ALL",
+                event_type="emergency_resume",
+                severity="info",
+                message=reason,
+                details_json=json.dumps({"clear_all": True, "remaining_scopes": []}, ensure_ascii=False),
+            ))
+            db.commit()
+            return {
+                "ok": True,
+                "emergency_stop_active": False,
+                "remaining_scopes": [],
+                "message": "已解除全局紧急停止状态（被暂停的策略仍需手动重新启用）",
+            }
+
+        existing_scopes = _parse_active_scopes(str(getattr(cfg, "emergency_stop_scope", "{}") or "{}"))
+        remaining: list[dict[str, Any]] = []
+        for sc in existing_scopes:
+            if not sc or sc.get("all_configured_accounts"):
+                if req_acct:
+                    remaining.append(sc)
+                    continue
+                # Split global lock so resuming one scope never unlocks other environments/exchanges
+                if req_env:
+                    other_env = "live" if req_env == "demo" else "demo"
+                    remaining.append({
+                        "exchanges": [],
+                        "environment": other_env,
+                        "account_id": None,
+                        "strategy_id": None,
+                        "all_configured_accounts": False,
+                    })
+                    if req_exchanges:
+                        rem_ex = [e for e in VALID_EXCHANGES if e not in req_exchanges]
+                        if rem_ex:
+                            remaining.append({
+                                "exchanges": rem_ex,
+                                "environment": req_env,
+                                "account_id": None,
+                                "strategy_id": None,
+                                "all_configured_accounts": False,
+                            })
+                elif req_exchanges:
+                    rem_ex = [e for e in VALID_EXCHANGES if e not in req_exchanges]
+                    if rem_ex:
+                        remaining.append({
+                            "exchanges": rem_ex,
+                            "environment": None,
+                            "account_id": None,
+                            "strategy_id": None,
+                            "all_configured_accounts": False,
+                        })
+                else:
+                    remaining.append(sc)
+                continue
+
+            sc_env = str(sc.get("environment") or "").strip().lower() or None
+            sc_acct = str(sc.get("account_id") or "").strip() or None
+            sc_exchanges = [str(e).strip().lower() for e in (sc.get("exchanges") or []) if str(e or "").strip()]
+
+            if req_env and sc_env and sc_env != req_env:
+                remaining.append(sc)
+                continue
+            if req_acct and (sc_acct is None or sc_acct != req_acct):
+                # Fail-Closed: never narrow or clear an all-accounts scope when only a single account_id is requested
+                remaining.append(sc)
+                continue
+
+            if req_env and sc_env is None:
+                # Scope covers both demo and live; preserve the other environment so live lock is never dropped
+                other_env = "live" if req_env == "demo" else "demo"
+                if not req_exchanges:
+                    updated = dict(sc)
+                    updated["environment"] = other_env
+                    remaining.append(updated)
+                else:
+                    base_ex = sc_exchanges if sc_exchanges else list(VALID_EXCHANGES)
+                    target_ex = [e for e in base_ex if e in req_exchanges]
+                    rem_ex = [e for e in base_ex if e not in req_exchanges]
+                    if rem_ex:
+                        remaining.append(dict(sc, exchanges=rem_ex))
+                    if target_ex:
+                        remaining.append(dict(sc, exchanges=target_ex, environment=other_env))
+                continue
+
+            if not req_exchanges:
+                # Entire matching env/account scope removed
+                continue
+
+            if sc_exchanges:
+                rem_ex = [e for e in sc_exchanges if e not in req_exchanges]
+            else:
+                rem_ex = [e for e in VALID_EXCHANGES if e not in req_exchanges]
+            if rem_ex:
+                updated = dict(sc)
+                updated["exchanges"] = rem_ex
+                remaining.append(updated)
+
+        deduped: list[dict[str, Any]] = []
+        for sc in remaining:
+            if sc not in deduped:
+                deduped.append(sc)
+
+        if not deduped:
+            cfg.emergency_stop_active = False
+            cfg.emergency_stop_reason = ""
+            cfg.emergency_stop_scope = "{}"
+            cfg.emergency_stop_at = None
+        else:
+            cfg.emergency_stop_active = True
+            cfg.emergency_stop_scope = (
+                json.dumps(deduped[0], ensure_ascii=False)
+                if len(deduped) == 1
+                else json.dumps({"scopes": deduped}, ensure_ascii=False)
+            )
+
+        resumed_desc = f"{','.join(req_exchanges) or 'ALL'}/{req_env or 'ALL'}"
         db.add(RiskEvent(
-            exchange="ALL",
-            environment="ALL",
-            account_id="ALL",
+            exchange=",".join(req_exchanges) or "ALL",
+            environment=req_env or "ALL",
+            account_id=req_acct or "ALL",
             event_type="emergency_resume",
             severity="info",
-            message=reason,
-            details_json="{}",
+            message=f"{reason}（作用域：{resumed_desc}）",
+            details_json=json.dumps({
+                "resumed_exchanges": list(req_exchanges),
+                "resumed_environment": req_env,
+                "resumed_account_id": req_acct,
+                "emergency_stop_active": bool(cfg.emergency_stop_active),
+                "remaining_scopes": deduped,
+            }, ensure_ascii=False),
         ))
         db.commit()
         return {
             "ok": True,
-            "emergency_stop_active": False,
-            "message": "已解除全局紧急停止状态（被暂停的策略仍需手动重新启用）",
+            "emergency_stop_active": bool(cfg.emergency_stop_active),
+            "remaining_scopes": deduped,
+            "message": (
+                f"已解除 {resumed_desc} 紧急停止状态（其他作用域仍保持锁定，被暂停的策略需手动重新启用）"
+                if cfg.emergency_stop_active
+                else f"已解除 {resumed_desc} 紧急停止状态（被暂停的策略仍需手动重新启用）"
+            ),
         }
 
     def close_all_positions(

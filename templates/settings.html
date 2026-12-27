@@ -4,7 +4,7 @@
 {% block content %}
 {{ heading('设置','按顺序配置账户、决策服务和通知。每个区域独立保存。','工作台 / 配置') }}
 <p id="savedLiveWarning" class="jx-alert {{ 'd-none' if config.okx_simulated else '' }}" role="alert">已保存的交易环境为实盘，启用的策略可能涉及真实资金。切换开关需保存后才生效。</p>
-<div class="settings-stack jx-settings"><section class="jx-panel jx-account-section"><div class="jx-section-head"><h2>01 · OKX 交易账户</h2><span>已配置不代表连接成功</span></div><form id="configForm" data-section="account" onsubmit="saveSection(event, this)"><p data-save-state class="jx-save-state" role="status">交易账户配置 · 密钥留空保留原值</p>
+<div class="settings-stack jx-settings"><section class="jx-panel jx-account-section"><div class="jx-section-head"><h2>01 · OKX 交易账户</h2><span>已配置不代表连接成功</span></div><form id="configForm" data-section="account" data-config-revision="{{ config.config_revision }}" onsubmit="saveSection(event, this)"><p data-save-state class="jx-save-state" role="status">交易账户配置 · 密钥留空保留原值</p>
   <!-- OKX API -->
   <div class="card mb-4">
     <div class="card-header"><i class="bi bi-key"></i> OKX API 配置</div>

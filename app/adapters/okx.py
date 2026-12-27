@@ -583,6 +583,18 @@ class OKXAdapter(ExchangeAdapter):
         except Exception as exc:
             raise classify_ccxt_error(exc, operation="get_position_mode") from None
 
+    def set_position_mode(self, mode: str) -> str:
+        try:
+            resp = self._client.privatePostAccountSetPositionMode({"posMode": mode})
+            code = str(resp.get("code", "")) if isinstance(resp, dict) else ""
+            if code not in ("0", ""):
+                raise OrderSubmissionError(f"切换持仓模式失败: {redact_sensitive(resp)}")
+            return self.get_position_mode()
+        except OrderSubmissionError:
+            raise
+        except Exception as exc:
+            raise classify_ccxt_error(exc, operation="set_position_mode") from None
+
     def close(self) -> None:
         try:
             self._client.session.close()
