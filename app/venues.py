@@ -1,26 +1,27 @@
-"""Unified multi-exchange adapter (OKX, Binance USDT-M, Bybit Linear Perpetual).
+"""Unified multi-exchange adapter facade (OKX, Binance USDT-M, Bybit Linear Perpetual).
 
-Design principles (fixing PointPivot's dual-stack issues):
-- OKX routes directly to app.exchange (single client cache, zero duplication).
-- Binance and Bybit use isolated, clean ccxt swap clients with strict demo/live separation.
-- Demo mode NEVER falls back to live credentials on any exchange.
-- Public OHLCV fetching never requires private API keys.
+All operations delegate to the isolated ExchangeAdapter layer in app.adapters.*
+with strict exchange and demo/live environment isolation.
 """
 
 from __future__ import annotations
 
 import logging
-import re
+from decimal import Decimal
 from typing import Any
 
-import ccxt
-
+from app.adapters.base import to_ccxt_swap_symbol
+from app.adapters.factory import get_adapter
 from app.config import decrypt_value
+from app.decimal_utils import to_decimal
+from app.execution.context import (
+    VALID_EXCHANGES as VALID_VENUES,
+    build_execution_context,
+    normalize_exchange as _normalize_ex,
+)
 from app.models import SessionLocal, SystemConfig
 
 logger = logging.getLogger(__name__)
-
-VALID_VENUES = ("okx", "binance", "bybit")
 
 
 def normalize_exchange(exchange: str | None) -> str:
@@ -32,17 +33,7 @@ def normalize_exchange(exchange: str | None) -> str:
 
 def to_ccxt_symbol(exchange: str, symbol: str) -> str:
     """Convert BTC-USDT-SWAP (or BTC/USDT:USDT) into the exchange's ccxt swap symbol."""
-    raw = str(symbol or "").strip().upper()
-    m = re.fullmatch(r"([A-Z0-9]+)-USDT-SWAP", raw)
-    if m:
-        return f"{m[1]}/USDT:USDT"
-    m2 = re.fullmatch(r"([A-Z0-9]+)/USDT:USDT", raw)
-    if m2:
-        return raw
-    m3 = re.fullmatch(r"([A-Z0-9]+)USDT", raw)
-    if m3:
-        return f"{m3[1]}/USDT:USDT"
-    return raw
+    return to_ccxt_swap_symbol(symbol)
 
 
 def _load_venue_creds(exchange: str, simulated: bool | None = None) -> dict[str, Any]:
@@ -62,41 +53,17 @@ def _load_venue_creds(exchange: str, simulated: bool | None = None) -> dict[str,
         db.close()
 
 
-def _build_ccxt_client(exchange: str, *, public_only: bool = False, simulated: bool | None = None):
-    ex = normalize_exchange(exchange)
-    creds = _load_venue_creds(ex, simulated=simulated)
-    proxy = creds.get("proxy", "")
-
-    if ex == "binance":
-        cfg: dict[str, Any] = {
-            "enableRateLimit": True,
-            "options": {"defaultType": "future"},
-        }
-        if not public_only:
-            cfg["apiKey"] = creds.get("api_key", "")
-            cfg["secret"] = creds.get("secret", "")
-        client = ccxt.binanceusdm(cfg)
-        if not public_only and creds.get("simulated"):
-            client.set_sandbox_mode(True)
-    elif ex == "bybit":
-        cfg = {
-            "enableRateLimit": True,
-            "options": {"defaultType": "linear"},
-        }
-        if not public_only:
-            cfg["apiKey"] = creds.get("api_key", "")
-            cfg["secret"] = creds.get("secret", "")
-        client = ccxt.bybit(cfg)
-        if not public_only and creds.get("simulated"):
-            # Bybit demo/testnet mode
-            client.enable_demo_trading(True) if hasattr(client, "enable_demo_trading") else client.set_sandbox_mode(True)
-    else:
-        raise ValueError(f"Unexpected venue {ex}")
-
-    if proxy:
-        client.session.proxies = {"http": proxy, "https": proxy}
-        client.session.verify = True
-    return client
+def _resolve_venue_adapter(exchange: str, *, public_only: bool = False, simulated: bool | None = None):
+    ex = _normalize_ex(exchange)
+    db = SessionLocal()
+    try:
+        cfg = db.query(SystemConfig).first()
+        use_sim = True if cfg is None else (bool(cfg.okx_simulated) if simulated is None else bool(simulated))
+        env = "demo" if use_sim else "live"
+        ctx, creds = build_execution_context(cfg, exchange=ex, environment=env)
+        return get_adapter(ctx, creds, public_only=public_only)
+    finally:
+        db.close()
 
 
 def fetch_public_ohlcv_venue(
@@ -110,130 +77,73 @@ def fetch_public_ohlcv_venue(
     if ex == "okx":
         from app.exchange import fetch_public_ohlcv
         return fetch_public_ohlcv(symbol, timeframe=timeframe, limit=limit, since=since)
-    client = _build_ccxt_client(ex, public_only=True)
-    ccxt_sym = to_ccxt_symbol(ex, symbol)
-    return client.fetch_ohlcv(ccxt_sym, timeframe=timeframe, since=since, limit=limit)
+    adapter = _resolve_venue_adapter(ex, public_only=True, simulated=True)
+    return adapter.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit, since=since)
 
 
 def fetch_balance_venue(exchange: str, simulated: bool | None = None) -> dict:
     ex = normalize_exchange(exchange)
-    if ex == "okx":
-        from app.exchange import fetch_balance
-        return fetch_balance()
-    client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-    return client.fetch_balance()
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.fetch_balance()
 
 
 def fetch_positions_venue(exchange: str, simulated: bool | None = None) -> list:
     ex = normalize_exchange(exchange)
-    if ex == "okx":
-        from app.exchange import fetch_positions
-        return fetch_positions()
-    client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-    positions = client.fetch_positions()
-    return [p for p in (positions or []) if p.get("contracts") and abs(float(p["contracts"])) > 0]
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.fetch_positions()
+
+
+def fetch_open_orders_venue(exchange: str, symbol: str | None = None, simulated: bool | None = None) -> list:
+    ex = normalize_exchange(exchange)
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.fetch_open_orders(symbol)
 
 
 def place_order_venue(
     exchange: str,
     symbol: str,
     side: str,
-    amount: float,
+    amount: float | Decimal,
     leverage: int,
     client_order_id: str = "",
     simulated: bool | None = None,
 ) -> dict:
     ex = normalize_exchange(exchange)
-    if ex == "okx":
-        from app.exchange import place_order
-        return place_order(symbol, side, amount, leverage, client_order_id=client_order_id)
-
-    client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-    ccxt_sym = to_ccxt_symbol(ex, symbol)
-    try:
-        client.set_leverage(leverage, ccxt_sym)
-    except Exception as exc:
-        logger.warning(f"Set leverage on {ex} {ccxt_sym} warning: {exc}")
-
-    order_side = "buy" if side == "long" else "sell"
-    params: dict[str, Any] = {}
-    if client_order_id:
-        params["clientOrderId" if ex == "binance" else "orderLinkId"] = client_order_id
-    return client.create_market_order(ccxt_sym, order_side, amount, params=params)
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.place_order(
+        symbol, side, to_decimal(amount), leverage, client_order_id=client_order_id
+    )
 
 
 def close_position_venue(
     exchange: str,
     symbol: str,
     side: str,
-    amount: float,
+    amount: float | Decimal,
     client_order_id: str = "",
     simulated: bool | None = None,
 ) -> dict:
     ex = normalize_exchange(exchange)
-    if ex == "okx":
-        from app.exchange import close_position
-        return close_position(symbol, side, amount, client_order_id=client_order_id)
-
-    client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-    ccxt_sym = to_ccxt_symbol(ex, symbol)
-    order_side = "sell" if side == "long" else "buy"
-    params: dict[str, Any] = {"reduceOnly": True}
-    if client_order_id:
-        params["clientOrderId" if ex == "binance" else "orderLinkId"] = client_order_id
-    return client.create_market_order(ccxt_sym, order_side, amount, params=params)
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.close_position(
+        symbol, side, to_decimal(amount), client_order_id=client_order_id
+    )
 
 
 def place_tp_sl_venue(
     exchange: str,
     symbol: str,
     side: str,
-    size: float,
-    tp_price: float,
-    sl_price: float,
+    size: float | Decimal,
+    tp_price: float | Decimal,
+    sl_price: float | Decimal,
     simulated: bool | None = None,
 ) -> dict:
     ex = normalize_exchange(exchange)
-    if ex == "okx":
-        from app.exchange import place_tp_sl
-        return place_tp_sl(symbol, side, size, tp_price, sl_price)
-
-    client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-    ccxt_sym = to_ccxt_symbol(ex, symbol)
-    close_side = "sell" if side == "long" else "buy"
-    res = {"tp_order_id": "", "sl_order_id": ""}
-
-    if ex == "bybit":
-        try:
-            client.set_trading_stop(ccxt_sym, params={
-                "takeProfit": str(tp_price),
-                "stopLoss": str(sl_price),
-                "tpslMode": "Full",
-            })
-            res["tp_order_id"] = "bybit-tpsl"
-            res["sl_order_id"] = "bybit-tpsl"
-        except Exception as exc:
-            logger.error(f"Bybit TP/SL failed for {ccxt_sym}: {exc}")
-        return res
-
-    # Binance USDT-M conditional TP/SL
-    try:
-        tp_ord = client.create_order(
-            ccxt_sym, "TAKE_PROFIT_MARKET", close_side, size,
-            params={"stopPrice": str(tp_price), "reduceOnly": True},
-        )
-        res["tp_order_id"] = str(tp_ord.get("id", ""))
-    except Exception as exc:
-        logger.error(f"Binance TP order failed for {ccxt_sym}: {exc}")
-    try:
-        sl_ord = client.create_order(
-            ccxt_sym, "STOP_MARKET", close_side, size,
-            params={"stopPrice": str(sl_price), "reduceOnly": True},
-        )
-        res["sl_order_id"] = str(sl_ord.get("id", ""))
-    except Exception as exc:
-        logger.error(f"Binance SL order failed for {ccxt_sym}: {exc}")
-    return res
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.place_tp_sl(
+        symbol, side, to_decimal(size), to_decimal(tp_price), to_decimal(sl_price)
+    )
 
 
 def cancel_position_tpsl_venue(
@@ -243,50 +153,41 @@ def cancel_position_tpsl_venue(
     simulated: bool | None = None,
 ) -> int:
     ex = normalize_exchange(exchange)
-    if ex == "okx":
-        from app.exchange import cancel_position_tpsl
-        return cancel_position_tpsl(symbol, side)
-    try:
-        client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-        ccxt_sym = to_ccxt_symbol(ex, symbol)
-        client.cancel_all_orders(ccxt_sym)
-        return 1
-    except Exception as exc:
-        logger.warning(f"Cancel TP/SL on {ex} {symbol} warning: {exc}")
-        return 0
+    adapter = _resolve_venue_adapter(ex, public_only=False, simulated=simulated)
+    return adapter.cancel_position_tpsl(symbol, side)
 
 
 def test_venue_connection(exchange: str, simulated: bool = True) -> dict[str, Any]:
     """Read-only connection test for OKX, Binance, or Bybit in sim or live mode."""
     ex = normalize_exchange(exchange)
     mode_label = "模拟盘" if simulated else "实盘"
+    env = "demo" if simulated else "live"
+
+    db = SessionLocal()
+    try:
+        cfg = db.query(SystemConfig).first()
+        ctx, creds = build_execution_context(cfg, exchange=ex, environment=env)
+    finally:
+        db.close()
+
+    if not creds.is_complete:
+        raise ValueError(f"{ex.upper()} {mode_label} 缺少完整 API 凭据，请先保存配置（严禁跨环境回退）")
+
+    adapter = get_adapter(ctx, creds, public_only=False)
+    balance = adapter.fetch_balance()
     if ex == "okx":
-        from app.exchange import get_exchange
         from app.engine import _extract_usdt_balance
-        balance = get_exchange().fetch_balance({"type": "swap"})
         equity, available = _extract_usdt_balance(balance)
-        return {
-            "ok": True,
-            "exchange": "okx",
-            "mode": mode_label,
-            "equity": round(equity, 2),
-            "available": round(available, 2),
-            "message": f"OKX {mode_label} 连接成功，权益 {equity:.2f} USDT",
-        }
+    else:
+        equity = float((balance.get("total") or {}).get("USDT") or 0.0)
+        available = float((balance.get("free") or {}).get("USDT") or 0.0)
 
-    creds = _load_venue_creds(ex, simulated=simulated)
-    if not creds["api_key"] or not creds["secret"]:
-        raise ValueError(f"{ex.upper()} {mode_label} 缺少 API Key 或 Secret Key，请先保存配置")
-
-    client = _build_ccxt_client(ex, public_only=False, simulated=simulated)
-    balance = client.fetch_balance()
-    total_usdt = float((balance.get("total") or {}).get("USDT") or 0.0)
-    free_usdt = float((balance.get("free") or {}).get("USDT") or 0.0)
     return {
         "ok": True,
         "exchange": ex,
+        "environment": env,
         "mode": mode_label,
-        "equity": round(total_usdt, 2),
-        "available": round(free_usdt, 2),
-        "message": f"{ex.upper()} {mode_label} 连接成功，USDT 权益 {total_usdt:.2f}，可用 {free_usdt:.2f}",
+        "equity": round(equity, 2),
+        "available": round(available, 2),
+        "message": f"{ex.upper()} {mode_label} 连接成功，USDT 权益 {equity:.2f}，可用 {available:.2f}",
     }

@@ -11,7 +11,9 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
+from app import __version__ as APP_VERSION
 from app.config import settings
+from app.migrations import SCHEMA_VERSION
 from app.models import init_db
 from app.engine import start_scheduler, stop_scheduler
 from app.routers import strategies, trading, system, pages, prompt_templates, strategy_docs, research, risk
@@ -58,7 +60,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="静心交易工作台",
-    version="1.0.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -139,4 +141,9 @@ app.include_router(pages.router)
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "version": "1.0.0"}
+    return {
+        "status": "ok",
+        "version": app.version,
+        "release_version": app.version,
+        "migration_target_version": SCHEMA_VERSION,
+    }

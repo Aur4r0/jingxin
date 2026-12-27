@@ -1,13 +1,27 @@
-"""OKX exchange client via ccxt"""
+"""OKX exchange client via ccxt (with immutable-key client cache and strict sim/live isolation)."""
 
+import hashlib
 import logging
+from threading import Lock, local
 import urllib3
 import ccxt
 from app.config import decrypt_value
+from app.exceptions import ExchangeConnectionError, MarketDataError, redact_sensitive
 from app.models import SessionLocal, SystemConfig
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
+_fetch_positions_scope_tls = local()
+
+
+def clear_last_fetched_positions_scope() -> None:
+    _fetch_positions_scope_tls.scope = None
+
+
+def consume_last_fetched_positions_scope() -> tuple[str, str, str] | None:
+    scope = getattr(_fetch_positions_scope_tls, "scope", None)
+    _fetch_positions_scope_tls.scope = None
+    return scope
 
 
 def _is_pos_side_error(error: Exception) -> bool:
@@ -15,15 +29,15 @@ def _is_pos_side_error(error: Exception) -> bool:
     return "Parameter posSide error" in message or '"sCode":"51000"' in message
 
 
-def _load_okx_config() -> dict:
-    """Load OKX credentials from DB (encrypted)"""
+def _load_okx_config(simulated: bool | None = None) -> dict:
+    """Load OKX credentials from DB (encrypted). Strictly isolates demo vs live."""
     db = SessionLocal()
     try:
         cfg = db.query(SystemConfig).first()
         if not cfg:
             return {}
 
-        use_sim = bool(cfg.okx_simulated)
+        use_sim = bool(cfg.okx_simulated) if simulated is None else bool(simulated)
         if use_sim:
             # 严格隔离模拟盘与实盘凭据，禁止回退到实盘密钥
             api_key = decrypt_value(cfg.okx_sim_api_key_enc)
@@ -45,45 +59,63 @@ def _load_okx_config() -> dict:
         db.close()
 
 
-# 缓存 exchange 实例，避免每次都 load_markets
-_exchange_cache: ccxt.okx | None = None
-_exchange_proxy: str = ""
+# 按 (simulated, account_fingerprint, config_version) 严格隔离缓存，绝不原地修改已创建的客户端凭据或请求头
+_exchange_cache_lock = Lock()
+_exchange_cache: dict[tuple[bool, str, str], ccxt.okx] = {}
 
 
-def get_exchange(load_markets: bool = True) -> ccxt.okx:
-    """Create or reuse an OKX exchange instance."""
-    global _exchange_cache, _exchange_proxy
+def invalidate_exchange_cache() -> int:
+    """Safely invalidate and close all cached OKX ccxt clients."""
+    with _exchange_cache_lock:
+        clients = list(_exchange_cache.values())
+        _exchange_cache.clear()
+    for client in clients:
+        try:
+            client.session.close()
+        except Exception:
+            pass
+    return len(clients)
 
-    creds = _load_okx_config()
-    options = {"defaultType": "swap"}
-    headers = {}
-    if creds.get("simulated", True):
-        headers["x-simulated-trading"] = "1"
 
+def get_exchange(load_markets: bool = True, simulated: bool | None = None) -> ccxt.okx:
+    """Create or reuse an OKX exchange instance isolated by (environment, account, config_version)."""
+    creds = _load_okx_config(simulated=simulated)
+    use_sim = bool(creds.get("simulated", True))
+    api_key = creds.get("api_key", "")
+    secret = creds.get("secret", "")
+    password = creds.get("password", "")
     proxy = creds.get("proxy", "")
 
-    # 如果代理配置变了，清除缓存
-    if _exchange_cache is not None and proxy != _exchange_proxy:
-        _exchange_cache = None
+    acct_fp = hashlib.sha256(f"okx:{'demo' if use_sim else 'live'}:{api_key}".encode("utf-8")).hexdigest()[:16]
+    cfg_ver = hashlib.sha256(f"{use_sim}|{api_key}|{secret}|{password}|{proxy}".encode("utf-8")).hexdigest()[:16]
+    cache_key = (use_sim, acct_fp, cfg_ver)
 
-    if _exchange_cache is not None:
-        # 更新凭证（可能被修改）
-        _exchange_cache.apiKey = creds.get("api_key", "")
-        _exchange_cache.secret = creds.get("secret", "")
-        _exchange_cache.password = creds.get("password", "")
-        _exchange_cache.headers = headers
-        return _exchange_cache
+    if load_markets:
+        with _exchange_cache_lock:
+            cached = _exchange_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+    options = {"defaultType": "swap"}
+    headers = {}
+    if use_sim:
+        headers["x-simulated-trading"] = "1"
 
     config = {
-        "apiKey": creds.get("api_key", ""),
-        "secret": creds.get("secret", ""),
-        "password": creds.get("password", ""),
+        "apiKey": api_key,
+        "secret": secret,
+        "password": password,
         "options": options,
         "headers": headers,
         "enableRateLimit": True,
     }
 
+    from app.execution.context import compute_account_id
+    env_name = "demo" if use_sim else "live"
+    exchange_scope = ("okx", env_name, compute_account_id("okx", env_name, api_key))
+
     exchange = ccxt.okx(config)
+    exchange._jx_scope = exchange_scope
     # 跳过私有 currencies 端点，避免无 API Key 时 load_markets 失败
     exchange.has["fetchCurrencies"] = False
 
@@ -101,7 +133,6 @@ def get_exchange(load_markets: bool = True) -> ccxt.okx:
 
     # 只加载 SWAP 市场，避免 ccxt 解析 SPOT 市场时的 NoneType bug
     try:
-        # 手动获取并解析，跳过解析失败的条目
         resp = exchange.publicGetPublicInstruments({"instType": "SWAP"})
         raw_markets = resp.get("data", [])
         parsed = []
@@ -113,13 +144,19 @@ def get_exchange(load_markets: bool = True) -> ccxt.okx:
         exchange.set_markets(parsed)
         logger.info(f"Loaded {len(parsed)} SWAP markets")
     except Exception as e:
-        logger.error(f"Failed to load SWAP markets: {e}")
-        # 市场加载失败，不缓存，下次重试
+        logger.error(f"Failed to load SWAP markets: {redact_sensitive(e)}")
         return exchange
 
-    _exchange_cache = exchange
-    _exchange_proxy = proxy
-    return exchange
+    with _exchange_cache_lock:
+        existing = _exchange_cache.get(cache_key)
+        if existing is not None:
+            try:
+                exchange.session.close()
+            except Exception:
+                pass
+            return existing
+        _exchange_cache[cache_key] = exchange
+        return exchange
 
 
 def _get_public_exchange() -> ccxt.okx:
@@ -163,13 +200,18 @@ def fetch_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 20) -> list:
 
 
 def fetch_ticker(symbol: str) -> dict:
-    """Fetch current ticker info"""
+    """Fetch current ticker info (Fail Closed: raises MarketDataError on failure)."""
     try:
         exchange = get_exchange()
-        return exchange.fetch_ticker(symbol)
+        ticker = exchange.fetch_ticker(symbol)
+        if not isinstance(ticker, dict) or not ticker:
+            raise MarketDataError(f"行情返回为空: {symbol}")
+        return ticker
+    except MarketDataError:
+        raise
     except Exception as e:
-        logger.error(f"Failed to fetch ticker for {symbol}: {e}")
-        return {}
+        logger.error(f"Failed to fetch ticker for {symbol}: {redact_sensitive(e)}")
+        raise MarketDataError(f"获取 {symbol} 行情失败: {redact_sensitive(e)}") from None
 
 
 def fetch_balance() -> dict:
@@ -193,6 +235,7 @@ def fetch_positions() -> list:
     from app.exchange_errors import explain
     try:
         exchange = get_exchange()
+        _fetch_positions_scope_tls.scope = getattr(exchange, "_jx_scope", None)
         positions = exchange.fetch_positions()
         if not isinstance(positions, list):
             raise RuntimeError("持仓返回格式错误")
@@ -253,14 +296,18 @@ def set_leverage(symbol: str, leverage: int, side: str = "long"):
 
 
 def fetch_open_orders(symbol: str) -> list:
-    """Fetch pending open orders for a symbol (used for exposure checks)."""
+    """Fetch pending open orders for a symbol (Fail Closed: raises on error, never fakes [])."""
     try:
         exchange = get_exchange()
         orders = exchange.fetch_open_orders(symbol)
-        return orders if isinstance(orders, list) else []
+        if not isinstance(orders, list):
+            raise ExchangeConnectionError(f"挂单返回格式错误: {symbol}")
+        return orders
+    except ExchangeConnectionError:
+        raise
     except Exception as e:
-        logger.debug(f"Failed to fetch open orders for {symbol}: {e}")
-        return []
+        logger.error(f"Failed to fetch open orders for {symbol}: {redact_sensitive(e)}")
+        raise ExchangeConnectionError(f"获取 {symbol} 未成交挂单失败: {redact_sensitive(e)}") from None
 
 
 def cancel_position_tpsl(symbol: str, side: str) -> int:

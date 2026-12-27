@@ -5,11 +5,30 @@ savedEnvironment = simSwitch.checked;
 const secretNames = new Set(['okx_live_api_key','okx_live_secret_key','okx_live_passphrase','okx_sim_api_key','okx_sim_secret_key','okx_sim_passphrase','ai_default_api_key','tg_bot_token','binance_live_api_key','binance_live_secret_key','binance_sim_api_key','binance_sim_secret_key','bybit_live_api_key','bybit_live_secret_key','bybit_sim_api_key','bybit_sim_secret_key']);
 let revealOther = false;
 function toggleSimWarning(){
-  document.getElementById('simLabel').textContent = `${simSwitch.checked===savedEnvironment?'已保存环境':'待保存环境'}：${simSwitch.checked ? '模拟盘' : '实盘'}${simSwitch.checked !== savedEnvironment ? '（尚未生效）' : ''}`;
+  const labelEl = document.getElementById('simLabel');
+  if (savedEnvironment === null) {
+    labelEl.textContent = `已保存环境未知 · 当前草稿：${simSwitch.checked ? '模拟盘' : '实盘'}（尚未确认）`;
+  } else {
+    labelEl.textContent = `${simSwitch.checked===savedEnvironment?'已保存环境':'待保存环境'}：${simSwitch.checked ? '模拟盘' : '实盘'}${simSwitch.checked !== savedEnvironment ? '（尚未生效）' : ''}`;
+  }
   document.getElementById('liveWarning').classList.toggle('d-none',simSwitch.checked);
   const sections = document.querySelectorAll('.credential-section');
   sections.forEach((section,index)=>{section.hidden = !revealOther && (simSwitch.checked ? index===0 : index===1);});
 }
+window.syncSavedEnvironmentFromConfig = function(config) {
+  if (!config || typeof config.okx_simulated !== 'boolean') {
+    savedEnvironment = null;
+    toggleSimWarning();
+    return;
+  }
+  const wasDirty = accountForm && accountForm.dataset.dirty === 'true';
+  savedEnvironment = config.okx_simulated;
+  if (!wasDirty && simSwitch) {
+    simSwitch.checked = config.okx_simulated;
+  }
+  document.getElementById('savedLiveWarning')?.classList.toggle('d-none', config.okx_simulated);
+  toggleSimWarning();
+};
 function showOtherCredentials(){revealOther=!revealOther;document.getElementById('otherCredentials').setAttribute('aria-expanded',String(revealOther));document.getElementById('otherCredentials').textContent=revealOther?'收起另一套账户凭据':'展开另一套账户凭据';toggleSimWarning();}
 function feedback(form,message,error=false){const el=form.querySelector(':scope > .settings-feedback');el.textContent=message;el.className=`settings-feedback ${error?'text-danger':'text-success'}`;el.setAttribute('role',error?'alert':'status');if(!error){form.dataset.dirty='false';const state=form.querySelector('[data-save-state]');if(state)state.textContent='已保存 · 连接状态以测试结果为准';}}
 async function saveSection(event,form){
@@ -18,13 +37,19 @@ async function saveSection(event,form){
   if(form.dataset.section==='account'){
     payload.okx_simulated=simSwitch.checked;
     if(payload.okx_simulated!==savedEnvironment){
-      if(!await confirmAction({title:`切换为${payload.okx_simulated?'模拟盘':'实盘'}`,detail:'保存后，启用中的策略后续执行将使用新环境；旧环境的持仓不会自动关闭或迁移。建议先暂停策略并检查两套账户。',confirmText:'确认切换',danger:!payload.okx_simulated}))return;
+      if(!await confirmAction({title:`切换为${payload.okx_simulated?'模拟盘':'实盘'}`,detail:'保存后，OKX 默认切换环境将更新（已独立绑定执行环境的策略不会自动改绑）；旧环境的持仓不会自动关闭或迁移。建议先检查两套账户。',confirmText:'确认切换',danger:!payload.okx_simulated}))return;
     }
   }
   setLoading(button,true);
   try{
-    const config=await api('PUT','/system/config',payload);
-    if(form.dataset.section==='account'){savedEnvironment=config.okx_simulated;document.getElementById('savedLiveWarning')?.classList.toggle('d-none',config.okx_simulated);toggleSimWarning();const label=document.getElementById('environmentLabel');label.textContent=config.okx_simulated?'OKX · 模拟盘':'OKX · 实盘';label.classList.toggle('pp-live',!config.okx_simulated);}
+    const config = (typeof window.submitSystemConfigUpdate === 'function')
+      ? await window.submitSystemConfigUpdate(payload, 'settings')
+      : await api('PUT','/system/config',payload);
+    if(form.dataset.section==='account'){
+      savedEnvironment=config.okx_simulated;
+      document.getElementById('savedLiveWarning')?.classList.toggle('d-none',config.okx_simulated);
+      toggleSimWarning();
+    }
     form.querySelectorAll('input[type="password"]').forEach(input=>{if(input.value){input.value='';input.placeholder='已设置，留空保留';}});
     const summary=form.closest('details')?.querySelector('summary span');
     if(summary && form.dataset.section==='ai')summary.textContent=`${config.ai_default_provider} · ${config.ai_default_model} · 点击编辑`;

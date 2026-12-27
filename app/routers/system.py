@@ -4,6 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import SystemConfig, get_db
@@ -31,10 +32,20 @@ def _is_okx_mode_switch_blocked(error_text: str) -> bool:
 def get_config(db: Session = Depends(get_db)):
     cfg = db.query(SystemConfig).first()
     if not cfg:
-        cfg = SystemConfig(id=1)
-        db.add(cfg)
-        db.commit()
-        db.refresh(cfg)
+        # Pure read-only: return transient defaults without mutating the database
+        cfg = SystemConfig(
+            id=1,
+            okx_simulated=True,
+            okx_proxy="",
+            binance_proxy="",
+            bybit_proxy="",
+            ai_default_provider="deepseek",
+            ai_default_base_url="https://api.deepseek.com/v1",
+            ai_default_model="deepseek-chat",
+            tg_chat_id="",
+            tg_proxy="",
+            config_revision=1,
+        )
 
     return _build_config_out(cfg)
 
@@ -48,6 +59,31 @@ def _secret_is_readable(encrypted: str | None) -> tuple[bool, bool]:
         return bool(decrypt_value(encrypted)), False
     except Exception:
         return False, True
+
+
+def okx_credentials_status(cfg) -> tuple[str, str]:
+    """Return read-only (sim_status, live_status) in {'configured', 'unconfigured', 'decrypt_failed'}."""
+    if cfg is None:
+        return "unconfigured", "unconfigured"
+    sim_checks = [
+        _secret_is_readable(cfg.okx_sim_api_key_enc),
+        _secret_is_readable(cfg.okx_sim_secret_key_enc),
+        _secret_is_readable(cfg.okx_sim_passphrase_enc),
+    ]
+    live_checks = [
+        _secret_is_readable(cfg.okx_api_key_enc),
+        _secret_is_readable(cfg.okx_secret_key_enc),
+        _secret_is_readable(cfg.okx_passphrase_enc),
+    ]
+
+    def _side_status(side_checks):
+        if any(failed for _, failed in side_checks):
+            return "decrypt_failed"
+        if all(ok for ok, _ in side_checks):
+            return "configured"
+        return "unconfigured"
+
+    return _side_status(sim_checks), _side_status(live_checks)
 
 
 def _build_config_out(cfg) -> SystemConfigOut:
@@ -75,6 +111,7 @@ def _build_config_out(cfg) -> SystemConfigOut:
         if broken
         else ""
     )
+    sim_cred_status, live_cred_status = okx_credentials_status(cfg)
     return SystemConfigOut(
         binance_live_api_key_set=checks["binance_live_api_key"][0],
         binance_live_secret_key_set=checks["binance_live_secret_key"][0],
@@ -92,6 +129,8 @@ def _build_config_out(cfg) -> SystemConfigOut:
         okx_sim_api_key_set=checks["okx_sim_api_key"][0],
         okx_sim_secret_key_set=checks["okx_sim_secret_key"][0],
         okx_sim_passphrase_set=checks["okx_sim_passphrase"][0],
+        okx_live_credentials_status=live_cred_status,
+        okx_sim_credentials_status=sim_cred_status,
         okx_simulated=cfg.okx_simulated,
         okx_proxy=cfg.okx_proxy or "",
         ai_default_provider=cfg.ai_default_provider or "deepseek",
@@ -102,6 +141,7 @@ def _build_config_out(cfg) -> SystemConfigOut:
         tg_chat_id=cfg.tg_chat_id or "",
         tg_proxy=cfg.tg_proxy or "",
         encryption_warning=warning,
+        config_revision=int(getattr(cfg, "config_revision", 1) or 1),
         updated_at=cfg.updated_at,
     )
 
@@ -167,8 +207,15 @@ def update_config(data: SystemConfigUpdate, db: Session = Depends(get_db)):
     if data.tg_proxy is not None:
         cfg.tg_proxy = data.tg_proxy
 
+    cfg.config_revision = func.coalesce(SystemConfig.config_revision, 0) + 1
     db.commit()
     db.refresh(cfg)
+
+    # Safely invalidate cached exchange/adapter clients on credential/env/proxy update (P0-02)
+    from app.adapters.factory import invalidate_adapter_cache
+    from app.exchange import invalidate_exchange_cache
+    invalidate_adapter_cache()
+    invalidate_exchange_cache()
 
     return _build_config_out(cfg)
 

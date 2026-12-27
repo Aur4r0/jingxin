@@ -99,16 +99,29 @@ class FullParityUnitTests(unittest.TestCase):
         self.assertEqual(r_csv2.status_code, 200)
         self.assertIn("策略名称", r_csv2.text)
 
-        with patch("app.exchange.fetch_positions", return_value=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1}]), \
-             patch("app.exchange.close_position", return_value={"id": "emg-1"}) as mock_close, \
-             patch("app.exchange.cancel_position_tpsl", return_value=2) as mock_cancel:
+        from unittest.mock import MagicMock
+        from app.adapters.factory import register_adapter_factory_override, clear_adapter_factory_overrides
+        fake_adapter = MagicMock()
+        fake_adapter.cancel_open_orders.return_value = 0
+        fake_adapter.fetch_positions.side_effect = [
+            [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1}],
+            [],
+        ]
+        fake_adapter.close_position.return_value = {"id": "emg-1", "status": "closed", "filled": 1}
+        fake_adapter.fetch_order.return_value = {"id": "emg-1", "status": "closed", "filled": 1}
+        fake_adapter.cancel_position_tpsl.return_value = 2
+        register_adapter_factory_override("okx", lambda ctx, creds, pub: fake_adapter)
+        try:
             r_close = client.post("/api/risk/close-all")
             self.assertEqual(r_close.status_code, 200)
             body = r_close.json()
             self.assertTrue(body["ok"])
             self.assertEqual(body["closed_count"], 1)
-            mock_close.assert_called_once()
-            mock_cancel.assert_called_once_with("BTC-USDT-SWAP", "long")
+            fake_adapter.close_position.assert_called_once()
+            fake_adapter.cancel_position_tpsl.assert_called_once_with("BTC-USDT-SWAP", "long")
+        finally:
+            clear_adapter_factory_overrides()
+            client.post("/api/risk/resume")
 
 
 if __name__ == "__main__":

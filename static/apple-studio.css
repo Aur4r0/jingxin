@@ -221,6 +221,12 @@ html[data-theme="dark"] .pp-env-thumb {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
 }
 
+.pp-env-segmented[data-mode="loading"] .pp-env-thumb,
+.pp-env-segmented[data-mode="unknown"] .pp-env-thumb {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .pp-env-segmented[data-mode="sim"] .pp-env-thumb {
   transform: translate3d(0, 0, 0);
 }
@@ -299,6 +305,11 @@ html[data-theme="dark"] .pp-env-segmented[data-mode="live"] .pp-env-thumb {
 
 .pp-env-hint.pp-live {
   color: var(--danger);
+  font-weight: 600;
+}
+
+.pp-env-hint.pp-unknown {
+  color: var(--warning);
   font-weight: 600;
 }
 

@@ -46,6 +46,7 @@ def api_run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
             start_date=req.start_date.strip(),
             end_date=req.end_date.strip(),
             db=db,
+            doc_slug=req.doc_slug.strip(),
             position_usdt=req.position_usdt,
             leverage=req.leverage,
             initial_equity=req.initial_equity,

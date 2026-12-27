@@ -64,6 +64,32 @@ def calc_risk_reward_ratio(
     return reward / risk
 
 
+def is_daily_loss_protection_active(strategy, *, environment: str = "") -> tuple[bool, str]:
+    """Authoritative contract distinguishing explicit disable vs 0% default (v2.1.2-rc3 Item A).
+
+    Rules:
+    - max_daily_loss_pct > 0 -> ALWAYS active (even if daily_loss_protection_enabled is False; Fail Closed on conflict).
+    - daily_loss_protection_enabled is True -> ALWAYS active (even if max_daily_loss_pct == 0).
+    - daily_loss_protection_enabled is False AND max_daily_loss_pct <= 0 -> explicitly disabled.
+    - daily_loss_protection_enabled is None AND max_daily_loss_pct <= 0:
+      - In 'live' environment: CANNOT infer disabled from 0% -> Fail Closed (active=True).
+      - In 'demo' / unset environment: legacy 0 = off fallback (active=False).
+    """
+    pct = float(getattr(strategy, "max_daily_loss_pct", 0.0) or 0.0)
+    explicit = getattr(strategy, "daily_loss_protection_enabled", None)
+    env = str(environment or getattr(strategy, "execution_environment", "") or "").strip().lower()
+
+    if pct > 0:
+        return True, ""
+    if explicit is True:
+        return True, "策略已显式启用日亏损保护 (daily_loss_protection_enabled=True)"
+    if explicit is False:
+        return False, ""
+    if env == "live":
+        return True, "实盘未显式关闭日亏损保护 (daily_loss_protection_enabled 未设为 False)，不得仅凭 0% 绕过账本可信校验"
+    return False, ""
+
+
 def check_open_risk(
     *,
     strategy,
@@ -76,11 +102,23 @@ def check_open_risk(
     equity: float,
     all_positions: list[dict],
     recent_open_time: datetime | None = None,
-    today_realized_pnl: float = 0.0,
+    today_realized_pnl: float | None = 0.0,
+    today_pnl_confirmed: bool = True,
+    today_pnl_unknown_reason: str = "",
+    emergency_stopped: bool = False,
+    emergency_stop_reason: str = "",
+    environment: str = "",
     now_utc: datetime | None = None,
 ) -> RiskDecision:
     """Run all pre-open risk checks. Returns RiskDecision(allowed=True) or rejection reason."""
     now = now_utc or datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # 0. Persistent emergency stop blocks all new risk-increasing opens
+    if emergency_stopped:
+        return RiskDecision(
+            False,
+            emergency_stop_reason or "系统处于紧急停止状态，禁止新增开仓",
+        )
 
     # 1. Leverage hard cap
     leverage = int(getattr(strategy, "leverage", 1) or 1)
@@ -127,15 +165,23 @@ def check_open_risk(
                 f"当前持仓数 {len(open_keys)} 已达策略上限 {max_positions}，已跳过开仓",
             )
 
-    # 5. Daily loss circuit breaker
+    # 5. Daily loss circuit breaker (explicit disable vs 0% Fail Closed contract, v2.1.2-rc3 Item A)
     max_daily_loss_pct = float(getattr(strategy, "max_daily_loss_pct", 0.0) or 0.0)
-    if max_daily_loss_pct > 0 and equity > 0:
-        loss_limit = equity * (max_daily_loss_pct / 100.0)
-        if today_realized_pnl <= -loss_limit:
+    dl_active, dl_default_reason = is_daily_loss_protection_active(strategy, environment=environment)
+    if dl_active:
+        if not today_pnl_confirmed or today_realized_pnl is None:
+            reason_parts = [p for p in (dl_default_reason, today_pnl_unknown_reason) if p]
             return RiskDecision(
                 False,
-                f"当日已实现亏损 {abs(today_realized_pnl):.2f} USDT 达到日亏损上限 {max_daily_loss_pct:.1f}%（{loss_limit:.2f} USDT），已熔断拦截",
+                "；".join(reason_parts) or "日亏损保护处于生效状态但当日盈亏数据无法确认，已 Fail Closed 拦截开仓",
             )
+        if max_daily_loss_pct > 0 and equity > 0:
+            loss_limit = equity * (max_daily_loss_pct / 100.0)
+            if today_realized_pnl <= -loss_limit:
+                return RiskDecision(
+                    False,
+                    f"当日已实现亏损 {abs(today_realized_pnl):.2f} USDT 达到日亏损上限 {max_daily_loss_pct:.1f}%（{loss_limit:.2f} USDT），已熔断拦截",
+                )
 
     # 6. Minimum risk/reward ratio
     min_rr = float(getattr(strategy, "min_rr_ratio", 0.0) or 0.0)

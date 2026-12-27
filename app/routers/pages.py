@@ -19,6 +19,7 @@ from app.routers.strategies import DEFAULT_PROMPT_TEMPLATE
 
 router = APIRouter(tags=["pages"])
 
+from app import __version__ as APP_VERSION
 from app.config import settings
 from app.security import verify_password
 
@@ -82,6 +83,7 @@ from app.ui_views import ui_number, ui_tone, utc_iso, position_pnl, execution_st
 
 templates.env.filters.update(ui_number=ui_number, ui_tone=ui_tone, utc_iso=utc_iso)
 templates.env.globals['execution_state'] = execution_state
+templates.env.globals['app_version'] = APP_VERSION
 
 
 # ─── Page Routes ─────────────────────────────────────
@@ -90,8 +92,7 @@ templates.env.globals['execution_state'] = execution_state
 def login_page(request: Request, next: str = "/overview"):
     if request.session.get("user") == LOGIN_USERNAME:
         return RedirectResponse(url=next or "/overview", status_code=303)
-    return templates.TemplateResponse("login.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "login.html", {
         "next": next or "/overview",
         "error": "",
     })
@@ -109,8 +110,7 @@ def login_submit(
         safe_next = next if next.startswith("/") and not next.startswith("//") and "\\" not in next else "/overview"
         return RedirectResponse(url=safe_next or "/overview", status_code=303)
 
-    return templates.TemplateResponse("login.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "login.html", {
         "next": next or "/overview",
         "error": "用户名或密码错误",
     }, status_code=400)
@@ -136,8 +136,7 @@ def strategies_page(request: Request, db: Session = Depends(get_db)):
     from sqlalchemy import func
     latest_ids = db.query(func.max(StrategyLog.id)).group_by(StrategyLog.strategy_id)
     recent = db.query(StrategyLog).filter(StrategyLog.id.in_(latest_ids)).all()
-    return templates.TemplateResponse("strategies.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategies.html", {
         "active_page": "strategies",
         "strategies": all_strategies, "recent_logs":{log.strategy_id:log for log in recent},
     })
@@ -145,8 +144,7 @@ def strategies_page(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/strategies/new")
 def strategy_new_page(request: Request, db: Session = Depends(get_db)):
-    return templates.TemplateResponse("strategy_edit.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategy_edit.html", {
         "active_page": "strategies",
         "is_new": True,
         "strategy": None,
@@ -189,8 +187,7 @@ def strategy_edit_page(strategy_id: int, request: Request, db: Session = Depends
     except (json.JSONDecodeError, TypeError):
         sv.scan_exclude_symbols = []
 
-    return templates.TemplateResponse("strategy_edit.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategy_edit.html", {
         "active_page": "strategies",
         "is_new": False,
         "strategy": sv,
@@ -221,8 +218,7 @@ def logs_page(
     strategies = db.query(Strategy.id, Strategy.name).order_by(Strategy.id.desc()).all()
     strategy_names = {s.id: s.name for s in strategies}
 
-    return templates.TemplateResponse("logs.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "logs.html", {
         "active_page": "logs",
         "logs": logs, "total":total, "page_size":page_size,
         "prev_url":link(max(1,page-1)), "next_url":link(min(total_pages,page+1)),
@@ -238,8 +234,28 @@ def logs_page(
 
 
 @router.get("/positions")
-def positions_page(request: Request, db: Session = Depends(get_db)):
-    positions = db.query(Position).all()
+def positions_page(
+    request: Request,
+    exchange: str | None = None,
+    environment: str | None = None,
+    account_id: str | None = None,
+    include_legacy: bool | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.execution.context import normalize_environment, normalize_exchange
+
+    q = db.query(Position)
+    scoped = any(v is not None and str(v).strip() for v in (exchange, environment, account_id))
+    if exchange:
+        q = q.filter(Position.exchange == normalize_exchange(exchange))
+    if environment:
+        q = q.filter(Position.environment == normalize_environment(environment))
+    if account_id:
+        q = q.filter(Position.account_id == account_id.strip())
+    allow_legacy = (not scoped) if include_legacy is None else bool(include_legacy)
+    if not allow_legacy:
+        q = q.filter(Position.account_id != "LEGACY")
+    positions = q.all()
     strategy_names = _strategy_name_map(db)
 
     cfg = db.query(SystemConfig.okx_simulated).first()
@@ -247,8 +263,7 @@ def positions_page(request: Request, db: Session = Depends(get_db)):
 
     from app.runtime_status import snapshot
     position_time = max((p.updated_at for p in positions if p.updated_at), default=None)
-    return templates.TemplateResponse("positions.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "positions.html", {
         "active_page": "positions",
         "positions": positions,
         "strategy_names": strategy_names,
@@ -311,8 +326,8 @@ def trades_page(
             sync_time = datetime.fromisoformat(last_success).astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
         except ValueError:
             pass
-    return templates.TemplateResponse("trades.html", {
-        **state, "request":request, "active_page":"trades", "trades":trades,
+    return templates.TemplateResponse(request, "trades.html", {
+        **state, "active_page":"trades", "trades":trades,
         "source":source, "ledger_error":error, "sync_status":sync, "sync_time":sync_time,
         "strategies":strategies,
         "strategy_names":{s.id: s.name for s in strategies}, "filter_strategy_id":selected_id,
@@ -358,8 +373,7 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
     cv.ai_default_base_url = cfg.ai_default_base_url or ""
     cv.ai_default_model = cfg.ai_default_model or "deepseek-chat"
 
-    return templates.TemplateResponse("settings.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "settings.html", {
         "active_page": "settings",
         "config": cv,
     })
@@ -367,48 +381,42 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/prompt-templates")
 def prompt_templates_page(request: Request):
-    return templates.TemplateResponse("prompt_templates.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "prompt_templates.html", {
         "active_page": "prompt_templates",
     })
 
 
 @router.get("/research")
 def research_page(request: Request):
-    return templates.TemplateResponse("backtest.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "backtest.html", {
         "active_page": "backtest",
     })
 
 
 @router.get("/strategy-docs")
 def strategy_docs_page(request: Request):
-    return templates.TemplateResponse("strategy_docs.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "strategy_docs.html", {
         "active_page": "strategy_docs",
     })
 
 
 @router.get("/backtest")
 def backtest_page(request: Request):
-    return templates.TemplateResponse("backtest.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "backtest.html", {
         "active_page": "backtest",
     })
 
 
 @router.get("/report")
 def report_page(request: Request):
-    return templates.TemplateResponse("report.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "report.html", {
         "active_page": "report",
     })
 
 
 @router.get("/risk")
 def risk_page(request: Request):
-    return templates.TemplateResponse("risk.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "risk.html", {
         "active_page": "risk",
     })
 
@@ -423,15 +431,59 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
     positions = db.query(Position).all()
     strategies = db.query(Strategy).all()
     logs = db.query(StrategyLog).order_by(StrategyLog.created_at.desc()).limit(5).all()
+    cfg = db.query(SystemConfig).first()
+    from app.routers.system import okx_credentials_status
+    if cfg is None or cfg.okx_simulated is None:
+        okx_env_mode = "unknown"
+    else:
+        sim_cred_status, live_cred_status = okx_credentials_status(cfg)
+        if not bool(cfg.okx_simulated):
+            okx_env_mode = (
+                "live_decrypt_failed" if live_cred_status == "decrypt_failed"
+                else "live" if live_cred_status == "configured"
+                else "live_unconfigured"
+            )
+        else:
+            okx_env_mode = (
+                "sim_decrypt_failed" if sim_cred_status == "decrypt_failed"
+                else "demo" if sim_cred_status == "configured"
+                else "unconfigured_default_demo"
+            )
+
+    seen_envs = set()
+    for p in positions:
+        e = (getattr(p, "environment", None) or "").strip().lower()
+        seen_envs.add(e if e in ("demo", "live") else "unknown")
+    snap_scopes = set()
+    for s in snapshots:
+        e = (getattr(s, "environment", None) or "").strip().lower()
+        seen_envs.add(e if e in ("demo", "live") else "unknown")
+        snap_scopes.add((
+            (getattr(s, "exchange", None) or "").strip().lower() or "unknown",
+            e if e in ("demo", "live") else "unknown",
+            (getattr(s, "account_id", None) or "").strip() or "LEGACY",
+        ))
+    for st in strategies:
+        e = (getattr(st, "execution_environment", None) or "").strip().lower()
+        seen_envs.add(e if e in ("demo", "live") else "unknown")
+    overview_scope = "mixed" if (len(seen_envs) > 1 or "unknown" in seen_envs) else "all"
+    chart_mixed = len(snap_scopes) > 1 or any(sc[1] == "unknown" or sc[2] == "LEGACY" for sc in snap_scopes)
+
     latest = snapshots[-1] if snapshots else None
-    from app.runtime_status import snapshot
-    return templates.TemplateResponse("overview.html", {
-        "request": request, "active_page": "overview", "latest": latest,
+    from app.runtime_status import evaluate_positions_pnl_trust, snapshot
+    pnl_trust = evaluate_positions_pnl_trust(positions, db=db)
+    position_pnl_trust = {p.id: pnl_trust["per_position"][id(p)] for p in positions}
+    return templates.TemplateResponse(request, "overview.html", {
+        "active_page": "overview", "latest": latest,
+        "okx_env_mode": okx_env_mode, "overview_scope": overview_scope,
+        "chart_mixed": chart_mixed,
         "positions": positions, "strategy_count": len(strategies),
         "enabled_count": sum(bool(s.enabled) for s in strategies),
-        "pnl": position_pnl(positions),
+        "pnl": pnl_trust["total_pnl"],
+        "pnl_status": pnl_trust["status"],
+        "position_pnl_trust": position_pnl_trust,
         "runtime": snapshot(),
         "logs": logs, "strategy_names": {s.id: s.name for s in strategies},
-        "chart_data": [{"time": s.timestamp.isoformat() + "Z", "equity": s.total_equity} for s in snapshots],
+        "chart_data": [] if chart_mixed else [{"time": s.timestamp.isoformat() + "Z", "equity": s.total_equity} for s in snapshots],
         "position_time": max((p.updated_at for p in positions if p.updated_at), default=None),
     })

@@ -39,7 +39,7 @@ def parse_fill(row, scope):
         raise ValueError('成交时间无效')
     filled_at = datetime.fromtimestamp(float(timestamp / 1000), timezone.utc).replace(tzinfo=None)
     optional = lambda field: None if row.get(field) in (None, '') else str(number(row[field]))
-    return dict(environment='demo', account_key=scope, symbol=symbol, order_id=oid, fill_id=fid,
+    return dict(exchange='okx', environment='demo', account_key=scope, symbol=symbol, order_id=oid, fill_id=fid,
                 bill_id=str(row.get('billId') or ''), side=row['side'], position_side=row.get('posSide') or '',
                 subtype=str(row.get('subType') or ''), price=str(price), contracts=str(quantity),
                 realized_pnl=optional('fillPnl'), fee_signed=optional('fee'), fee_currency=row.get('feeCcy') or '',
@@ -55,7 +55,7 @@ def store_fills(db, rows, scope):
             index_elements=['environment', 'account_key', 'symbol', 'order_id', 'fill_id']))
         added += result.rowcount
         if not result.rowcount:
-            existing = db.query(ExecutionFill).filter_by(environment='demo', account_key=scope,
+            existing = db.query(ExecutionFill).filter_by(exchange='okx', environment='demo', account_key=scope,
                 symbol=fill['symbol'], order_id=fill['order_id'], fill_id=fill['fill_id']).one()
             if number(existing.price) != number(fill['price']) or number(existing.contracts) != number(fill['contracts']):
                 raise ValueError('相同成交标识的数据冲突，本轮取消入库')
@@ -68,11 +68,24 @@ def store_fills(db, rows, scope):
 def sync_demo_fills(db):
     if not _sync_lock.acquire(blocking=False):
         raise ValueError('成交同步正在执行，请稍后刷新')
+    from app.accounting.pnl_service import LedgerSyncStatus, record_ledger_sync_state
+    from app.exceptions import redact_sensitive
     client = None
+    scope = None
+    attempt_at = datetime.now(timezone.utc).replace(tzinfo=None)
     try:
         cfg = db.query(SystemConfig).first()
         creds, scope = demo_credentials(cfg), account_key(cfg)
         proxy = cfg.okx_proxy
+        record_ledger_sync_state(
+            db,
+            exchange='okx',
+            environment='demo',
+            account_id=scope,
+            status=LedgerSyncStatus.SYNCING,
+            attempt_at=attempt_at,
+            commit=True,
+        )
         db.rollback()  # 释放读取事务，网络请求后重新核对账户配置。
         import ccxt
         client = ccxt.okx({'apiKey': creds[0], 'secret': creds[1], 'password': creds[2],
@@ -81,10 +94,23 @@ def sync_demo_fills(db):
         if proxy:
             client.session.proxies = {'http': proxy, 'https': proxy}
         # 首次导入最近七天，以后保留七天重叠窗口，补偿延迟与失败；不删除已有历史。
-        begin = int((datetime.now(timezone.utc) - timedelta(days=7)).timestamp() * 1000)
+        window_start_dt = (datetime.now(timezone.utc) - timedelta(days=7)).replace(tzinfo=None)
+        begin = int(window_start_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
         rows, complete = paged(client, 'trade/fills-history', {'instType': 'SWAP', 'begin': str(begin)}, 'billId', 10)
         if not complete:
-            raise ValueError('成交分页不完整，本轮未写入；请先用只读工具核对')
+            err_msg = '成交分页不完整，本轮未写入；请先用只读工具核对'
+            record_ledger_sync_state(
+                db,
+                exchange='okx',
+                environment='demo',
+                account_id=scope,
+                status=LedgerSyncStatus.PARTIAL,
+                attempt_at=attempt_at,
+                is_complete=False,
+                error_message=err_msg,
+                commit=True,
+            )
+            raise ValueError(err_msg)
         # 仅接受当前支持的 USDT SWAP；其他产品不计入 USDT 交易账本。
         supported = []
         for row in rows:
@@ -92,13 +118,55 @@ def sync_demo_fills(db):
                 supported.append(row)
         db.expire_all()
         if account_key(db.query(SystemConfig).first()) != scope:
-            raise ValueError('同步期间账户配置发生变化，本轮已取消')
+            err_msg = '同步期间账户配置发生变化，本轮已取消'
+            record_ledger_sync_state(
+                db,
+                exchange='okx',
+                environment='demo',
+                account_id=scope,
+                status=LedgerSyncStatus.FAILED,
+                attempt_at=attempt_at,
+                is_complete=False,
+                error_message=err_msg,
+                commit=True,
+            )
+            raise ValueError(err_msg)
         added = store_fills(db, supported, scope)
+        success_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        record_ledger_sync_state(
+            db,
+            exchange='okx',
+            environment='demo',
+            account_id=scope,
+            status=LedgerSyncStatus.OK,
+            attempt_at=attempt_at,
+            success_at=success_at,
+            covered_utc_day_start=window_start_dt,
+            covered_utc_day_end=success_at,
+            is_complete=True,
+            error_message='',
+            commit=False,
+        )
         db.commit()
         return {'added': added, 'received': len(supported), 'window_days': 7,
                 'message': f'同步成功，新增 {added} 笔成交；仅最近7天的 USDT 永续合约，不含资金费'}
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if scope and not str(exc).startswith('成交分页不完整') and not str(exc).startswith('同步期间账户配置发生变化'):
+            try:
+                record_ledger_sync_state(
+                    db,
+                    exchange='okx',
+                    environment='demo',
+                    account_id=scope,
+                    status=LedgerSyncStatus.FAILED,
+                    attempt_at=attempt_at,
+                    is_complete=False,
+                    error_message=redact_sensitive(exc),
+                    commit=True,
+                )
+            except Exception:
+                db.rollback()
         raise
     finally:
         try:

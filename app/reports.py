@@ -6,7 +6,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from app.models import EquitySnapshot, ExecutionFill
+from app.accounting.pnl_service import (
+    DEFAULT_MAX_SYNC_AGE_MINUTES,
+    LedgerSyncStatus,
+    get_scoped_ledger_sync_state,
+)
+from app.models import EquitySnapshot, ExecutionFill, LedgerSyncState
 
 
 def _dec(value: Any) -> Decimal | None:
@@ -25,21 +30,37 @@ def _fmt_bj(dt: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
     return (dt + timedelta(hours=8)).strftime(fmt)
 
 
-def build_ledger_report(db, days: int = 30) -> dict[str, Any]:
+def build_ledger_report(
+    db,
+    days: int = 30,
+    *,
+    exchange: str | None = None,
+    environment: str | None = None,
+    account_id: str | None = None,
+    aggregate: bool = True,
+    ledger_sync_confirmed: bool | None = None,
+    last_sync_at: datetime | None = None,
+    max_sync_age_minutes: int = DEFAULT_MAX_SYNC_AGE_MINUTES,
+) -> dict[str, Any]:
     """Build exact-decimal performance review from ExecutionFill and EquitySnapshot."""
     days = max(1, min(366, int(days)))
-    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    since = now_utc - timedelta(days=days)
 
-    fills = (
-        db.query(ExecutionFill)
-        .filter(ExecutionFill.filled_at >= since)
-        .order_by(ExecutionFill.filled_at.asc())
-        .all()
-    )
+    q = db.query(ExecutionFill).filter(ExecutionFill.filled_at >= since)
+    if not aggregate:
+        if exchange:
+            q = q.filter(ExecutionFill.exchange == exchange.strip().lower())
+        if environment:
+            q = q.filter(ExecutionFill.environment == environment.strip().lower())
+        if account_id:
+            q = q.filter(ExecutionFill.account_key == account_id.strip())
+    fills = q.order_by(ExecutionFill.filled_at.asc()).all()
 
     realized_total = Decimal("0")
     usdt_fee_total = Decimal("0")
     non_usdt_fees: dict[str, Decimal] = {}
+    missing_fields_count = 0
     win_count = 0
     loss_count = 0
     gross_profit = Decimal("0")
@@ -93,6 +114,8 @@ def build_ledger_report(db, days: int = 30) -> dict[str, Any]:
                     "fee_signed": str(fee.quantize(Decimal("0.0001"))) if fee is not None else "0.0000",
                     "fee_currency": fee_ccy,
                 })
+        else:
+            missing_fields_count += 1
 
         if fee is not None:
             if fee_ccy == "USDT":
@@ -101,6 +124,8 @@ def build_ledger_report(db, days: int = 30) -> dict[str, Any]:
                 m_entry["usdt_fee"] += fee
             elif fee_ccy:
                 non_usdt_fees[fee_ccy] = non_usdt_fees.get(fee_ccy, Decimal("0")) + fee
+        else:
+            missing_fields_count += 1
 
         step_net = (rpnl or Decimal("0")) + (fee if (fee is not None and fee_ccy == "USDT") else Decimal("0"))
         cum += step_net
@@ -117,15 +142,18 @@ def build_ledger_report(db, days: int = 30) -> dict[str, Any]:
     profit_factor = (
         round(float(gross_profit / gross_loss), 2)
         if gross_loss > 0
-        else (round(float(gross_profit), 2) if gross_profit > 0 else None)
+        else None
     )
 
-    snaps = (
-        db.query(EquitySnapshot)
-        .filter(EquitySnapshot.timestamp >= since)
-        .order_by(EquitySnapshot.timestamp.asc())
-        .all()
-    )
+    snaps_q = db.query(EquitySnapshot).filter(EquitySnapshot.timestamp >= since)
+    if not aggregate:
+        if exchange:
+            snaps_q = snaps_q.filter(EquitySnapshot.exchange == exchange.strip().lower())
+        if environment:
+            snaps_q = snaps_q.filter(EquitySnapshot.environment == environment.strip().lower())
+        if account_id:
+            snaps_q = snaps_q.filter(EquitySnapshot.account_id == account_id.strip())
+    snaps = snaps_q.order_by(EquitySnapshot.timestamp.asc()).all()
     eq_peak = 0.0
     eq_max_dd_pct = 0.0
     for s in snaps:
@@ -164,8 +192,106 @@ def build_ledger_report(db, days: int = 30) -> dict[str, Any]:
         for day, val in daily_cum.items()
     ]
 
+    sync_state_dict: dict[str, Any] = {}
+    if ledger_sync_confirmed is None:
+        if not aggregate and exchange and environment and account_id:
+            sync_info = get_scoped_ledger_sync_state(
+                db,
+                exchange=exchange,
+                environment=environment,
+                account_id=account_id,
+                now_utc=now_utc,
+                max_sync_age_minutes=max_sync_age_minutes,
+            )
+            sync_state_dict = sync_info.to_dict()
+            sync_status = sync_info.status.value
+            sync_trusted = sync_info.trusted
+            sync_reason = sync_info.reason
+        else:
+            # Aggregate view: inspect persisted LedgerSyncState rows (never global runtime_status)
+            scopes_from_fills = {(f.exchange, f.environment, f.account_key) for f in fills}
+            persisted_rows = db.query(LedgerSyncState).all()
+            all_scopes = scopes_from_fills | {(r.exchange, r.environment, r.account_id) for r in persisted_rows}
+            if not all_scopes:
+                sync_status = LedgerSyncStatus.NEVER_SYNCED.value
+                sync_trusted = False
+                sync_reason = "尚未有任何账户完成持久化成交账本同步（NEVER_SYNCED）"
+            else:
+                infos = [
+                    get_scoped_ledger_sync_state(
+                        db, exchange=sx, environment=senv, account_id=sacct,
+                        now_utc=now_utc, max_sync_age_minutes=max_sync_age_minutes,
+                    )
+                    for sx, senv, sacct in sorted(all_scopes)
+                ]
+                untrusted = [i for i in infos if not i.trusted]
+                if untrusted:
+                    first_bad = untrusted[0]
+                    sync_status = first_bad.status.value
+                    sync_trusted = False
+                    sync_reason = first_bad.reason
+                    sync_state_dict = first_bad.to_dict()
+                else:
+                    sync_status = LedgerSyncStatus.OK.value
+                    sync_trusted = True
+                    sync_reason = ""
+                    sync_state_dict = infos[0].to_dict()
+        if not sync_trusted:
+            data_status = sync_status
+            confirmed = False
+            trust_warning = sync_reason
+        elif non_usdt_fees or missing_fields_count > 0:
+            data_status = LedgerSyncStatus.PARTIAL.value
+            confirmed = False
+            parts = []
+            if non_usdt_fees:
+                parts.append(f"含未折算非 USDT 手续费({', '.join(sorted(non_usdt_fees.keys()))})")
+            if missing_fields_count > 0:
+                parts.append(f"含 {missing_fields_count} 处缺失成交字段")
+            trust_warning = "数据不完整：" + "，".join(parts)
+        else:
+            data_status = LedgerSyncStatus.OK.value
+            confirmed = True
+            trust_warning = ""
+    else:
+        sync_stale = (
+            last_sync_at is not None
+            and (now_utc - last_sync_at) > timedelta(minutes=max(1, int(max_sync_age_minutes)))
+        )
+        if ledger_sync_confirmed is False:
+            data_status = LedgerSyncStatus.FAILED.value
+            sync_status = LedgerSyncStatus.FAILED.value
+            confirmed = False
+            trust_warning = "成交账本同步失败，以下数据可能不完整，仅供参考"
+        elif sync_stale:
+            data_status = LedgerSyncStatus.STALE.value
+            sync_status = LedgerSyncStatus.STALE.value
+            confirmed = False
+            trust_warning = f"成交账本同步已超过 {max_sync_age_minutes} 分钟未更新，数据可能过期"
+        elif non_usdt_fees or missing_fields_count > 0:
+            data_status = LedgerSyncStatus.PARTIAL.value
+            sync_status = LedgerSyncStatus.PARTIAL.value
+            confirmed = False
+            parts = []
+            if non_usdt_fees:
+                parts.append(f"含未折算非 USDT 手续费({', '.join(sorted(non_usdt_fees.keys()))})")
+            if missing_fields_count > 0:
+                parts.append(f"含 {missing_fields_count} 处缺失成交字段")
+            trust_warning = "数据不完整：" + "，".join(parts)
+        else:
+            data_status = LedgerSyncStatus.OK.value
+            sync_status = LedgerSyncStatus.OK.value
+            confirmed = True
+            trust_warning = ""
+
     return {
         "days": days,
+        "data_status": data_status,
+        "sync_status": sync_status,
+        "ledger_sync_state": sync_state_dict,
+        "confirmed": confirmed,
+        "missing_fields_count": missing_fields_count,
+        "trust_warning": trust_warning,
         "fills_count": len(fills),
         "closed_pnl_events": closed_events,
         "win_count": win_count,

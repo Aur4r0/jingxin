@@ -7,12 +7,30 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.models import Strategy, get_db
+from app.risk.preflight import check_live_execution_gate
 from app.schemas import StrategyCreate, StrategyUpdate, StrategyOut
 from app.config import encrypt_value
 from app.engine import update_strategy_job, run_strategy
 from app.exchange import fetch_top_gainers
 
 router = APIRouter(prefix="/api/strategies", tags=["strategies"])
+
+
+def _enforce_live_activation_gate(db: Session, strategy_obj) -> None:
+    """Block enabling a live strategy unless live_enabled=True and critical Preflight passes."""
+    if not bool(getattr(strategy_obj, "enabled", False)):
+        return
+    env = (getattr(strategy_obj, "execution_environment", None) or "demo").strip().lower()
+    if env != "live":
+        return
+    ok, reason = check_live_execution_gate(
+        db,
+        strategy=strategy_obj,
+        environment="live",
+        require_credentials=True,
+    )
+    if not ok:
+        raise HTTPException(409, reason)
 
 
 def _strategy_to_out(s: Strategy) -> StrategyOut:
@@ -24,6 +42,8 @@ def _strategy_to_out(s: Strategy) -> StrategyOut:
     return StrategyOut(
         id=s.id, name=s.name, enabled=s.enabled,
         exchange=getattr(s, "exchange", None) or "okx",
+        execution_environment=getattr(s, "execution_environment", None) or "demo",
+        live_enabled=bool(getattr(s, "live_enabled", False)),
         ai_provider=s.ai_provider or "", ai_base_url=s.ai_base_url or "",
         ai_model=s.ai_model or "",
         prompt_template=s.prompt_template,
@@ -39,9 +59,12 @@ def _strategy_to_out(s: Strategy) -> StrategyOut:
         cooldown_minutes=getattr(s, "cooldown_minutes", 0) or 0,
         max_open_positions=getattr(s, "max_open_positions", 0) or 0,
         max_daily_loss_pct=getattr(s, "max_daily_loss_pct", 0.0) or 0.0,
+        daily_loss_protection_enabled=getattr(s, "daily_loss_protection_enabled", None),
         min_rr_ratio=getattr(s, "min_rr_ratio", 0.0) or 0.0,
         max_consecutive_errors=getattr(s, "max_consecutive_errors", 5) or 5,
         consecutive_errors=getattr(s, "consecutive_errors", 0) or 0,
+        last_error_reason=getattr(s, "last_error_reason", "") or "",
+        last_error_at=getattr(s, "last_error_at", None),
         doc_slug=getattr(s, "doc_slug", "") or "",
         scan_enabled=s.scan_enabled or False,
         scan_top_n=s.scan_top_n or 5,
@@ -167,6 +190,8 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
         name=data.name,
         enabled=data.enabled,
         exchange=(data.exchange or "okx").strip().lower(),
+        execution_environment=(data.execution_environment or "demo").strip().lower(),
+        live_enabled=bool(data.live_enabled),
         ai_provider=data.ai_provider,
         ai_api_key_enc=encrypt_value(data.ai_api_key) if data.ai_api_key else "",
         ai_base_url=data.ai_base_url,
@@ -184,6 +209,7 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
         cooldown_minutes=data.cooldown_minutes,
         max_open_positions=data.max_open_positions,
         max_daily_loss_pct=data.max_daily_loss_pct,
+        daily_loss_protection_enabled=data.daily_loss_protection_enabled,
         min_rr_ratio=data.min_rr_ratio,
         max_consecutive_errors=data.max_consecutive_errors,
         doc_slug=data.doc_slug,
@@ -194,6 +220,7 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
         scan_exclude_symbols=json.dumps(data.scan_exclude_symbols),
         use_ai=data.use_ai if data.use_ai is not None else True,
     )
+    _enforce_live_activation_gate(db, s)
     db.add(s)
     db.commit()
     db.refresh(s)
@@ -216,6 +243,10 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.enabled = data.enabled
     if data.exchange is not None:
         s.exchange = data.exchange.strip().lower() or "okx"
+    if data.execution_environment is not None:
+        s.execution_environment = data.execution_environment.strip().lower() or "demo"
+    if data.live_enabled is not None:
+        s.live_enabled = bool(data.live_enabled)
     if data.ai_provider is not None:
         s.ai_provider = data.ai_provider
     if data.ai_api_key is not None and data.ai_api_key:
@@ -250,6 +281,8 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.max_open_positions = data.max_open_positions
     if data.max_daily_loss_pct is not None:
         s.max_daily_loss_pct = data.max_daily_loss_pct
+    if data.daily_loss_protection_enabled is not None:
+        s.daily_loss_protection_enabled = data.daily_loss_protection_enabled
     if data.min_rr_ratio is not None:
         s.min_rr_ratio = data.min_rr_ratio
     if data.max_consecutive_errors is not None:
@@ -268,6 +301,12 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.scan_exclude_symbols = json.dumps(data.scan_exclude_symbols)
     if data.use_ai is not None:
         s.use_ai = data.use_ai
+
+    try:
+        _enforce_live_activation_gate(db, s)
+    except HTTPException:
+        db.rollback()
+        raise
 
     db.commit()
     db.refresh(s)
@@ -289,13 +328,18 @@ def delete_strategy(strategy_id: int, db: Session = Depends(get_db)):
 
 @router.post("/{strategy_id}/run")
 def run_strategy_now(strategy_id: int, db: Session = Depends(get_db)):
-    """Manually run a strategy immediately."""
+    """Manually run a strategy immediately through the exact same risk & live gate as scheduled runs."""
     s = db.query(Strategy).filter(Strategy.id == strategy_id).first()
     if not s:
         raise HTTPException(404, "策略不存在")
     try:
-        run_strategy(strategy_id)
-        return {"message": f"策略 '{s.name}' 已执行完成"}
+        result = run_strategy(strategy_id)
+        status_val = result.status.value if result is not None else "SKIPPED"
+        return {
+            "message": f"策略 '{s.name}' 已执行完成（状态：{status_val}）",
+            "status": status_val,
+            "error_message": result.error_message if result is not None else "",
+        }
     except Exception as e:
         raise HTTPException(500, f"策略执行失败: {str(e)}")
 
@@ -307,6 +351,11 @@ def toggle_strategy(strategy_id: int, db: Session = Depends(get_db)):
     if not s:
         raise HTTPException(404, "策略不存在")
     s.enabled = not s.enabled
+    try:
+        _enforce_live_activation_gate(db, s)
+    except HTTPException:
+        db.rollback()
+        raise
     db.commit()
     update_strategy_job(s.id)
     return {"enabled": s.enabled}

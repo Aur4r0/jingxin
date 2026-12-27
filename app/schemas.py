@@ -11,6 +11,8 @@ class StrategyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     enabled: bool = False
     exchange: str = "okx"
+    execution_environment: str = "demo"
+    live_enabled: bool = False
     ai_provider: str = ""
     ai_api_key: str = ""
     ai_base_url: str = ""
@@ -28,6 +30,7 @@ class StrategyCreate(BaseModel):
     cooldown_minutes: int = Field(0, ge=0, le=10080)
     max_open_positions: int = Field(0, ge=0, le=50)
     max_daily_loss_pct: float = Field(0.0, ge=0.0, le=100.0)
+    daily_loss_protection_enabled: Optional[bool] = None
     min_rr_ratio: float = Field(0.0, ge=0.0, le=20.0)
     max_consecutive_errors: int = Field(5, ge=1, le=50)
     doc_slug: str = ""
@@ -43,6 +46,8 @@ class StrategyUpdate(BaseModel):
     name: Optional[str] = None
     enabled: Optional[bool] = None
     exchange: Optional[str] = None
+    execution_environment: Optional[str] = None
+    live_enabled: Optional[bool] = None
     ai_provider: Optional[str] = None
     ai_api_key: Optional[str] = None
     ai_base_url: Optional[str] = None
@@ -60,6 +65,7 @@ class StrategyUpdate(BaseModel):
     cooldown_minutes: Optional[int] = Field(None, ge=0, le=10080)
     max_open_positions: Optional[int] = Field(None, ge=0, le=50)
     max_daily_loss_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    daily_loss_protection_enabled: Optional[bool] = None
     min_rr_ratio: Optional[float] = Field(None, ge=0.0, le=20.0)
     max_consecutive_errors: Optional[int] = Field(None, ge=1, le=50)
     doc_slug: Optional[str] = None
@@ -76,6 +82,8 @@ class StrategyOut(BaseModel):
     name: str
     enabled: bool
     exchange: str = "okx"
+    execution_environment: str = "demo"
+    live_enabled: bool = False
     ai_provider: str
     ai_base_url: str
     ai_model: str
@@ -92,9 +100,12 @@ class StrategyOut(BaseModel):
     cooldown_minutes: int = 0
     max_open_positions: int = 0
     max_daily_loss_pct: float = 0.0
+    daily_loss_protection_enabled: Optional[bool] = None
     min_rr_ratio: float = 0.0
     max_consecutive_errors: int = 5
     consecutive_errors: int = 0
+    last_error_reason: str = ""
+    last_error_at: Optional[datetime] = None
     doc_slug: str = ""
     scan_enabled: bool
     scan_top_n: int
@@ -165,6 +176,10 @@ class PositionOut(BaseModel):
     margin: float
     tp_price: Optional[float]
     sl_price: Optional[float]
+    exchange: str = "LEGACY"
+    environment: str = "LEGACY"
+    source_trusted: Optional[bool] = None
+    source_status: Optional[str] = None
     updated_at: datetime
 
     class Config:
@@ -247,6 +262,8 @@ class SystemConfigOut(BaseModel):
     okx_sim_api_key_set: bool
     okx_sim_secret_key_set: bool
     okx_sim_passphrase_set: bool
+    okx_live_credentials_status: str = "unconfigured"
+    okx_sim_credentials_status: str = "unconfigured"
     okx_simulated: bool
     okx_proxy: str
     ai_default_provider: str
@@ -257,6 +274,7 @@ class SystemConfigOut(BaseModel):
     tg_chat_id: str
     tg_proxy: str
     encryption_warning: str = ""
+    config_revision: int = 1
     updated_at: Optional[datetime]
 
 
@@ -276,6 +294,8 @@ class EquitySnapshotOut(BaseModel):
 class ManualCloseRequest(BaseModel):
     symbol: str
     side: str  # long / short
+    exchange: str = "okx"
+    environment: Optional[str] = None
 
 
 class RunStrategyRequest(BaseModel):

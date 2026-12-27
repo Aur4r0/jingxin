@@ -1,5 +1,42 @@
 # 更新记录
 
+## 2026-12-26 · v2.1.1 交易执行可靠性、并发一致性与生命周期恢复专项修复
+
+- **P0 关键业务逻辑缺陷修复**：
+  - **紧急停止竞态与线性化提交协调（P0-01）**：`is_emergency_stopped()` 改为独立短连接读取最新已提交数据库状态，消除 ORM 缓存与旧读快照陈旧问题；在 `AccountRiskCoordinator` 新增线性化最终提交授权边界 `authorize_risk_submission()` 与在途订单登记，阻止急停在行情/AI/挂单查询/预占后/提交前窗口漏单；在途/部分成交订单自动触发急停后对账、保护已成交部分并撤销剩余未成交单；多作用域急停改为合并存储不再互相覆盖。
+  - **反向平仓严格确认（P0-02）**：在账户级锁内刷新实时持仓与挂单，先撤销反向开仓挂单再提交只减仓平仓单；严格校验剩余仓位归零后才清理原保护单并刷新余额/仓位/风控额度，部分成交/零成交/撤单/超时/持仓延迟均保留保护单并禁止继续反向开仓。
+  - **实盘启用条件全链路强制校验（P0-03）**：分离环境解析与实盘授权（`check_live_open_authorization`），新增只读实盘执行门禁 `check_live_execution_gate()`，在策略创建/更新/启停 API、启动调度加载、手动/定时执行及 `runner.py` 强制拦截 `live_enabled=False` 或关键 Preflight 未通过的实盘开仓（严禁隐式切换模拟盘，保留只减仓能力）。
+  - **账本同步可信度修复（P0-04）**：修复 `pnl_service.py` 恒返回 `OK` 及忽略 `ledger_sync_confirmed=False` 的缺陷，统一区分 `OK` / `SYNC_FAILED` / `STALE` / `PARTIAL` / `UNKNOWN`；未折算非 USDT 手续费与缺失必填字段不再伪装为完整净盈亏；统一接入风控执行、风控中心与业绩报告。
+- **P1 状态一致性与恢复接入**：
+  - **幂等预占零泄漏（P1-01）**：风险预占与 `idempotency_key` 绑定去重，重复信号不再泄漏预占且不误释放 `UNKNOWN` 订单有效预占；部分成交后剩余单取消正确释放剩余额度。
+  - **显式订单与执行状态映射（P1-02）**：新增 `ExecutionStatus.PENDING`，建立 `OrderState -> ExecutionStatus` 完备映射，`CANCELLED` / `SUBMITTED` / `PARTIALLY_FILLED` / `REJECTED` / `UNKNOWN` 均不再默认返回 `SUCCESS`。
+  - **缺失成交数量禁止猜测（P1-03）**：移除 `closed` 状态下用 `requested_qty` 代替缺失 `filled` 的错误推断，缺失成交量进入 `UNKNOWN` 待对账、保留预占且禁止猜测数量创建保护单。
+  - **启动与周期未完成订单恢复接入（P1-04）**：在 `start_scheduler()` 中接入 `reconcile_unfinished_intents_job()`（严格早于策略作业调度），并新增每分钟周期对账任务；单账户恢复失败仅阻断该账户新开仓并告警，不影响其他独立账户。
+- **额外复审加固**：`classify_ccxt_error` 将下单/平仓期间的 `NetworkError`/`ExchangeNotAvailable` 归类为 `OrderUnknownError`；旧版 `_execute_open` 补齐实盘授权与急停守卫。
+- **回归验证**：在隔离环境中完成 189 项 Python 测试（原 142 项 + 新增 47 项专项测试）与 3 项 JavaScript 测试，全部通过。详见 `docs/V2.1.1-FIX-REPORT.md` 与 `docs/V2.1.1-TEST-REPORT.md`。
+
+## 2026-12-26 · v2.1.0 交易安全加固、订单生命周期与回测精度全面升级
+
+- **P0 核心交易安全修复**：
+  - **统一交易所适配层（`app/adapters/`）**：新增 `ExchangeAdapter` 抽象接口与 `OKXAdapter` / `BinanceAdapter` / `BybitAdapter`，全面消除非 OKX 策略在反向平仓、挂单查询、合约规格与紧急全平路径中隐式回退 OKX 的缺陷；未知交易所直接拒绝进入下单流程。
+  - **模拟盘与实盘严格隔离（`app/execution/context.py`）**：引入不可变 `ExecutionContext`；客户端缓存按 `(exchange, environment, account_id, config_version)` 隔离，禁止原地修改在用客户端凭据与请求头；策略新增独立 `execution_environment`，切换前端查看环境不再翻转模拟策略。
+  - **账户作用域与日亏损熔断（`app/accounting/pnl_service.py`）**：为交易、持仓、权益快照与执行日志补齐 `exchange` / `environment` / `account_id` 字段（历史旧数据显式标记为 `LEGACY`）；风控中心、业绩报告与日亏损熔断统一采用 UTC 日切口径，缺失可信成交账本时 Fail Closed 阻断新开仓。
+  - **连续异常熔断修复（`app/execution/result.py`）**：建立统一 `ExecutionStatus` / `StrategyExecutionResult` 模型，修复内部异常吞没与早退漏计缺陷；`HOLD` 与正常风控拒绝不计错误，系统异常单轮最多计 1 次，达到阈值自动暂停并移除调度（Telegram 失败不影响熔断）。
+  - **持久化紧急停止与核对式全平（`app/risk/emergency_service.py`）**：新增持久化紧急停止状态（重启仍生效、不自动恢复）与幂等 `EmergencyOperation`；一键全平严格按指定作用域撤开仓单、提交只减仓单、核对剩余仓位归零后再清理保护单，部分成交或状态未知时保留保护单并列出人工核对事项。
+- **P1 执行可靠性与精度加固**：
+  - **账户级并发控制与风险预占（`app/risk/account_limits.py`）**：引入按 `(exchange, environment, account_id)` 的账户级并发锁与在途预占额度，修复多币种循环与多策略并发共用过期持仓快照的问题，支持重启从 `execution_intents` 恢复预占。
+  - **统一 Fail Closed 与领域异常（`app/exceptions.py`）**：挂单、余额、持仓、行情与合约规格查询失败不再返回空值伪装成功，并统一脱敏日志中的敏感信息。
+  - **订单生命周期与跨分钟幂等（`app/execution/order_service.py`）**：下单前持久化 `ExecutionIntent`（含 `OrderState` / `ProtectionState` 双维度状态机与基于 K 线时间戳的唯一幂等键），消除 60 秒时间桶跨边界重复下单风险；超时 `UNKNOWN` 状态优先对账；按实际成交量挂保护单；支持重启恢复未完成/未保护意图。
+  - **Decimal 全链路精度（`app/decimal_utils.py`）**：移除交易路径中的 `round(..., 4)` 硬编码截断，按交易所 `tick_size` / `step_size` / `min_amount` / `min_notional` / `contract_size` 精确计算。
+- **回测引擎准确性修复（`app/backtest.py`）**：
+  - 修复最后一根 K 线跳过 TP/SL 判定的缺陷，补充跳空穿越止损按开盘价成交与盘中同根先止损规则。
+  - 同时输出 `balance_curve` 与 Mark-to-Market `equity_curve`，计算收盘与盘中浮动最大回撤及其峰值/谷值/恢复时间，消除次根开盘收益提前计入当前 K 线的时序偏差。
+  - 退出手续费按实际退出名义价值计算，支持 Maker/Taker 费率、显式标注未提供资金费率时不模拟；无亏损交易时 `profit_factor` 返回 `null`；新增 K 线数据质量校验与 AI 策略文档的 `rules` 引擎显式提示。
+- **架构、迁移与可观测性**：
+  - 新增幂等迁移器 `app/migrations.py` 与统一 UTC 工具 `app/time_utils.py`，消除全部 `datetime.utcnow()` 与 Starlette `TemplateResponse` 弃用警告。
+  - 升级风控中心（`/risk`）展示作用域、健康状态、数据有效性、预占额度、未确认订单、全局紧急停止与只读健康检查（`GET /api/risk/preflight`），新增 `GET /api/risk/decisions` 决策追踪查询。
+- **自动化测试与 CI**：新增 10 个核心测试模块（+34 项测试），全量 142 项 Python 单元测试 + 3 项 Node.js 前端测试在隔离环境中全部通过；GitHub Actions CI 已接入前端 `node --test tests/*.cjs`。
+
 ## 2026-12-25 · v2.0 交易底座加固、多交易所支持、策略文档与回测及温润 Apple 界面升级
 
 - **交易执行底座与风控护栏**：接入 `contracts.py` 精确合约张数/剩余额度校验（扣除持仓与挂单）；新增杠杆安全上限（1–20x）、置信度门槛、冷却时间、最大持仓数、日亏损熔断、最低盈亏比拦截、确定性 `client_order_id` 防重下单、平仓自动清理残留 TP/SL 保护单及连续异常自动熔断并推 Telegram 告警。
