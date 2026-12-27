@@ -63,7 +63,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('无法证明算法单当前有效',html)
         self.assertNotIn('已保护',html)
         self.assertIn('confirmAction',html)
-        self.assertIn("'/positions/close',{symbol,side}",html)
+        self.assertIn("'/positions/close'",html)
+        self.assertIn('confirm_live',html)
+        self.assertIn('expected_config_revision',html)
+        self.assertIn('data-position-id=',html)
+        self.assertIn('data-environment=',html)
+        self.assertIn('data-account-id=',html)
         self.assertIn('合约张数',html)
         self.assertEqual(html.count('/static/monitor.js?'),1)
 

@@ -258,8 +258,9 @@ def positions_page(
     positions = q.all()
     strategy_names = _strategy_name_map(db)
 
-    cfg = db.query(SystemConfig.okx_simulated).first()
+    cfg = db.query(SystemConfig).first()
     is_simulated = bool(cfg.okx_simulated) if cfg else True
+    config_revision = int(getattr(cfg, "config_revision", 1) or 1) if cfg else 1
 
     from app.runtime_status import snapshot
     position_time = max((p.updated_at for p in positions if p.updated_at), default=None)
@@ -267,8 +268,11 @@ def positions_page(
         "active_page": "positions",
         "positions": positions,
         "strategy_names": strategy_names,
-        "is_simulated": is_simulated, "position_time":position_time,
-        "pnl":position_pnl(positions), "runtime":snapshot(),
+        "is_simulated": is_simulated,
+        "config_revision": config_revision,
+        "position_time": position_time,
+        "pnl": position_pnl(positions),
+        "runtime": snapshot(),
     })
 
 
@@ -372,6 +376,7 @@ def settings_page(request: Request, db: Session = Depends(get_db)):
     cv.ai_default_api_key_set = bool(cfg.ai_default_api_key_enc)
     cv.ai_default_base_url = cfg.ai_default_base_url or ""
     cv.ai_default_model = cfg.ai_default_model or "deepseek-chat"
+    cv.config_revision = int(getattr(cfg, "config_revision", 1) or 1)
 
     return templates.TemplateResponse(request, "settings.html", {
         "active_page": "settings",

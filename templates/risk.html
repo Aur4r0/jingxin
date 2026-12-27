@@ -383,13 +383,16 @@ async function pauseAllStrategies() {
 }
 
 async function resumeTrading() {
+  const ex = document.getElementById('riskExchange').value;
+  const env = document.getElementById('riskEnv').value;
+  const envLabel = formatEnvLabel(env);
   if (!await confirmAction({
-    title: '解除全局紧急停止',
-    detail: '仅解除全局开仓阻断标记；此前被暂停的策略仍保持暂停，需逐一确认后手动开启。',
-    confirmText: '确认解除',
+    title: `解除紧急停止 (${ex.toUpperCase()} / ${envLabel})`,
+    detail: `仅解除当前所选作用域（${ex.toUpperCase()} · ${envLabel}）的开仓阻断标记，不影响其他环境或交易所的紧急停止锁；此前被暂停的策略仍保持暂停，需逐一确认后手动开启。`,
+    confirmText: '确认解除当前作用域',
   })) return;
   try {
-    const res = await api('POST', '/risk/resume', {});
+    const res = await api('POST', '/risk/resume', { exchanges: [ex], environment: env, clear_all: false });
     showToast(res.message || '已解除紧急停止');
     await loadRisk();
   } catch (e) {

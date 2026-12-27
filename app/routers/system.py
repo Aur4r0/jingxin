@@ -1,6 +1,6 @@
 """System configuration API routes"""
 
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -18,6 +18,8 @@ router = APIRouter(prefix="/api/system", tags=["system"])
 
 class PositionModeUpdate(BaseModel):
     mode: Literal["net_mode", "long_short_mode"]
+    environment: Optional[Literal["demo", "live"]] = None
+    expected_config_revision: Optional[int] = None
 
 
 def _position_mode_label(mode: str) -> str:
@@ -279,50 +281,102 @@ def test_connection(db: Session = Depends(get_db)):
         }
 
 
-@router.get("/position-mode")
-def get_position_mode():
-    """Get current OKX position mode: net_mode or long_short_mode."""
+def _resolve_position_mode_adapter(
+    db: Session,
+    *,
+    environment: Optional[str],
+    expected_config_revision: Optional[int],
+    is_write: bool,
+):
+    from app.adapters.factory import get_adapter
+    from app.exceptions import ConfigurationError, redact_sensitive
+    from app.execution.context import build_execution_context, normalize_environment
+
+    cfg = db.query(SystemConfig).first()
+    if cfg is None:
+        raise HTTPException(409, "系统配置未初始化")
+
+    current_rev = int(getattr(cfg, "config_revision", 1) or 1)
+    if expected_config_revision is not None and int(expected_config_revision) != current_rev:
+        raise HTTPException(409, "配置已变更，请刷新页面核对环境后重试")
+
+    if environment is not None and str(environment).strip():
+        try:
+            env = normalize_environment(environment)
+        except ConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from None
+    else:
+        if is_write and not bool(cfg.okx_simulated):
+            raise HTTPException(409, "当前为实盘模式，修改持仓模式必须显式指定 environment='live'")
+        env = "demo" if bool(cfg.okx_simulated) else "live"
+
     try:
-        exchange = get_exchange()
-        resp = exchange.privateGetAccountConfig()
-        data = resp.get("data", []) if isinstance(resp, dict) else []
-        mode = "net_mode"
-        if data and isinstance(data[0], dict):
-            mode = data[0].get("posMode") or "net_mode"
+        ctx, creds = build_execution_context(cfg, exchange="okx", environment=env)
+        creds.require_complete()
+        adapter = get_adapter(ctx, creds, public_only=False)
+    except Exception as exc:
+        raise HTTPException(409, redact_sensitive(exc)) from None
+    return ctx, adapter
+
+
+@router.get("/position-mode")
+def get_position_mode(environment: Optional[str] = None, db: Session = Depends(get_db)):
+    """Get current OKX position mode via scoped OKXAdapter."""
+    ctx, adapter = _resolve_position_mode_adapter(
+        db,
+        environment=environment,
+        expected_config_revision=None,
+        is_write=False,
+    )
+    try:
+        mode = adapter.get_position_mode()
         return {
             "ok": True,
             "mode": mode,
             "mode_label": _position_mode_label(mode),
-            "raw": resp,
+            "environment": ctx.environment,
+            "account_id": ctx.account_id,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取持仓模式失败: {str(e)}")
 
 
 @router.put("/position-mode")
-def set_position_mode(data: PositionModeUpdate):
-    """Switch OKX position mode between net_mode and long_short_mode."""
+def set_position_mode(data: PositionModeUpdate, db: Session = Depends(get_db)):
+    """Switch OKX position mode between net_mode and long_short_mode via scoped OKXAdapter."""
+    from app.exceptions import OrderSubmissionError
+
+    ctx, adapter = _resolve_position_mode_adapter(
+        db,
+        environment=data.environment,
+        expected_config_revision=data.expected_config_revision,
+        is_write=True,
+    )
     try:
-        exchange = get_exchange()
-        resp = exchange.privatePostAccountSetPositionMode({"posMode": data.mode})
-        code = str(resp.get("code", "")) if isinstance(resp, dict) else ""
-        if code not in ("0", ""):
-            raise HTTPException(status_code=400, detail=f"切换持仓模式失败: {resp}")
-
-        latest = exchange.privateGetAccountConfig()
-        latest_data = latest.get("data", []) if isinstance(latest, dict) else []
-        mode = data.mode
-        if latest_data and isinstance(latest_data[0], dict):
-            mode = latest_data[0].get("posMode") or data.mode
-
+        mode = adapter.set_position_mode(data.mode) or data.mode
+        env_label = "模拟盘" if ctx.is_demo else "实盘"
         return {
             "ok": True,
             "mode": mode,
             "mode_label": _position_mode_label(mode),
-            "message": f"已切换为{_position_mode_label(mode)}",
+            "environment": ctx.environment,
+            "account_id": ctx.account_id,
+            "message": f"已切换为{_position_mode_label(mode)}（{env_label}）",
         }
     except HTTPException:
         raise
+    except OrderSubmissionError as e:
+        error_text = str(e)
+        if _is_okx_mode_switch_blocked(error_text):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "OKX 不允许切换持仓模式：请先取消所有挂单、平掉全部持仓，并停止交易机器人后重试。"
+                ),
+            )
+        raise HTTPException(status_code=400, detail=error_text)
     except Exception as e:
         error_text = str(e)
         if _is_okx_mode_switch_blocked(error_text):

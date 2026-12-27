@@ -324,6 +324,12 @@ class ExchangeAdapter(ABC):
             f"{self.exchange_name.upper()} 暂不支持查询持仓模式"
         )
 
+    def set_position_mode(self, mode: str) -> str:
+        """Update exchange position mode (e.g. net_mode / long_short_mode) and return active mode."""
+        raise ExchangeUnsupportedCapabilityError(
+            f"{self.exchange_name.upper()} 暂不支持修改持仓模式"
+        )
+
     def close(self) -> None:
         """Release underlying HTTP session resources."""
         return None

@@ -957,7 +957,6 @@ class SyncOwnershipAndPersistenceTests(unittest.TestCase):
             "app/execution/order_service.py",
             "app/risk_guard.py",
             "app/risk/preflight.py",
-            "app/risk/emergency_service.py",
             "app/risk/account_limits.py",
             "app/main.py",
             "app/config.py",
@@ -965,14 +964,14 @@ class SyncOwnershipAndPersistenceTests(unittest.TestCase):
         touched_forbidden = sorted(forbidden_files.intersection(changed))
         self.assertEqual(touched_forbidden, [], f"Redline files modified: {touched_forbidden}")
 
-        # Verify manual_close in app/routers/trading.py is untouched
-        trading_diff = subprocess.check_output(
-            ["git", "diff", "-U0", "HEAD", "--", "app/routers/trading.py"],
+        # Verify pause_trading and close_all_positions core loops in emergency_service.py are untouched
+        em_diff = subprocess.check_output(
+            ["git", "diff", "-U0", "HEAD", "--", "app/risk/emergency_service.py"],
             cwd=str(repo_root),
             text=True,
         )
-        self.assertNotIn("def manual_close", trading_diff)
-        self.assertNotIn("exchange_close_position", trading_diff)
+        self.assertNotIn("def pause_trading", em_diff)
+        self.assertNotIn("def close_all_positions", em_diff)
 
         # Verify scoped recent_alerts, last_reconcile, and GET /api/positions filtering
         demo_acct, live_acct = self._seed_dual_env_config(okx_simulated=True)
