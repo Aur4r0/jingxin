@@ -59,7 +59,10 @@ class FakeOkxClient:
         self.algos.append({"instId": SYMBOL, "posSide": "net", "state": "live", "actualSz": "0", **fields, "algoId": algo_id})
 
     def privateGetTradePendingAlgoOrders(self, query):
-        return {"data": [a for a in self.algos if a["ordType"] == query["ordType"]]}
+        return {"data": [
+            a for a in self.algos
+            if a["ordType"] == query["ordType"] and query.get("instId", a["instId"]) == a["instId"]
+        ]}
 
     def privatePostTradeCancelAlgos(self, items):
         self.cancel_requests.append(items)
