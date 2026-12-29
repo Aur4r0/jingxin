@@ -1,6 +1,22 @@
 /* 策略文档库在线编辑器 */
 let _docsCache = [];
 let _activeSlug = '';
+let _docFormDirty = false;
+
+function _setDocDirty(dirty) {
+  _docFormDirty = !!dirty;
+  const form = document.getElementById('docForm');
+  if (form) form.dataset.dirty = _docFormDirty ? 'true' : 'false';
+}
+window.hasUnsavedStrategyDoc = function() {
+  return _docFormDirty;
+};
+document.addEventListener('input', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#docForm')) _setDocDirty(true);
+});
+document.addEventListener('change', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#docForm')) _setDocDirty(true);
+});
 
 async function loadDocList(selectSlug) {
   const listEl = document.getElementById('docList');
@@ -81,6 +97,7 @@ function fillEditor(d) {
   document.getElementById('docPrompt').value = d.prompt || '';
   document.getElementById('importDocBtn').disabled = false;
   document.getElementById('deleteDocBtn').disabled = false;
+  _setDocDirty(false);
 }
 
 function newDoc() {
@@ -109,6 +126,7 @@ function newDoc() {
   document.getElementById('docPrompt').value = '';
   document.getElementById('importDocBtn').disabled = true;
   document.getElementById('deleteDocBtn').disabled = true;
+  _setDocDirty(false);
 }
 
 async function saveCurrentDoc() {

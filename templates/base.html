@@ -13,7 +13,7 @@
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
   <link href="/static/app.css?v=20261229-1" rel="stylesheet">
-  <link href="/static/minimal.css?v=20261229-1" rel="stylesheet">
+  <link href="/static/minimal.css?v=20261230-1" rel="stylesheet">
   {% if active_page != 'trades' %}<link href="/static/workspace.css?v=20261229-1" rel="stylesheet">{% endif %}
   <link href="/static/apple-studio.css?v=20261229-1" rel="stylesheet">
   {% block head %}{% endblock %}
@@ -50,7 +50,7 @@
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="/static/app.js?v=20261226-1"></script>
-  <script src="/static/interactions.js?v=20261106-1"></script>
+  <script src="/static/interactions.js?v=20261230-1"></script>
   <script>
     function applyThemeLabel() {
       const mode = document.documentElement.getAttribute('data-theme') || 'dark';
@@ -198,26 +198,59 @@
       _syncSettingsEnvUI(config);
     };
 
+    function hasUnsavedOrActiveWorkspaceState() {
+      const container = document.querySelector('.pp-content');
+      if (container && container.querySelector('form[data-dirty="true"]')) return true;
+      if (
+        typeof window.strategyFingerprint === 'function' &&
+        typeof window.originalStrategy === 'string' &&
+        window.originalStrategy !== '' &&
+        window.strategyFingerprint() !== window.originalStrategy
+      ) {
+        return true;
+      }
+      if (typeof window.hasUnsavedStrategyDoc === 'function' && window.hasUnsavedStrategyDoc()) {
+        return true;
+      }
+      if (document.querySelector('.modal.show, dialog[open]')) return true;
+      return false;
+    }
+    window.hasUnsavedOrActiveWorkspaceState = hasUnsavedOrActiveWorkspaceState;
+
     async function _softRefreshMainContent() {
       const container = document.querySelector('.pp-content');
-      if (!container) return;
+      if (!container) return { skipped: false };
+      if (hasUnsavedOrActiveWorkspaceState()) {
+        syncEnvironmentBadges();
+        return { skipped: true };
+      }
       if (_softRefreshController) _softRefreshController.abort();
       const controller = new AbortController();
       _softRefreshController = controller;
       const seq = ++_softRefreshSeq;
+      let skipped = false;
       try {
         const resp = await fetch(location.href, {
           headers: { 'X-Requested-With': 'fetch' },
           signal: controller.signal,
         });
-        if (seq !== _softRefreshSeq || !resp.ok) return;
+        if (seq !== _softRefreshSeq || !resp.ok) return { skipped: false };
         const html = await resp.text();
-        if (seq !== _softRefreshSeq) return;
+        if (seq !== _softRefreshSeq) return { skipped: false };
         const doc = new DOMParser().parseFromString(html, 'text/html');
         const nextContent = doc.querySelector('.pp-content');
-        if (!nextContent) return;
+        if (!nextContent) return { skipped: false };
+        if (hasUnsavedOrActiveWorkspaceState()) {
+          syncEnvironmentBadges();
+          return { skipped: true };
+        }
         const swap = () => {
           if (seq !== _softRefreshSeq) return;
+          if (hasUnsavedOrActiveWorkspaceState()) {
+            skipped = true;
+            syncEnvironmentBadges();
+            return;
+          }
           // 在替换前读取当前最新的下拉选择，避免覆盖软刷新期间用户刚做的新选择
           const liveRiskEx = document.getElementById('riskExchange')?.value || null;
           const liveRiskEnv = document.getElementById('riskEnv')?.value || null;
@@ -246,8 +279,10 @@
             requestAnimationFrame(() => container.classList.remove('pp-content-fading'));
           }, 90);
         }
+        return { skipped };
       } catch (e) {
-        if (e && e.name === 'AbortError') return;
+        if (e && e.name === 'AbortError') return { skipped: false };
+        return { skipped: false };
       } finally {
         if (_softRefreshController === controller) _softRefreshController = null;
       }
@@ -347,9 +382,19 @@
           }
         }
         if (anyTopbarCommitted && _confirmedConfig) {
-          showToast(_confirmedConfig.okx_simulated ? '已切换到模拟盘' : '已切换到实盘（下单将涉及真实资金）');
           if (location.pathname !== '/settings') {
-            await _softRefreshMainContent();
+            if (hasUnsavedOrActiveWorkspaceState()) {
+              syncEnvironmentBadges();
+              showToast('全局默认环境已切换；当前页面有未保存内容，保存后刷新即可加载新环境数据');
+            } else {
+              showToast(_confirmedConfig.okx_simulated ? '已切换到模拟盘' : '已切换到实盘（下单将涉及真实资金）');
+              const refreshRes = await _softRefreshMainContent();
+              if (refreshRes && refreshRes.skipped) {
+                showToast('全局默认环境已切换；当前页面有未保存内容，保存后刷新即可加载新环境数据');
+              }
+            }
+          } else {
+            showToast(_confirmedConfig.okx_simulated ? '已切换到模拟盘' : '已切换到实盘（下单将涉及真实资金）');
           }
         }
       } finally {
@@ -388,6 +433,16 @@
 
     async function switchEnvironment(targetSim) {
       if (!_envWriteRunning && _confirmedConfig && _rawOkxSimulated === targetSim) return;
+      if (targetSim === false && typeof window.confirmAction === 'function') {
+        const confirmed = await window.confirmAction({
+          title: '切换全局默认环境为实盘',
+          detail: '切换后，未单独绑定环境的 OKX 默认视图与操作将指向实盘（涉及真实资金）。已独立绑定执行环境的策略不会自动改绑。',
+          confirmText: '确认切换实盘',
+          danger: true,
+          scope: { exchange: 'okx', environment: 'live' },
+        });
+        if (!confirmed) return;
+      }
       try {
         await window.submitSystemConfigUpdate({ okx_simulated: targetSim }, 'topbar');
       } catch (_) {}

@@ -63,3 +63,47 @@
   - 空白与差异检查：`git diff --check` 与 `git diff --check origin/main` -> 均无输出、退出码 0。
 - 接口边界限制：OKX 历史成交接口仍无原子快照或发布完成标记，无法发现交易所尚未返回且本地无记录的成交或排除查询期间的并发变化；超龄旧仓恢复路径严格限定为单一策略归属、显式双向持仓且新仓为单笔已成交开仓，分批加仓或历史未曾核验空仓的超窗仓位仍保守拒绝，须人工核对处理。
 - 待独立复审重点：`app/execution/runner.py` 相对 `467b331` 的实际差异（向 `sync_symbol_fills_before_close` 传入 `fresh_positions` / `fresh_opp_positions` 与 `sync_pending` 分支）、`app/engine.py` 续页保留熔断计数的多标的聚合边界、`app/execution/position_ledger.py` 中 `_flat_history_digest` 与 `_verify_new_okx_position` 的 Fail-Closed 条件。
+
+---
+
+# 任务 30：前端安全交互与 PR #14/#15 状态同步 6 项必改修复
+
+状态：6 项必改缺陷已全部修复并通过全量离线单测、Node 回归与隔离 Headless Chrome 实测，已推送 `fix/frontend-safety-and-state-sync` 待独立只读复审。
+
+- 基线提交：`origin/main` @ `0e2ab16d884f19ce4c73ea09ba860de278c9a824`。
+- 功能分支：`fix/frontend-safety-and-state-sync`。
+
+## 已修复的 6 项清单
+
+1. **顶栏切实盘二次确认 + 软刷新避让脏表单/活动弹窗**（`templates/base.html`、`static/strategy_docs.js`）：
+   - `switchEnvironment(false)` 切入实盘前强制弹出红色 `confirmAction`（透传 `{ exchange: 'okx', environment: 'live' }`），取消不发请求且保持原态；切回模拟盘保持一键直切。
+   - 新增 `hasUnsavedOrActiveWorkspaceState()` 检测脏表单（`form[data-dirty="true"]`）、策略编辑页未保存修改（`window.strategyFingerprint() !== window.originalStrategy`）、策略文档未保存改动及打开弹窗（`.modal.show, dialog[open]`）；命中时保留 `.pp-content` DOM 仅同步顶栏状态并 Toast 提示。
+2. **高危确认框透传真实交易所/环境作用域 + 风控按钮补 `danger: true`**（`static/interactions.js`、`static/minimal.css`、`templates/risk.html`、`templates/positions.html`）：
+   - `confirmAction` 新增 `scope` 参数（按真实交易所/环境渲染 `目标执行作用域：...`，实盘或含实盘可能时加 `.is-live` 红框警示），未传时向后兼容读取 `/api/system/config`。
+   - `/positions` 单笔平仓透传行级 `{ exchange, environment }` 与 `danger: true`；`/risk` 一键全平与紧急暂停补 `danger: true` 与筛选器作用域，全平详情动态附带当前作用域持仓摘要或未知提示。
+3. **适配 PR #14/#15 新执行状态与风控告警过滤**（`app/ui_views.py`、`app/risk_overview.py`、`templates/logs.html`、`templates/risk.html`）：
+   - `execution_state(log)` 优先识别 `execution_status` / `risk_result`：`PENDING`/`FILL_SYNC_PENDING` 标为中性「等待成交同步 · 暂缓平仓」；`PROTECTION_FAILED` / `UNKNOWN` 标红需人工处置；`PARTIAL_SUCCESS`、`RISK_REJECTED`（含 `ATTRIBUTION_UNPROVEN` / `EMERGENCY_STOPPED`）、`DATA_ERROR`、`AI_ERROR`/`ORDER_FAILED`、`HOLD`、`SUCCESS` 精确映射，并保留旧日志兼容回退。
+   - `risk_overview.recent_alerts` 过滤 `PENDING` / `FILL_SYNC_PENDING`，为 `PROTECTION_FAILED` / `UNKNOWN` 透出 `needs_manual_attention` 与 `severity_label`，并在 `/risk` 与 `/logs` 醒目提示。
+4. **`/positions` 操作反馈条外置 + `monitor.js` 选区保护**（`templates/positions.html`、`static/monitor.js`）：
+   - `#positionActionResult` 移至 `#monitorContent` 外部上方，避免 `refreshMonitor()` 清空平仓结果或 `UNKNOWN` 警告。
+   - `monitor.js` `busy()` 新增非空文本选区保护，划选复制时不触发 DOM 替换。
+5. **策略编辑页杠杆上限对齐后端 Schema**（`templates/strategy_edit.html`）：
+   - `#field-leverage` 由 `max="125"` 修正为 `max="20"` 并标注 `(1–20x)`，与 `app/schemas.py`（`le=20`）对齐。
+6. **策略编辑页补齐独立执行环境与实盘下单授权**（`templates/strategy_edit.html`、`app/routers/pages.py`）：
+   - 补齐 `execution_environment`（`demo`/`live`）与 `live_enabled` 联动控件、实盘警示条、编辑页字段回填、实盘保存二次确认，以及纳入 `strategyFingerprint()` 与 `window.originalStrategy` 脏状态追踪。
+
+## 验证结果（2026-12-30）
+
+- Python 全量测试（隔离临时 SQLite DB + 临时测试密钥，含 `test_frontend_safety_and_state_sync.py` 与 `test_ui_typography.py`）：`Ran 420 tests in 30.487s`，`OK`。
+- Node 全量测试（`node --test tests/*.test.cjs`，含 `tests/interactions-scope.test.cjs`）：`tests 6, pass 6, fail 0`。
+- 隔离 Headless Chrome 端到端实测（临时库 + 临时端口 `127.0.0.1:18971`，测完已终止进程并释放端口）：4/4 场景全部通过（顶栏切实盘弹窗与取消、策略编辑页 `max=20` / 实盘授权联动 / 脏表单顶栏切环境不丢草稿、`/risk` Binance 实盘全平与暂停红框作用域、`/positions` 刷新后保留 `#positionActionResult`）。
+- 发布路径检查与空白检查：`scripts/release_check.py` 通过，`git diff --check origin/main...HEAD` 通过。
+
+## 踩过的坑与注意事项
+
+- `tests/test_monitor.py` 硬断言模板引用 `/static/monitor.js?v=20261225-1`，保持该版本号可确保既有监控测试零回归。
+- `app/routers/pages.py` 的 `strategy_edit_page` 原本未将 `exchange`、`execution_environment`、`live_enabled` 等字段复制到 `StrategyView`，本次已同步补齐，避免编辑页回填丢失。
+
+## 下一步
+
+- 交由协调器安排独立只读复审，复审通过后创建 GitHub PR（未创建/合并 PR，未触碰 preview/生产目录）。
