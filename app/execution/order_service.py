@@ -478,17 +478,17 @@ class OrderService:
             if remaining_pos <= 0:
                 # Position is already closed on exchange -> DO NOT place any protection orders!
                 if getattr(adapter, "supports_protection_cancel_by_id", False) is True:
-                    cleaned, cleanup_err = self._cancel_orphans_when_flat(
+                    outcome, cleanup_err = self._cancel_orphans_when_flat(
                         db, scope, intent.symbol, intent.side, adapter
                     )
-                    if cleanup_err:
+                    if outcome == "failed":
                         intent.protection_state = ProtectionState.UNKNOWN.value
                         intent.error_message = f"仓位已归零但残留保护单未清理: {cleanup_err}"
                         intent.updated_at = utc_now_naive()
                         self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
                         db.commit()
                         return ProtectionState.UNKNOWN
-                    if not cleaned:
+                    if outcome == "deferred":
                         return ProtectionState(intent.protection_state)
                 for po in db.query(ProtectionOrder).filter(
                     ProtectionOrder.intent_id == intent.intent_id,
@@ -763,11 +763,14 @@ class OrderService:
         symbol: str,
         side: str,
         adapter: ExchangeAdapter,
-    ) -> tuple[bool, str]:
+    ) -> tuple[str, str]:
         """Cancel this system's leftover TP/SL for a (symbol, side) that has no position.
 
         Must be called with the account lock held. Only registered order IDs are cancelled, so
-        manual orders are never touched. Returns (done, error); (False, "") means deferred.
+        manual orders are never touched. Returns (outcome, detail):
+        - "done": nothing of ours is left on the exchange.
+        - "deferred": too early to cancel safely; detail is set if an order is or may be live.
+        - "failed": the exchange could not be queried or did not confirm the cancellation.
         """
         ex, env, acct = scope
         rows = (
@@ -783,17 +786,16 @@ class OrderService:
         )
         open_rows = [r for r in rows if r.status in ("ACTIVE", "UNKNOWN")]
         if not open_rows:
-            return True, ""
+            return "done", ""
         # Opens are submitted outside the account lock and position snapshots can lag a fill,
         # so a freshly protected position may briefly look flat.
         cutoff = utc_now_naive() - ORPHAN_PROTECTION_MIN_AGE
-        if any(r.created_at is None or r.created_at > cutoff for r in open_rows):
-            return False, ""
+        recent_rows = [r for r in open_rows if r.created_at is not None and r.created_at > cutoff]
 
         try:
             live = adapter.fetch_protection_orders(symbol, side)
             if not isinstance(live, list):
-                return False, "适配器未返回保护单列表"
+                return "failed", "适配器未返回保护单列表"
             known_oids = {r.exchange_order_id for r in rows if r.exchange_order_id}
             known_cids = {r.client_order_id for r in rows if r.client_order_id}
             to_cancel = sorted({
@@ -803,11 +805,16 @@ class OrderService:
                 and (o["order_id"] in known_oids or (o.get("client_order_id") and o["client_order_id"] in known_cids))
             })
             cid_by_oid = {str(o.get("order_id")): str(o.get("client_order_id") or "") for o in live}
+            if recent_rows:
+                # An UNKNOWN order may have been accepted without being listed yet.
+                if to_cancel or any(r.status == "UNKNOWN" for r in recent_rows):
+                    return "deferred", f"{symbol} {side} 有刚挂出的保护单尚未清理，稍后自动重试"
+                return "deferred", ""
             if (symbol, side) in self._live_position_keys(adapter.fetch_positions(symbol)):
-                return False, ""
+                return "deferred", f"{symbol} {side} 持仓查询结果前后不一致，稍后自动重试"
             cancelled = adapter.cancel_protection_orders(symbol, to_cancel) if to_cancel else set()
         except Exception as exc:
-            return False, redact_sensitive(exc)
+            return "failed", redact_sensitive(exc)
 
         leftover_oids = set(to_cancel) - set(cancelled)
         leftover_cids = {cid_by_oid[o] for o in leftover_oids if cid_by_oid.get(o)}
@@ -830,8 +837,8 @@ class OrderService:
         if cancelled:
             logger.info("Cancelled %d orphaned TP/SL orders on %s %s %s", len(cancelled), ex, symbol, side)
         if leftover_oids:
-            return False, f"{symbol} {side} 有 {len(leftover_oids)} 张残留保护单未确认撤销"
-        return True, ""
+            return "failed", f"{symbol} {side} 有 {len(leftover_oids)} 张残留保护单未确认撤销"
+        return "done", ""
 
     def _live_position_keys(self, positions: list[dict[str, Any]] | None) -> set[tuple[str, str]]:
         return {
@@ -847,11 +854,14 @@ class OrderService:
         scope: tuple[str, str, str],
         adapter: ExchangeAdapter,
         symbol: str | None = None,
+        block_on_deferred: bool = False,
     ) -> list[str]:
         """Cancel leftover TP/SL whose position is gone, so they cannot hit a later position.
 
         Covers separate TP/SL orders, where OKX does not cancel the other leg after a fill.
-        Returns error messages for sides that could not be cleaned.
+        Returns error messages for sides that could not be cleaned. Callers that need the exchange
+        to be clear right now must pass block_on_deferred=True, so that orders left for a later
+        retry are reported as well.
         """
         if getattr(adapter, "supports_protection_cancel_by_id", False) is not True:
             return []
@@ -876,8 +886,10 @@ class OrderService:
             for sym, side in keys:
                 if (sym, side) in held:
                     continue
-                _, err = self._cancel_orphans_when_flat(db, scope, sym, side, adapter)
-                if err:
+                outcome, err = self._cancel_orphans_when_flat(db, scope, sym, side, adapter)
+                if outcome == "deferred" and err and block_on_deferred:
+                    errors.append(err)
+                elif outcome == "failed":
                     errors.append(err)
                     db.add(RiskEvent(
                         exchange=ex,

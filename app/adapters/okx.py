@@ -28,7 +28,10 @@ from app.execution.context import ExecutionContext, VenueCredentials
 from app.okx_protection import (
     PROTECTION_ORDER_TYPES,
     cancel_algo_orders,
+    cancel_all_or_raise,
     is_pos_side_error as _is_pos_side_error,
+    normalize_side,
+    protected_sides,
     submit_protection,
 )
 
@@ -367,6 +370,7 @@ class OKXAdapter(ExchangeAdapter):
 
     def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]]:
         target = to_canonical_swap_symbol(symbol)
+        side = normalize_side(side)
         items: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for ord_type in PROTECTION_ORDER_TYPES:
@@ -382,8 +386,7 @@ class OKXAdapter(ExchangeAdapter):
                 state = str(order.get("state") or "").strip().lower()
                 if state and state not in ("live", "effective", "partially_effective"):
                     continue
-                pos_side = str(order.get("posSide", "")).lower()
-                if pos_side and pos_side != side.lower() and pos_side != "net":
+                if side not in protected_sides(order):
                     continue
                 algo_id = str(order.get("algoId") or "")
                 cl_id = str(order.get("algoClOrdId") or "")
@@ -422,7 +425,8 @@ class OKXAdapter(ExchangeAdapter):
 
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         target = to_canonical_swap_symbol(symbol)
-        to_cancel = []
+        side = normalize_side(side)
+        to_cancel: list[str] = []
         for ord_type in PROTECTION_ORDER_TYPES:
             try:
                 resp = self._client.privateGetTradePendingAlgoOrders({
@@ -431,21 +435,11 @@ class OKXAdapter(ExchangeAdapter):
                     "ordType": ord_type,
                 })
                 for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
-                    pos_side = str(order.get("posSide", "")).lower()
-                    if pos_side and pos_side != side.lower() and pos_side != "net":
-                        continue
-                    algo_id = order.get("algoId")
-                    if algo_id:
-                        to_cancel.append({"algoId": str(algo_id), "instId": target})
+                    if side in protected_sides(order) and order.get("algoId"):
+                        to_cancel.append(str(order["algoId"]))
             except Exception as exc:
                 raise ProtectionError(f"OKX 查询保护单失败 ({target}): {redact_sensitive(exc)}") from None
-        if not to_cancel:
-            return 0
-        try:
-            self._client.privatePostTradeCancelAlgos(to_cancel)
-            return len(to_cancel)
-        except Exception as exc:
-            raise ProtectionError(f"OKX 取消保护单失败 ({target}): {redact_sensitive(exc)}") from None
+        return cancel_all_or_raise(self._client, target, to_cancel)
 
     def cancel_protection_orders(self, symbol: str, order_ids: list[str]) -> set[str]:
         target = to_canonical_swap_symbol(symbol)
@@ -492,11 +486,9 @@ class OKXAdapter(ExchangeAdapter):
             inst_id = to_canonical_swap_symbol(str(order.get("instId") or ""))
             if not inst_id:
                 continue
-            pos_side = str(order.get("posSide") or "").strip().lower()
-            sides = ("long", "short") if pos_side in ("", "net") else (pos_side,)
             tp_val = float(order["tpTriggerPx"]) if order.get("tpTriggerPx") else None
             sl_val = float(order["slTriggerPx"]) if order.get("slTriggerPx") else None
-            for s in sides:
+            for s in protected_sides(order):
                 cur_tp, cur_sl = result.get((inst_id, s), (None, None))
                 result[(inst_id, s)] = (
                     tp_val if tp_val is not None else cur_tp,

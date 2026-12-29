@@ -15,14 +15,15 @@ from sqlalchemy.orm import sessionmaker
 
 from app.adapters.base import MarketSpecs
 from app.adapters.okx import OKXAdapter
-from app.exceptions import ExchangeConnectionError
+from app.exceptions import ExchangeConnectionError, ProtectionError
 from app.execution.context import ExecutionContext
 from app.execution.order_service import order_service
 from app.execution.order_state import OrderState, ProtectionState
 from app.execution.result import ExecutionStatus
 from app.execution.runner import execute_open_with_adapter
-from app.models import Base, ExecutionIntent, ProtectionOrder, RiskEvent, Strategy, StrategyLog
+from app.models import Base, ExecutionIntent, ProtectionOrder, RiskEvent, Strategy, StrategyLog, SystemConfig, Trade
 from app.risk.account_limits import account_risk_coordinator
+from app.risk.emergency_service import EmergencyScope, EmergencyService
 from app.time_utils import utc_now, utc_now_naive
 
 SYMBOL = "BTC-USDT-SWAP"
@@ -62,6 +63,10 @@ class FakeOkxClient:
 
     def privatePostTradeCancelAlgos(self, items):
         self.cancel_requests.append(items)
+        if len(items) > 10:
+            raise ccxt.BadRequest("too many orders in one request")
+        if all(i["algoId"] in self.uncancellable for i in items):
+            raise ccxt.ExchangeError('okx {"code":"1","data":[{"sCode":"51400"}]}')
         data = []
         for item in items:
             ok = item["algoId"] not in self.uncancellable
@@ -151,6 +156,100 @@ class OkxOcoPayloadTests(unittest.TestCase):
             exchange.get_exchange.return_value = client
             self.assertEqual(exchange.place_tp_sl(SYMBOL, "long", 2, 110, 95), {"tp_order_id": "", "sl_order_id": ""})
             self.assertEqual(len(client.sent), 1)
+
+
+    def test_other_51000_errors_are_not_mistaken_for_pos_side(self):
+        error = ccxt.BadRequest('okx {"code":"1","data":[{"sCode":"51000","sMsg":"Parameter slTriggerPx error"}]}')
+        client = FakeOkxClient(reject=lambda p: error)
+        res = make_adapter(client).place_single_protection(SYMBOL, "long", "sl", Decimal("1"), Decimal("95"))
+        self.assertEqual(len(client.sent), 1)
+        self.assertIn("slTriggerPx", res["error"])
+
+    def test_side_is_normalized_and_invalid_side_sends_nothing(self):
+        client = FakeOkxClient()
+        self.place(client, side="LONG")
+        self.assertEqual((client.sent[0]["side"], client.sent[0]["posSide"]), ("sell", "long"))
+
+        client = FakeOkxClient()
+        res = self.place(client, side="up")
+        self.assertEqual(client.sent, [])
+        self.assertEqual((res["tp_order_id"], res["sl_order_id"]), ("", ""))
+        self.assertTrue(res["errors"])
+
+    def test_legacy_module_accepts_ccxt_symbol(self):
+        from app import exchange
+
+        client = FakeOkxClient()
+        with patch.object(exchange, "get_exchange", return_value=client):
+            exchange.place_tp_sl("BTC/USDT:USDT", "long", 2, 110, 95)
+        self.assertEqual(client.sent[0]["instId"], SYMBOL)
+
+
+class NetModeSideIsolationTests(unittest.TestCase):
+    """Net-mode orders all have posSide=net; sell closes a long and buy closes a short."""
+
+    def setUp(self):
+        self.client = FakeOkxClient()
+        self.client.add("L", ordType="oco", side="sell", sz="2", tpTriggerPx="110", slTriggerPx="95")
+        self.client.add("S", ordType="oco", side="buy", sz="2", tpTriggerPx="80", slTriggerPx="105")
+        self.adapter = make_adapter(self.client)
+
+    def test_queries_do_not_mix_sides(self):
+        self.assertEqual({o["order_id"] for o in self.adapter.fetch_protection_orders(SYMBOL, "long")}, {"L"})
+        self.assertEqual({o["order_id"] for o in self.adapter.fetch_protection_orders(SYMBOL, "short")}, {"S"})
+        self.assertEqual(
+            self.adapter.fetch_pending_tpsl_map(), {(SYMBOL, "long"): (110.0, 95.0), (SYMBOL, "short"): (80.0, 105.0)}
+        )
+
+    def test_cancel_only_touches_the_requested_side(self):
+        self.assertEqual(self.adapter.cancel_position_tpsl(SYMBOL, "long"), 1)
+        self.assertEqual([a["algoId"] for a in self.client.algos], ["S"])
+
+    def test_legacy_module_does_not_mix_sides(self):
+        from app import exchange
+
+        with patch.object(exchange, "get_exchange", return_value=self.client):
+            self.assertEqual(exchange.fetch_position_tpsl(SYMBOL, "long"), (110.0, 95.0))
+            self.assertEqual(exchange.cancel_position_tpsl(SYMBOL, "short"), 1)
+        self.assertEqual([a["algoId"] for a in self.client.algos], ["L"])
+
+
+class CancelPositionTpslTests(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeOkxClient()
+        for i in range(12):
+            self.client.add(f"a{i:02d}", ordType="conditional", posSide="long", sz="1", slTriggerPx="95")
+
+    def cancellers(self):
+        from app import exchange
+
+        return {
+            "adapter": lambda: make_adapter(self.client).cancel_position_tpsl(SYMBOL, "long"),
+            "legacy": lambda: exchange.cancel_position_tpsl(SYMBOL, "long"),
+        }
+
+    def test_more_than_ten_orders_are_cancelled(self):
+        for name in ("adapter", "legacy"):
+            with self.subTest(name):
+                self.setUp()
+                with patch("app.exchange.get_exchange", return_value=self.client):
+                    self.assertEqual(self.cancellers()[name](), 12)
+                self.assertEqual(self.client.algos, [])
+
+    def test_partial_failure_is_reported(self):
+        for name in ("adapter", "legacy"):
+            with self.subTest(name):
+                self.setUp()
+                self.client.uncancellable = {"a03"}
+                with patch("app.exchange.get_exchange", return_value=self.client):
+                    with self.assertRaisesRegex(ProtectionError, "1/12"):
+                        self.cancellers()[name]()
+
+    def test_failed_batch_does_not_stop_later_batches(self):
+        self.client.uncancellable = {f"a{i:02d}" for i in range(10)}
+        with self.assertRaises(ProtectionError):
+            make_adapter(self.client).cancel_position_tpsl(SYMBOL, "long")
+        self.assertEqual({a["algoId"] for a in self.client.algos}, self.client.uncancellable)
 
 
 class OrphanProtectionCleanupTests(unittest.TestCase):
@@ -322,6 +421,111 @@ class OrphanProtectionCleanupTests(unittest.TestCase):
         self.assertEqual(res.status, ExecutionStatus.DATA_ERROR)
         self.assertIn("残留", res.error_message)
         adapter.place_order.assert_not_called()
+
+    def test_new_open_is_refused_while_recent_leftover_order_is_live(self):
+        self.seed(age_seconds=20)
+        self.add_live("sl-1")
+        adapter = make_adapter(self.client)
+        res = self.open_new_long(adapter)
+        self.assertEqual(res.status, ExecutionStatus.DATA_ERROR)
+        adapter.place_order.assert_not_called()
+        self.assertEqual(self.live_ids(), {"sl-1"})
+
+    def test_new_open_is_refused_while_recent_order_state_is_unknown(self):
+        self.seed(age_seconds=20)
+        self.db.query(ProtectionOrder).update({"status": "UNKNOWN"})
+        self.db.commit()
+        adapter = make_adapter(self.client)
+        self.assertEqual(self.open_new_long(adapter).status, ExecutionStatus.DATA_ERROR)
+        adapter.place_order.assert_not_called()
+
+    def test_new_open_proceeds_when_recent_orders_are_already_gone(self):
+        self.seed(age_seconds=20)
+        adapter = make_adapter(self.client)
+        res = self.open_new_long(adapter)
+        self.assertEqual(res.status, ExecutionStatus.SUCCESS, res.error_message)
+
+    def test_missing_created_at_does_not_block_cleanup(self):
+        self.seed()
+        self.db.query(ProtectionOrder).update({"created_at": None})
+        self.db.commit()
+        self.add_live("sl-1")
+        self.assertEqual(self.cleanup(make_adapter(self.client)), [])
+        self.assertEqual(self.live_ids(), set())
+
+    def close_all(self, adapter):
+        self.db.add(SystemConfig(id=1, okx_simulated=True))
+        self.db.commit()
+        adapter.cancel_open_orders = MagicMock(return_value=0)
+        adapter.close_position = MagicMock(return_value={"id": "c-1"})
+        adapter.fetch_order = MagicMock(return_value={"id": "c-1", "status": "closed", "filled": 1})
+        ctx = ExecutionContext(*SCOPE, None, "e", "v", utc_now())
+        return EmergencyService(adapter_resolver=lambda *a: (ctx, adapter)).close_all_positions(
+            self.db, scope=EmergencyScope(exchanges=("okx",), environment="demo")
+        )
+
+    def test_emergency_close_clears_leftovers_when_already_flat(self):
+        self.seed()
+        self.add_live("sl-1")
+        self.add_live("manual-sl")
+        res = self.close_all(make_adapter(self.client))
+        self.assertEqual(res["status"], "CONFIRMED_FLAT")
+        self.assertEqual(res["manual_attention_items"], [])
+        self.assertEqual(self.live_ids(), {"manual-sl"})
+
+    def test_emergency_close_clears_leftovers_of_other_symbols(self):
+        self.seed()
+        self.add_live("sl-1")
+        adapter = make_adapter(self.client)
+        held = [{"symbol": "ETH-USDT-SWAP", "side": "long", "contracts": 1}]
+        adapter.fetch_positions = MagicMock(side_effect=lambda sym=None: [] if adapter.close_position.called else held)
+        res = self.close_all(adapter)
+        self.assertEqual(res["closed_count"], 1)
+        self.assertEqual(self.live_ids(), set())
+
+    def test_emergency_close_reports_leftovers_it_cannot_clear(self):
+        for age, stuck in ((20, set()), (600, {"sl-1"})):
+            with self.subTest(age=age):
+                self.tearDown()
+                self.setUp()
+                self.seed(age_seconds=age)
+                self.add_live("sl-1")
+                self.client.uncancellable = stuck
+                res = self.close_all(make_adapter(self.client))
+                self.assertEqual(len(res["manual_attention_items"]), 1)
+                self.assertIn("人工核对", res["message"])
+
+    def test_legacy_conditional_and_new_oco_together_cover_a_scaled_position(self):
+        intent = self.seed()
+        self.add_live("tp-1", leg="tp")
+        self.add_live("sl-1")
+        intent.requested_quantity = intent.filled_quantity = "3"
+        self.db.commit()
+        held = [{"symbol": SYMBOL, "side": "long", "contracts": 3}]
+        adapter = make_adapter(self.client, held)
+        self.assertFalse(order_service.verify_account_protection_coverage(self.db, scope=SCOPE, adapter=adapter)[0])
+        self.assertEqual(order_service.reconcile_protection(self.db, intent, adapter), ProtectionState.PROTECTED)
+        self.assertEqual([(p["ordType"], p["sz"]) for p in self.client.sent], [("oco", "1")])
+        self.assertEqual(
+            order_service.verify_account_protection_coverage(self.db, scope=SCOPE, adapter=adapter), (True, "")
+        )
+        order_service.reconcile_protection(self.db, intent, adapter)
+        self.assertEqual(len(self.client.sent), 1)
+
+    def test_legacy_close_is_recorded_when_cleanup_fails(self):
+        from app import engine
+
+        strategy = Strategy(name="L", enabled=True, prompt_template="t", symbols_json='["BTC-USDT-SWAP"]')
+        self.db.add(strategy)
+        self.db.commit()
+        log = StrategyLog(strategy_id=strategy.id, symbol=SYMBOL)
+        with patch.object(engine, "close_position", return_value={"id": "c-1", "average": 100.0}), \
+             patch.object(engine, "cancel_position_tpsl", side_effect=ProtectionError("down")):
+            engine._execute_close(
+                self.db, strategy, SYMBOL, "long", [{"symbol": SYMBOL, "side": "long", "contracts": 2}], log
+            )
+        self.assertEqual(self.db.query(Trade).filter_by(action="close").count(), 1)
+        self.assertIn("清理保护单失败", log.error_message)
 
 
 if __name__ == "__main__":

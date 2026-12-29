@@ -543,7 +543,7 @@ def execute_open_with_adapter(
 
         # A leftover TP/SL from a closed position would hit the new one, so it must be gone first.
         orphan_errors = order_service.cleanup_orphan_protection(
-            db, scope=context.account_scope_key, adapter=adapter, symbol=norm_sym
+            db, scope=context.account_scope_key, adapter=adapter, symbol=norm_sym, block_on_deferred=True
         )
         if orphan_errors:
             msg = f"旧仓位残留的止盈止损单未清理，暂停新开仓: {'；'.join(orphan_errors)}"

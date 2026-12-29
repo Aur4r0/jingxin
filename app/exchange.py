@@ -5,12 +5,22 @@ import logging
 from threading import Lock, local
 import urllib3
 import ccxt
+from app.adapters.base import to_canonical_swap_symbol
 from app.config import decrypt_value
-from app.exceptions import ExchangeConnectionError, MarketDataError, OrderUnknownError, redact_sensitive
+from app.exceptions import (
+    ExchangeConnectionError,
+    MarketDataError,
+    OrderUnknownError,
+    ProtectionError,
+    redact_sensitive,
+)
 from app.models import SessionLocal, SystemConfig
 from app.okx_protection import (
     PROTECTION_ORDER_TYPES,
+    cancel_all_or_raise,
     is_pos_side_error as _is_pos_side_error,
+    normalize_side,
+    protected_sides,
     submit_protection,
 )
 
@@ -249,6 +259,8 @@ def fetch_position_tpsl(symbol: str, side: str) -> tuple[float | None, float | N
     Returns (tp_price, sl_price) or (None, None) if not found.
     """
     try:
+        symbol = to_canonical_swap_symbol(symbol)
+        side = normalize_side(side)
         exchange = get_exchange(load_markets=False)
         # Fetch pending algo orders (TP/SL orders)
         data = []
@@ -264,8 +276,7 @@ def fetch_position_tpsl(symbol: str, side: str) -> tuple[float | None, float | N
         tp_price = None
         sl_price = None
         for order in data:
-            order_side = str(order.get("posSide") or "").lower()
-            if order_side not in ("", "net", side.lower()):
+            if side not in protected_sides(order):
                 continue
 
             # Check if this is TP or SL based on tpTriggerPx/slTriggerPx
@@ -313,33 +324,29 @@ def fetch_open_orders(symbol: str) -> list:
 
 
 def cancel_position_tpsl(symbol: str, side: str) -> int:
-    """Cancel pending conditional/OCO TP/SL algo orders for a symbol and side. Returns canceled count."""
-    canceled = 0
+    """Cancel pending conditional/OCO TP/SL algo orders for a symbol and side. Returns canceled count.
+
+    Raises ProtectionError when orders cannot be listed or OKX does not confirm every cancellation.
+    """
+    symbol = to_canonical_swap_symbol(symbol)
+    side = normalize_side(side)
+    algo_ids: list[str] = []
     try:
         exchange = get_exchange(load_markets=False)
-        to_cancel = []
         for ord_type in PROTECTION_ORDER_TYPES:
-            try:
-                resp = exchange.privateGetTradePendingAlgoOrders({
-                    "instType": "SWAP",
-                    "instId": symbol,
-                    "ordType": ord_type,
-                })
-                for order in resp.get("data", []) or []:
-                    pos_side = str(order.get("posSide", "")).lower()
-                    if pos_side and pos_side != side.lower():
-                        continue
-                    algo_id = order.get("algoId")
-                    if algo_id:
-                        to_cancel.append({"algoId": str(algo_id), "instId": symbol})
-            except Exception as inner:
-                logger.debug(f"Query pending {ord_type} algo orders failed for {symbol}: {inner}")
-        if to_cancel:
-            exchange.privatePostTradeCancelAlgos(to_cancel)
-            canceled = len(to_cancel)
-            logger.info(f"Canceled {canceled} stale TP/SL algo orders for {symbol} {side}")
+            resp = exchange.privateGetTradePendingAlgoOrders({
+                "instType": "SWAP",
+                "instId": symbol,
+                "ordType": ord_type,
+            })
+            for order in resp.get("data", []) or []:
+                if side in protected_sides(order) and order.get("algoId"):
+                    algo_ids.append(str(order["algoId"]))
     except Exception as e:
-        logger.warning(f"Failed to cancel TP/SL algo orders for {symbol} {side}: {e}")
+        raise ProtectionError(f"OKX 查询保护单失败 ({symbol}): {redact_sensitive(e)}") from None
+    canceled = cancel_all_or_raise(exchange, symbol, algo_ids)
+    if canceled:
+        logger.info(f"Canceled {canceled} stale TP/SL algo orders for {symbol} {side}")
     return canceled
 
 
@@ -434,6 +441,7 @@ def place_tp_sl(symbol: str, side: str, size: float, tp_price: float, sl_price: 
     Place take-profit and stop-loss as one OKX OCO algo order.
     Returns dict with tp_order_id and sl_order_id (identical for an OCO).
     """
+    symbol = to_canonical_swap_symbol(symbol)
     exchange = get_exchange()
     result = {"tp_order_id": "", "sl_order_id": ""}
     try:
