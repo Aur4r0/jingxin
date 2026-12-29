@@ -493,6 +493,8 @@ def import_doc_to_strategy(db, doc: StrategyDoc):
         name=doc.name,
         enabled=False,  # 产品铁律：导入文档绝不自动开启实盘/模拟盘执行
         exchange=doc.exchange,
+        execution_environment="demo",  # 产品铁律：导入文档强制隔离在模拟盘
+        live_enabled=False,  # 产品铁律：导入文档绝不自动开放实盘权限
         ai_provider=doc.ai_provider,
         ai_base_url=doc.ai_base_url,
         ai_model=doc.ai_model,

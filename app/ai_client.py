@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import re
 import warnings
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
@@ -98,6 +99,41 @@ def call_ai(strategy, prompt: str) -> dict | None:
         return None
 
 
+def _normalize_confidence(raw) -> int:
+    """Normalize AI confidence to an integer clamped to [0, 100].
+
+    Accepts ints, floats, numeric strings, and percentage strings like "85%".
+    Booleans, None, NaN, Inf, and unparseable values safely fall back to 0.
+    """
+    if raw is None or isinstance(raw, bool):
+        return 0
+
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return 0
+        if text.endswith("%") or text.endswith("％"):
+            text = text[:-1].strip()
+            if not text:
+                return 0
+        try:
+            val = float(text)
+        except ValueError:
+            return 0
+    else:
+        return 0
+
+    if not math.isfinite(val):
+        return 0
+    if val <= 0.0:
+        return 0
+    if val >= 100.0:
+        return 100
+    return int(val)
+
+
 def _parse_ai_response(content: str) -> dict | None:
     """Parse AI response to extract JSON decision."""
     # Try to extract JSON from the response
@@ -120,8 +156,12 @@ def _parse_ai_response(content: str) -> dict | None:
         logger.error(f"Failed to parse AI JSON: {content[:200]}")
         return None
 
+    if not isinstance(result, dict):
+        logger.error(f"AI JSON root is not an object: {type(result).__name__}")
+        return None
+
     # Validate required fields
-    action = result.get("action", "").lower().strip()
+    action = str(result.get("action") or "").lower().strip()
     if action not in VALID_ACTIONS:
         logger.error(f"Invalid action '{action}' from AI")
         return None
@@ -129,7 +169,7 @@ def _parse_ai_response(content: str) -> dict | None:
     return {
         "action": action,
         "symbol": result.get("symbol", ""),
-        "confidence": int(result.get("confidence", 0)),
+        "confidence": _normalize_confidence(result.get("confidence", 0)),
         "reasoning": str(result.get("reasoning", "")),
         "tp_price": result.get("tp_price"),   # None when hold/close
         "sl_price": result.get("sl_price"),   # None when hold/close
