@@ -25,17 +25,28 @@ from app.exceptions import (
     redact_sensitive,
 )
 from app.execution.context import ExecutionContext, VenueCredentials
+from app.okx_protection import (
+    PROTECTION_ORDER_TYPES,
+    cancel_algo_orders,
+    cancel_all_or_raise,
+    is_pos_side_error as _is_pos_side_error,
+    normalize_side,
+    protected_sides,
+    submit_protection,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _is_pos_side_error(error: Exception) -> bool:
-    message = str(error)
-    return "Parameter posSide error" in message or '"sCode":"51000"' in message
+def _classify_protection_error(exc: Exception) -> Exception:
+    if isinstance(exc, (OrderUnknownError, OrderSubmissionError)):
+        return exc
+    return classify_ccxt_error(exc, operation="place_order")
 
 
 class OKXAdapter(ExchangeAdapter):
     exchange_name = "okx"
+    supports_protection_cancel_by_id = True
 
     def __init__(self, context: ExecutionContext, creds: VenueCredentials, *, public_only: bool = False):
         super().__init__(context, creds, public_only=public_only)
@@ -285,84 +296,49 @@ class OKXAdapter(ExchangeAdapter):
         tp_client_order_id: str = "",
         sl_client_order_id: str = "",
     ) -> dict[str, Any]:
+        """Place TP and SL as one OCO; both legs then share one algoId and one client order ID.
+
+        If OKX definitely rejects the OCO (e.g. price already beyond TP), each leg is placed on
+        its own so that a bad TP never leaves the position without a stop loss.
+        """
         self._ensure_markets()
         target = to_canonical_swap_symbol(symbol)
-        close_side = "sell" if side == "long" else "buy"
-        qty = float(size)
-        tp_str = decimal_str(tp_price)
-        sl_str = decimal_str(sl_price)
+        oco_cid = tp_client_order_id or sl_client_order_id
         result: dict[str, Any] = {
             "tp_order_id": "",
             "sl_order_id": "",
+            "tp_client_order_id": oco_cid,
+            "sl_client_order_id": oco_cid,
             "tp_unknown": False,
             "sl_unknown": False,
             "errors": [],
         }
-
-        # TP
-        tp_params = {
-            "tdMode": "isolated",
-            "posSide": side,
-            "ordType": "conditional",
-            "tpTriggerPx": tp_str,
-            "tpOrdPx": "-1",
-            "triggerPxType": "last",
-        }
-        if tp_client_order_id:
-            tp_params["algoClOrdId"] = tp_client_order_id[:32]
         try:
-            tp_ord = self._client.create_order(target, "market", close_side, qty, params=tp_params)
-            result["tp_order_id"] = str((tp_ord or {}).get("id") or "")
+            algo_id = submit_protection(
+                self._client, target, side, size,
+                tp_price=decimal_str(tp_price), sl_price=decimal_str(sl_price),
+                client_order_id=oco_cid,
+            )
+            result["tp_order_id"] = result["sl_order_id"] = algo_id
+            return result
         except Exception as exc:
-            if _is_pos_side_error(exc):
-                fb_tp = dict(tp_params)
-                fb_tp.pop("posSide", None)
-                try:
-                    tp_ord = self._client.create_order(target, "market", close_side, qty, params=fb_tp)
-                    result["tp_order_id"] = str((tp_ord or {}).get("id") or "")
-                except Exception as exc2:
-                    classified2 = classify_ccxt_error(exc2, operation="place_order")
-                    if isinstance(classified2, OrderUnknownError):
-                        result["tp_unknown"] = True
-                    result["errors"].append(f"TP: {redact_sensitive(exc2)}")
-            else:
-                classified = classify_ccxt_error(exc, operation="place_order")
-                if isinstance(classified, OrderUnknownError):
-                    result["tp_unknown"] = True
-                result["errors"].append(f"TP: {redact_sensitive(exc)}")
+            if isinstance(_classify_protection_error(exc), OrderUnknownError):
+                result["tp_unknown"] = result["sl_unknown"] = True
+                result["errors"].append(f"OCO: {redact_sensitive(exc)}")
+                return result
+            logger.warning("OKX OCO rejected on %s, placing SL/TP separately: %s", target, redact_sensitive(exc))
 
-        # SL
-        sl_params = {
-            "tdMode": "isolated",
-            "posSide": side,
-            "ordType": "conditional",
-            "slTriggerPx": sl_str,
-            "slOrdPx": "-1",
-            "triggerPxType": "last",
-        }
-        if sl_client_order_id:
-            sl_params["algoClOrdId"] = sl_client_order_id[:32]
-        try:
-            sl_ord = self._client.create_order(target, "market", close_side, qty, params=sl_params)
-            result["sl_order_id"] = str((sl_ord or {}).get("id") or "")
-        except Exception as exc:
-            if _is_pos_side_error(exc):
-                fb_sl = dict(sl_params)
-                fb_sl.pop("posSide", None)
-                try:
-                    sl_ord = self._client.create_order(target, "market", close_side, qty, params=fb_sl)
-                    result["sl_order_id"] = str((sl_ord or {}).get("id") or "")
-                except Exception as exc2:
-                    classified2 = classify_ccxt_error(exc2, operation="place_order")
-                    if isinstance(classified2, OrderUnknownError):
-                        result["sl_unknown"] = True
-                    result["errors"].append(f"SL: {redact_sensitive(exc2)}")
-            else:
-                classified = classify_ccxt_error(exc, operation="place_order")
-                if isinstance(classified, OrderUnknownError):
-                    result["sl_unknown"] = True
-                result["errors"].append(f"SL: {redact_sensitive(exc)}")
-
+        result["sl_client_order_id"] = sl_client_order_id
+        result["tp_client_order_id"] = tp_client_order_id
+        for leg, price, cid in (("sl", sl_price, sl_client_order_id), ("tp", tp_price, tp_client_order_id)):
+            try:
+                res = self.place_single_protection(symbol, side, leg, size, price, client_order_id=cid)
+                result[f"{leg}_order_id"] = res["order_id"]
+                if res["error"]:
+                    result["errors"].append(res["error"])
+            except OrderUnknownError as exc:
+                result[f"{leg}_unknown"] = True
+                result["errors"].append(f"{leg.upper()}: {redact_sensitive(exc)}")
         return result
 
     def place_single_protection(
@@ -377,55 +353,27 @@ class OKXAdapter(ExchangeAdapter):
     ) -> dict[str, Any]:
         self._ensure_markets()
         target = to_canonical_swap_symbol(symbol)
-        close_side = "sell" if side == "long" else "buy"
-        qty = float(size)
-        px_str = decimal_str(trigger_price)
         leg_norm = str(leg or "").strip().lower()
         if leg_norm not in ("tp", "sl"):
             raise ValueError(f"无效保护单类型: {leg!r}")
-
-        params: dict[str, Any] = {
-            "tdMode": "isolated",
-            "posSide": side,
-            "ordType": "conditional",
-            "triggerPxType": "last",
-        }
-        if leg_norm == "tp":
-            params["tpTriggerPx"] = px_str
-            params["tpOrdPx"] = "-1"
-        else:
-            params["slTriggerPx"] = px_str
-            params["slOrdPx"] = "-1"
-        if client_order_id:
-            params["algoClOrdId"] = client_order_id[:32]
-
+        price_kw = {f"{leg_norm}_price": decimal_str(trigger_price)}
         try:
-            ord_res = self._client.create_order(target, "market", close_side, qty, params=params)
-            oid = str((ord_res or {}).get("id") or "")
-            return {"order_id": oid, "status": "active" if oid else "failed", "error": "" if oid else "交易所未返回保护单 ID"}
+            algo_id = submit_protection(
+                self._client, target, side, size, client_order_id=client_order_id, **price_kw
+            )
+            return {"order_id": algo_id, "status": "active", "error": ""}
         except Exception as exc:
-            if _is_pos_side_error(exc):
-                fallback = dict(params)
-                fallback.pop("posSide", None)
-                try:
-                    ord_res = self._client.create_order(target, "market", close_side, qty, params=fallback)
-                    oid = str((ord_res or {}).get("id") or "")
-                    return {"order_id": oid, "status": "active" if oid else "failed", "error": "" if oid else "交易所未返回保护单 ID"}
-                except Exception as exc2:
-                    classified = classify_ccxt_error(exc2, operation="place_order")
-                    if isinstance(classified, OrderUnknownError):
-                        raise classified from None
-                    return {"order_id": "", "status": "failed", "error": f"{leg_norm.upper()}: {redact_sensitive(exc2)}"}
-            classified = classify_ccxt_error(exc, operation="place_order")
+            classified = _classify_protection_error(exc)
             if isinstance(classified, OrderUnknownError):
                 raise classified from None
             return {"order_id": "", "status": "failed", "error": f"{leg_norm.upper()}: {redact_sensitive(exc)}"}
 
     def fetch_protection_orders(self, symbol: str, side: str) -> list[dict[str, Any]]:
         target = to_canonical_swap_symbol(symbol)
+        side = normalize_side(side)
         items: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
-        for ord_type in ("conditional", "oco"):
+        for ord_type in PROTECTION_ORDER_TYPES:
             try:
                 resp = self._client.privateGetTradePendingAlgoOrders({
                     "instType": "SWAP",
@@ -438,8 +386,7 @@ class OKXAdapter(ExchangeAdapter):
                 state = str(order.get("state") or "").strip().lower()
                 if state and state not in ("live", "effective", "partially_effective"):
                     continue
-                pos_side = str(order.get("posSide", "")).lower()
-                if pos_side and pos_side != side.lower() and pos_side != "net":
+                if side not in protected_sides(order):
                     continue
                 algo_id = str(order.get("algoId") or "")
                 cl_id = str(order.get("algoClOrdId") or "")
@@ -478,8 +425,9 @@ class OKXAdapter(ExchangeAdapter):
 
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         target = to_canonical_swap_symbol(symbol)
-        to_cancel = []
-        for ord_type in ("conditional", "oco"):
+        side = normalize_side(side)
+        to_cancel: list[str] = []
+        for ord_type in PROTECTION_ORDER_TYPES:
             try:
                 resp = self._client.privateGetTradePendingAlgoOrders({
                     "instType": "SWAP",
@@ -487,19 +435,16 @@ class OKXAdapter(ExchangeAdapter):
                     "ordType": ord_type,
                 })
                 for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
-                    pos_side = str(order.get("posSide", "")).lower()
-                    if pos_side and pos_side != side.lower() and pos_side != "net":
-                        continue
-                    algo_id = order.get("algoId")
-                    if algo_id:
-                        to_cancel.append({"algoId": str(algo_id), "instId": target})
+                    if side in protected_sides(order) and order.get("algoId"):
+                        to_cancel.append(str(order["algoId"]))
             except Exception as exc:
                 raise ProtectionError(f"OKX 查询保护单失败 ({target}): {redact_sensitive(exc)}") from None
-        if not to_cancel:
-            return 0
+        return cancel_all_or_raise(self._client, target, to_cancel)
+
+    def cancel_protection_orders(self, symbol: str, order_ids: list[str]) -> set[str]:
+        target = to_canonical_swap_symbol(symbol)
         try:
-            self._client.privatePostTradeCancelAlgos(to_cancel)
-            return len(to_cancel)
+            return cancel_algo_orders(self._client, target, order_ids)
         except Exception as exc:
             raise ProtectionError(f"OKX 取消保护单失败 ({target}): {redact_sensitive(exc)}") from None
 
@@ -521,28 +466,29 @@ class OKXAdapter(ExchangeAdapter):
         return canceled
 
     def fetch_pending_tpsl_map(self) -> dict[tuple[str, str], tuple[float | None, float | None]]:
-        """Batch-fetch pending SWAP conditional TP/SL prices using this adapter's bound client."""
+        """Batch-fetch pending SWAP TP/SL prices (conditional and OCO) using this adapter's bound client."""
         result: dict[tuple[str, str], tuple[float | None, float | None]] = {}
-        try:
-            resp = self._client.privateGetTradePendingAlgoOrders({
-                "instType": "SWAP",
-                "ordType": "conditional",
-            })
-        except Exception as exc:
-            logger.debug("OKX fetch_pending_tpsl_map error: %s", redact_sensitive(exc))
-            return result
-        for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
+        orders: list[dict[str, Any]] = []
+        for ord_type in PROTECTION_ORDER_TYPES:
+            try:
+                resp = self._client.privateGetTradePendingAlgoOrders({
+                    "instType": "SWAP",
+                    "ordType": ord_type,
+                })
+            except Exception as exc:
+                logger.debug("OKX fetch_pending_tpsl_map %s error: %s", ord_type, redact_sensitive(exc))
+                continue
+            orders.extend((resp.get("data") or []) if isinstance(resp, dict) else [])
+        for order in orders:
             state = str(order.get("state") or "").strip().lower()
             if state and state not in ("live", "effective", "partially_effective"):
                 continue
             inst_id = to_canonical_swap_symbol(str(order.get("instId") or ""))
             if not inst_id:
                 continue
-            pos_side = str(order.get("posSide") or "").strip().lower()
-            sides = ("long", "short") if pos_side in ("", "net") else (pos_side,)
             tp_val = float(order["tpTriggerPx"]) if order.get("tpTriggerPx") else None
             sl_val = float(order["slTriggerPx"]) if order.get("slTriggerPx") else None
-            for s in sides:
+            for s in protected_sides(order):
                 cur_tp, cur_sl = result.get((inst_id, s), (None, None))
                 result[(inst_id, s)] = (
                     tp_val if tp_val is not None else cur_tp,
@@ -552,22 +498,14 @@ class OKXAdapter(ExchangeAdapter):
 
     def fetch_position_tpsl(self, symbol: str, side: str) -> tuple[float | None, float | None]:
         target = to_canonical_swap_symbol(symbol)
+        tp_price = None
+        sl_price = None
         try:
-            resp = self._client.privateGetTradePendingAlgoOrders({
-                "instType": "SWAP",
-                "instId": target,
-                "ordType": "conditional",
-            })
-            tp_price = None
-            sl_price = None
-            for order in (resp.get("data") or []) if isinstance(resp, dict) else []:
-                order_side = str(order.get("posSide", "")).lower()
-                if order_side and order_side != side.lower() and order_side != "net":
-                    continue
-                if order.get("tpTriggerPx"):
-                    tp_price = float(order["tpTriggerPx"])
-                if order.get("slTriggerPx"):
-                    sl_price = float(order["slTriggerPx"])
+            for item in self.fetch_protection_orders(target, side):
+                if item["leg"] == "tp":
+                    tp_price = float(item["trigger_price"])
+                else:
+                    sl_price = float(item["trigger_price"])
             return tp_price, sl_price
         except Exception as exc:
             logger.debug("OKX fetch_position_tpsl error on %s: %s", target, redact_sensitive(exc))

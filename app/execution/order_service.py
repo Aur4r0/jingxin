@@ -7,6 +7,7 @@ import inspect
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -31,6 +32,8 @@ from app.risk.account_limits import account_risk_coordinator
 from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
+
+ORPHAN_PROTECTION_MIN_AGE = timedelta(seconds=60)
 
 
 def build_idempotency_key(
@@ -474,6 +477,19 @@ class OrderService:
             )
             if remaining_pos <= 0:
                 # Position is already closed on exchange -> DO NOT place any protection orders!
+                if getattr(adapter, "supports_protection_cancel_by_id", False) is True:
+                    outcome, cleanup_err = self._cancel_orphans_when_flat(
+                        db, scope, intent.symbol, intent.side, adapter
+                    )
+                    if outcome == "failed":
+                        intent.protection_state = ProtectionState.UNKNOWN.value
+                        intent.error_message = f"仓位已归零但残留保护单未清理: {cleanup_err}"
+                        intent.updated_at = utc_now_naive()
+                        self._record_risk_event(db, intent, "protection_unknown", "critical", intent.error_message)
+                        db.commit()
+                        return ProtectionState.UNKNOWN
+                    if outcome == "deferred":
+                        return ProtectionState(intent.protection_state)
                 for po in db.query(ProtectionOrder).filter(
                     ProtectionOrder.intent_id == intent.intent_id,
                     ProtectionOrder.status.in_(["ACTIVE", "UNKNOWN"]),
@@ -740,6 +756,153 @@ class OrderService:
             db.commit()
             return st
 
+    def _cancel_orphans_when_flat(
+        self,
+        db,
+        scope: tuple[str, str, str],
+        symbol: str,
+        side: str,
+        adapter: ExchangeAdapter,
+    ) -> tuple[str, str]:
+        """Cancel this system's leftover TP/SL for a (symbol, side) that has no position.
+
+        Must be called with the account lock held. Only registered order IDs are cancelled, so
+        manual orders are never touched. Returns (outcome, detail):
+        - "done": nothing of ours is left on the exchange.
+        - "deferred": too early to cancel safely; detail is set if an order is or may be live.
+        - "failed": the exchange could not be queried or did not confirm the cancellation.
+        """
+        ex, env, acct = scope
+        rows = (
+            db.query(ProtectionOrder)
+            .filter(
+                ProtectionOrder.exchange == ex,
+                ProtectionOrder.environment == env,
+                ProtectionOrder.account_id == acct,
+                ProtectionOrder.symbol == symbol,
+                ProtectionOrder.side == side,
+            )
+            .all()
+        )
+        open_rows = [r for r in rows if r.status in ("ACTIVE", "UNKNOWN")]
+        if not open_rows:
+            return "done", ""
+        # Opens are submitted outside the account lock and position snapshots can lag a fill,
+        # so a freshly protected position may briefly look flat.
+        cutoff = utc_now_naive() - ORPHAN_PROTECTION_MIN_AGE
+        recent_rows = [r for r in open_rows if r.created_at is not None and r.created_at > cutoff]
+
+        try:
+            live = adapter.fetch_protection_orders(symbol, side)
+            if not isinstance(live, list):
+                return "failed", "适配器未返回保护单列表"
+            known_oids = {r.exchange_order_id for r in rows if r.exchange_order_id}
+            known_cids = {r.client_order_id for r in rows if r.client_order_id}
+            to_cancel = sorted({
+                str(o["order_id"])
+                for o in live
+                if o.get("order_id")
+                and (o["order_id"] in known_oids or (o.get("client_order_id") and o["client_order_id"] in known_cids))
+            })
+            cid_by_oid = {str(o.get("order_id")): str(o.get("client_order_id") or "") for o in live}
+            if recent_rows:
+                # An UNKNOWN order may have been accepted without being listed yet.
+                if to_cancel or any(r.status == "UNKNOWN" for r in recent_rows):
+                    return "deferred", f"{symbol} {side} 有刚挂出的保护单尚未清理，稍后自动重试"
+                return "deferred", ""
+            if (symbol, side) in self._live_position_keys(adapter.fetch_positions(symbol)):
+                return "deferred", f"{symbol} {side} 持仓查询结果前后不一致，稍后自动重试"
+            cancelled = adapter.cancel_protection_orders(symbol, to_cancel) if to_cancel else set()
+        except Exception as exc:
+            return "failed", redact_sensitive(exc)
+
+        leftover_oids = set(to_cancel) - set(cancelled)
+        leftover_cids = {cid_by_oid[o] for o in leftover_oids if cid_by_oid.get(o)}
+        still_open_intents: set[str] = set()
+        for row in rows:
+            if row.exchange_order_id in leftover_oids or row.client_order_id in leftover_cids:
+                row.status = "ACTIVE"
+                still_open_intents.add(row.intent_id)
+            elif row.status in ("ACTIVE", "UNKNOWN"):
+                row.status = "CANCELLED"
+            else:
+                continue
+            row.updated_at = utc_now_naive()
+        closed_intent_ids = {r.intent_id for r in open_rows} - still_open_intents
+        for intent in db.query(ExecutionIntent).filter(ExecutionIntent.intent_id.in_(closed_intent_ids)).all():
+            intent.protection_state = ProtectionState.CANCELLED.value
+            intent.error_message = ""
+            intent.updated_at = utc_now_naive()
+        db.commit()
+        if cancelled:
+            logger.info("Cancelled %d orphaned TP/SL orders on %s %s %s", len(cancelled), ex, symbol, side)
+        if leftover_oids:
+            return "failed", f"{symbol} {side} 有 {len(leftover_oids)} 张残留保护单未确认撤销"
+        return "done", ""
+
+    def _live_position_keys(self, positions: list[dict[str, Any]] | None) -> set[tuple[str, str]]:
+        return {
+            (to_canonical_swap_symbol(p.get("symbol", "")), self._norm_pos_side(p.get("side", "")))
+            for p in positions or []
+            if abs(to_decimal(p.get("contracts"), default=Decimal("0"))) > 0
+        }
+
+    def cleanup_orphan_protection(
+        self,
+        db,
+        *,
+        scope: tuple[str, str, str],
+        adapter: ExchangeAdapter,
+        symbol: str | None = None,
+        block_on_deferred: bool = False,
+    ) -> list[str]:
+        """Cancel leftover TP/SL whose position is gone, so they cannot hit a later position.
+
+        Covers separate TP/SL orders, where OKX does not cancel the other leg after a fill.
+        Returns error messages for sides that could not be cleaned. Callers that need the exchange
+        to be clear right now must pass block_on_deferred=True, so that orders left for a later
+        retry are reported as well.
+        """
+        if getattr(adapter, "supports_protection_cancel_by_id", False) is not True:
+            return []
+        ex, env, acct = scope
+        with account_risk_coordinator.account_lock(scope):
+            query = db.query(ProtectionOrder.symbol, ProtectionOrder.side).filter(
+                ProtectionOrder.exchange == ex,
+                ProtectionOrder.environment == env,
+                ProtectionOrder.account_id == acct,
+                ProtectionOrder.status.in_(["ACTIVE", "UNKNOWN"]),
+            )
+            if symbol:
+                query = query.filter(ProtectionOrder.symbol == symbol)
+            keys = sorted({(r.symbol, r.side) for r in query.distinct().all()})
+            if not keys:
+                return []
+            try:
+                held = self._live_position_keys(adapter.fetch_positions(symbol))
+            except Exception as exc:
+                return [f"查询持仓失败: {redact_sensitive(exc)}"]
+            errors: list[str] = []
+            for sym, side in keys:
+                if (sym, side) in held:
+                    continue
+                outcome, err = self._cancel_orphans_when_flat(db, scope, sym, side, adapter)
+                if outcome == "deferred" and err and block_on_deferred:
+                    errors.append(err)
+                elif outcome == "failed":
+                    errors.append(err)
+                    db.add(RiskEvent(
+                        exchange=ex,
+                        environment=env,
+                        account_id=acct,
+                        event_type="orphan_protection_cleanup_failed",
+                        severity="critical",
+                        symbol=sym,
+                        message=f"{sym} {side} 已无持仓但残留保护单清理失败: {err}",
+                    ))
+            db.commit()
+            return errors
+
     def reconcile_intent(self, db, intent: ExecutionIntent, adapter: ExchangeAdapter) -> ExecutionIntent:
         """Query exchange as source of truth to reconcile an existing/unknown/partial intent."""
         req_qty = to_decimal(intent.requested_quantity, default=Decimal("0"))
@@ -829,6 +992,10 @@ class OrderService:
             tp_unknown = bool((tpsl or {}).get("tp_unknown"))
             sl_unknown = bool((tpsl or {}).get("sl_unknown"))
             errors = [str(e) for e in ((tpsl or {}).get("errors") or []) if e]
+            # An OCO carries both legs under one client ID; store the ID actually sent so that
+            # a timed-out order can still be claimed for both legs.
+            tp_cid = str((tpsl or {}).get("tp_client_order_id") or tp_cid)
+            sl_cid = str((tpsl or {}).get("sl_client_order_id") or sl_cid)
 
             if tp_id:
                 self._record_protection_order(
@@ -1443,6 +1610,8 @@ class OrderService:
                 if adapter is None:
                     adapter = adapter_resolver(scope[0], scope[1], scope[2])
                     resolved_adapters[scope] = adapter
+                for err in self.cleanup_orphan_protection(db, scope=scope, adapter=adapter):
+                    logger.warning("Orphaned TP/SL cleanup failed on %s/%s, will retry: %s", scope[0], scope[1], err)
                 cov_ok, cov_reason = self.verify_account_protection_coverage(db, scope=scope, adapter=adapter)
                 if not cov_ok:
                     failed_scopes[scope] = cov_reason

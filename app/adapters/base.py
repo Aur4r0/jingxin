@@ -306,6 +306,18 @@ class ExchangeAdapter(ABC):
         """
         return None
 
+    # True when cancel_protection_orders is implemented, enabling orphaned TP/SL cleanup.
+    supports_protection_cancel_by_id: bool = False
+
+    def cancel_protection_orders(self, symbol: str, order_ids: list[str]) -> set[str]:
+        """Cancel exactly the given protection order IDs, never other (e.g. manual) orders.
+
+        Returns the IDs the exchange confirmed cancelled; callers must treat the rest as still live.
+        """
+        raise ExchangeUnsupportedCapabilityError(
+            f"{self.exchange_name.upper()} 适配器未实现按订单 ID 撤销保护单"
+        )
+
     @abstractmethod
     def cancel_position_tpsl(self, symbol: str, side: str) -> int:
         """Cancel pending TP/SL protection orders for a specific symbol and side."""

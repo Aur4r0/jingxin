@@ -466,6 +466,31 @@ class EmergencyService:
             ),
         }
 
+    def _clean_orphan_protection(
+        self,
+        db,
+        ctx,
+        adapter: ExchangeAdapter,
+        acct_report: dict[str, Any],
+        manual_items: list[dict[str, Any]],
+    ) -> None:
+        """Clear TP/SL left behind by positions that were already flat before the emergency close."""
+        from app.execution.order_service import order_service
+
+        try:
+            errors = order_service.cleanup_orphan_protection(
+                db, scope=ctx.account_scope_key, adapter=adapter, block_on_deferred=True
+            )
+        except Exception as exc:
+            db.rollback()
+            errors = [redact_sensitive(exc)]
+        for err in errors:
+            reason = f"残留保护单未清理: {err}"
+            acct_report["error"] = "；".join(filter(None, [acct_report["error"], reason]))
+            manual_items.append({
+                "exchange": ctx.exchange, "environment": ctx.environment, "reason": reason,
+            })
+
     def close_all_positions(
         self,
         db,
@@ -580,6 +605,7 @@ class EmergencyService:
 
             if not live_positions:
                 acct_report["status"] = "CONFIRMED_FLAT"
+                self._clean_orphan_protection(db, ctx, adapter, acct_report, manual_items)
                 account_reports.append(acct_report)
                 continue
 
@@ -680,6 +706,7 @@ class EmergencyService:
                 acct_report["status"] = "PARTIAL_SUCCESS"
             else:
                 acct_report["status"] = "CONFIRMED_FLAT"
+            self._clean_orphan_protection(db, ctx, adapter, acct_report, manual_items)
             account_reports.append(acct_report)
 
         if any_unknown and not total_confirmed_flat and not any_failed:
@@ -712,7 +739,8 @@ class EmergencyService:
             "accounts": account_reports,
             "manual_attention_items": manual_items,
             "message": (
-                f"紧急全平完成，已确认 {len(closed_flat_items)} 个仓位归零并清理保护单"
+                f"紧急全平完成，已确认 {len(closed_flat_items)} 个仓位归零"
+                + (f"，但有 {len(manual_items)} 项需人工核对" if manual_items else "并清理保护单")
                 if overall_status == "CONFIRMED_FLAT"
                 else f"紧急全平状态：{overall_status}（已确认归零 {len(closed_flat_items)} 个，需人工核对 {len(manual_items)} 项）"
             ),

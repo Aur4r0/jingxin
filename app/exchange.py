@@ -5,9 +5,24 @@ import logging
 from threading import Lock, local
 import urllib3
 import ccxt
+from app.adapters.base import to_canonical_swap_symbol
 from app.config import decrypt_value
-from app.exceptions import ExchangeConnectionError, MarketDataError, redact_sensitive
+from app.exceptions import (
+    ExchangeConnectionError,
+    MarketDataError,
+    OrderUnknownError,
+    ProtectionError,
+    redact_sensitive,
+)
 from app.models import SessionLocal, SystemConfig
+from app.okx_protection import (
+    PROTECTION_ORDER_TYPES,
+    cancel_all_or_raise,
+    is_pos_side_error as _is_pos_side_error,
+    normalize_side,
+    protected_sides,
+    submit_protection,
+)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
@@ -22,11 +37,6 @@ def consume_last_fetched_positions_scope() -> tuple[str, str, str] | None:
     scope = getattr(_fetch_positions_scope_tls, "scope", None)
     _fetch_positions_scope_tls.scope = None
     return scope
-
-
-def _is_pos_side_error(error: Exception) -> bool:
-    message = str(error)
-    return "Parameter posSide error" in message or '"sCode":"51000"' in message
 
 
 def _load_okx_config(simulated: bool | None = None) -> dict:
@@ -249,21 +259,24 @@ def fetch_position_tpsl(symbol: str, side: str) -> tuple[float | None, float | N
     Returns (tp_price, sl_price) or (None, None) if not found.
     """
     try:
+        symbol = to_canonical_swap_symbol(symbol)
+        side = normalize_side(side)
         exchange = get_exchange(load_markets=False)
         # Fetch pending algo orders (TP/SL orders)
-        resp = exchange.privateGetTradePendingAlgoOrders({
-            "instType": "SWAP",
-            "instId": symbol,
-            "ordType": "conditional",
-        })
-        data = resp.get("data", []) or []
+        data = []
+        for ord_type in PROTECTION_ORDER_TYPES:
+            resp = exchange.privateGetTradePendingAlgoOrders({
+                "instType": "SWAP",
+                "instId": symbol,
+                "ordType": ord_type,
+            })
+            data.extend(resp.get("data", []) or [])
 
         # Match by symbol and position side
         tp_price = None
         sl_price = None
         for order in data:
-            order_side = order.get("posSide", "")
-            if order_side.lower() != side.lower():
+            if side not in protected_sides(order):
                 continue
 
             # Check if this is TP or SL based on tpTriggerPx/slTriggerPx
@@ -311,33 +324,29 @@ def fetch_open_orders(symbol: str) -> list:
 
 
 def cancel_position_tpsl(symbol: str, side: str) -> int:
-    """Cancel pending conditional/OCO TP/SL algo orders for a symbol and side. Returns canceled count."""
-    canceled = 0
+    """Cancel pending conditional/OCO TP/SL algo orders for a symbol and side. Returns canceled count.
+
+    Raises ProtectionError when orders cannot be listed or OKX does not confirm every cancellation.
+    """
+    symbol = to_canonical_swap_symbol(symbol)
+    side = normalize_side(side)
+    algo_ids: list[str] = []
     try:
         exchange = get_exchange(load_markets=False)
-        to_cancel = []
-        for ord_type in ("conditional", "oco"):
-            try:
-                resp = exchange.privateGetTradePendingAlgoOrders({
-                    "instType": "SWAP",
-                    "instId": symbol,
-                    "ordType": ord_type,
-                })
-                for order in resp.get("data", []) or []:
-                    pos_side = str(order.get("posSide", "")).lower()
-                    if pos_side and pos_side != side.lower():
-                        continue
-                    algo_id = order.get("algoId")
-                    if algo_id:
-                        to_cancel.append({"algoId": str(algo_id), "instId": symbol})
-            except Exception as inner:
-                logger.debug(f"Query pending {ord_type} algo orders failed for {symbol}: {inner}")
-        if to_cancel:
-            exchange.privatePostTradeCancelAlgos(to_cancel)
-            canceled = len(to_cancel)
-            logger.info(f"Canceled {canceled} stale TP/SL algo orders for {symbol} {side}")
+        for ord_type in PROTECTION_ORDER_TYPES:
+            resp = exchange.privateGetTradePendingAlgoOrders({
+                "instType": "SWAP",
+                "instId": symbol,
+                "ordType": ord_type,
+            })
+            for order in resp.get("data", []) or []:
+                if side in protected_sides(order) and order.get("algoId"):
+                    algo_ids.append(str(order["algoId"]))
     except Exception as e:
-        logger.warning(f"Failed to cancel TP/SL algo orders for {symbol} {side}: {e}")
+        raise ProtectionError(f"OKX 查询保护单失败 ({symbol}): {redact_sensitive(e)}") from None
+    canceled = cancel_all_or_raise(exchange, symbol, algo_ids)
+    if canceled:
+        logger.info(f"Canceled {canceled} stale TP/SL algo orders for {symbol} {side}")
     return canceled
 
 
@@ -429,88 +438,31 @@ def close_position(symbol: str, side: str, amount: float, client_order_id: str =
 
 def place_tp_sl(symbol: str, side: str, size: float, tp_price: float, sl_price: float) -> dict:
     """
-    Place take-profit and stop-loss orders (OKX algo order).
-    Returns dict with tp_order_id and sl_order_id.
+    Place take-profit and stop-loss as one OKX OCO algo order.
+    Returns dict with tp_order_id and sl_order_id (identical for an OCO).
     """
+    symbol = to_canonical_swap_symbol(symbol)
     exchange = get_exchange()
     result = {"tp_order_id": "", "sl_order_id": ""}
-
-    pos_side = side  # "long" or "short"
-
-    # Take Profit
     try:
-        if side == "long":
-            tp_side = "sell"
-        else:
-            tp_side = "buy"
-        tp_order = exchange.create_order(
-            symbol, "market", tp_side, size,
-            params={
-                "tdMode": "isolated",
-                "posSide": pos_side,
-                "ordType": "conditional",
-                "tpTriggerPx": str(tp_price),
-                "tpOrdPx": "-1",  # market price
-                "triggerPxType": "last",
-            }
+        algo_id = submit_protection(
+            exchange, symbol, side, size, tp_price=str(tp_price), sl_price=str(sl_price)
         )
-        result["tp_order_id"] = tp_order.get("id", "")
+        return {"tp_order_id": algo_id, "sl_order_id": algo_id}
+    except (OrderUnknownError, ccxt.NetworkError) as e:
+        # The OCO may already be live, so resubmitting could duplicate it.
+        logger.error(f"TP/SL order state unknown for {symbol}: {redact_sensitive(e)}")
+        return result
     except Exception as e:
-        logger.error(f"TP order failed for {symbol}: {e}")
-        # Fallback: use ccxt's native TP/SL if available
+        logger.warning(f"OCO rejected for {symbol}, placing SL/TP separately: {redact_sensitive(e)}")
+
+    for leg, price in (("sl", sl_price), ("tp", tp_price)):
         try:
-            tp_params = {
-                "tdMode": "isolated",
-                "tpTriggerPx": str(tp_price),
-                "tpOrdPx": "-1",
-            }
-            if not _is_pos_side_error(e):
-                tp_params["posSide"] = pos_side
-            if side == "long":
-                tp_order = exchange.create_order(symbol, "market", "sell", size, params=tp_params)
-            else:
-                tp_order = exchange.create_order(symbol, "market", "buy", size, params=tp_params)
-            result["tp_order_id"] = tp_order.get("id", "")
-        except Exception as e2:
-            logger.error(f"TP order fallback also failed: {e2}")
-
-    # Stop Loss
-    try:
-        if side == "long":
-            sl_side = "sell"
-        else:
-            sl_side = "buy"
-        sl_order = exchange.create_order(
-            symbol, "market", sl_side, size,
-            params={
-                "tdMode": "isolated",
-                "posSide": pos_side,
-                "ordType": "conditional",
-                "slTriggerPx": str(sl_price),
-                "slOrdPx": "-1",
-                "triggerPxType": "last",
-            }
-        )
-        result["sl_order_id"] = sl_order.get("id", "")
-    except Exception as e:
-        logger.error(f"SL order failed for {symbol}: {e}")
-        if _is_pos_side_error(e):
-            try:
-                sl_params = {
-                    "tdMode": "isolated",
-                    "ordType": "conditional",
-                    "slTriggerPx": str(sl_price),
-                    "slOrdPx": "-1",
-                    "triggerPxType": "last",
-                }
-                if side == "long":
-                    sl_order = exchange.create_order(symbol, "market", "sell", size, params=sl_params)
-                else:
-                    sl_order = exchange.create_order(symbol, "market", "buy", size, params=sl_params)
-                result["sl_order_id"] = sl_order.get("id", "")
-            except Exception as e2:
-                logger.error(f"SL order fallback also failed: {e2}")
-
+            result[f"{leg}_order_id"] = submit_protection(
+                exchange, symbol, side, size, **{f"{leg}_price": str(price)}
+            )
+        except Exception as e:
+            logger.error(f"{leg.upper()} order failed for {symbol}: {redact_sensitive(e)}")
     return result
 
 

@@ -1681,7 +1681,7 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
                 logger.info(f"Closing opposite position: {symbol} {p_side} {p_contracts}")
                 close_cid = make_client_order_id("jxC", strategy.id, symbol, p_side)
                 close_order = close_position(symbol, p_side, p_contracts, client_order_id=close_cid)
-                cancel_position_tpsl(symbol, p_side)
+                cleanup_error = _cancel_tpsl_after_close(cancel_position_tpsl, symbol, p_side)
                 close_order_dict = _as_dict(close_order)
                 trade = Trade(
                     strategy_id=strategy.id,
@@ -1697,6 +1697,10 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
                     fee=_fee_cost(close_order_dict),
                 )
                 db.add(trade)
+                if cleanup_error:
+                    db.commit()
+                    log.error_message = f"{cleanup_error}，已中止反向开仓"
+                    return
 
     # 5. Calculate remaining contract capacity (prefer strict contracts.py when OKX metadata is available)
     position_usdt = _to_float(getattr(strategy, 'position_usdt', None) or 0)
@@ -1826,6 +1830,20 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
         logger.warning(f"Telegram notification error: {_tg_err}")
 
 
+def _cancel_tpsl_after_close(cancel_fn, *args) -> str:
+    """Run a post-close TP/SL cleanup, returning an error message instead of raising.
+
+    The close has already been sent, so a cleanup failure must not stop it from being recorded.
+    """
+    try:
+        cancel_fn(*args)
+        return ""
+    except Exception as exc:
+        message = f"已提交平仓，但清理保护单失败，请人工核对: {redact_sensitive(exc)}"
+        logger.warning(message)
+        return message
+
+
 def _execute_close(db, strategy: Strategy, symbol: str, side: str,
                     all_positions: list, log: StrategyLog):
     """Execute a close position order."""
@@ -1870,11 +1888,13 @@ def _execute_close(db, strategy: Strategy, symbol: str, side: str,
     if venue == "okx":
         order = close_position(symbol, side, amount, client_order_id=close_cid)
         # 平仓后同步清理该仓位残留的止盈止损条件单
-        cancel_position_tpsl(symbol, side)
+        cleanup_error = _cancel_tpsl_after_close(cancel_position_tpsl, symbol, side)
     else:
         from app.venues import cancel_position_tpsl_venue, close_position_venue
         order = close_position_venue(venue, symbol, side, amount, client_order_id=close_cid)
-        cancel_position_tpsl_venue(venue, symbol, side)
+        cleanup_error = _cancel_tpsl_after_close(cancel_position_tpsl_venue, venue, symbol, side)
+    if cleanup_error:
+        log.error_message = cleanup_error
     order_dict = _as_dict(order)
     log.order_placed = True
     log.order_id = order_dict.get("id", "")
