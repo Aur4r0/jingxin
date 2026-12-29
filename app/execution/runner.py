@@ -434,7 +434,8 @@ def execute_open_with_adapter(
                     )
 
                 sync_ok, sync_kind, sync_msg = sync_symbol_fills_before_close(
-                    db, context=context, adapter=adapter, symbol=norm_sym, side=opposite_side
+                    db, context=context, adapter=adapter, symbol=norm_sym, side=opposite_side,
+                    fresh_positions=fresh_opp_positions,
                 )
                 if not sync_ok and sync_kind == "sync_pending":
                     log.risk_result = "FILL_SYNC_PENDING"
@@ -895,7 +896,8 @@ def execute_close_with_adapter(
             )
 
         sync_ok, sync_kind, sync_msg = sync_symbol_fills_before_close(
-            db, context=context, adapter=adapter, symbol=norm_sym, side=norm_side
+            db, context=context, adapter=adapter, symbol=norm_sym, side=norm_side,
+            fresh_positions=fresh_positions,
         )
         if not sync_ok and sync_kind == "sync_pending":
             log.risk_result = "FILL_SYNC_PENDING"

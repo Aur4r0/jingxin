@@ -498,6 +498,18 @@ class ProtectionOrder(Base):
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
+class VerifiedFlatHistory(Base):
+    """只在实际回查成交并核对空仓后生成，旧库不得推导填充。"""
+    __tablename__ = "verified_flat_history"
+    exchange = Column(String(20), primary_key=True)
+    environment = Column(String(10), primary_key=True)
+    account_id = Column(String(80), primary_key=True)
+    symbol = Column(String(50), primary_key=True)
+    side = Column(String(10), primary_key=True)
+    cutoff = Column(DateTime, nullable=False)
+    digest = Column(String(64), nullable=False)
+
+
 class CloseFillCheckpoint(Base):
     """OKX 合约成交连续覆盖区间及尚未完成的向前翻页进度。"""
     __tablename__ = "close_fill_checkpoints"

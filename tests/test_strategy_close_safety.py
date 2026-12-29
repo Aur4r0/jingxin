@@ -1425,6 +1425,9 @@ class StrategyCloseSafetyTests(unittest.TestCase):
         symbol = "BTC-USDT-SWAP"
         ctx = self._ctx(self.s1_id)
         now = utc_now_naive().replace(microsecond=0)
+        from app.models import VerifiedFlatHistory
+        VerifiedFlatHistory.__table__.drop(self.engine)
+        run_sqlite_migrations(self.db_path)
         old = now - timedelta(days=92)
         closed = now - timedelta(days=91)
         new = now - timedelta(minutes=10)
@@ -1467,7 +1470,8 @@ class StrategyCloseSafetyTests(unittest.TestCase):
             rows[:] = [fill(3, "ex-new", new, "buy")]
             pos = dict(symbol=symbol, side="long", contracts=2)
             if proof != "no_start":
-                pos["info"] = dict(instId=symbol, posSide="long", pos="2", cTime=rows[0]["ts"])
+                stamp = str(int(rows[0]["ts"]) - 1000) if proof == "wrong_start" else rows[0]["ts"]
+                pos["info"] = dict(instId=symbol, posSide="long", pos="2", cTime=stamp)
             adapter = OfflineOKX(ctx, self._creds(), positions=[pos])
             result = close(db, adapter)
             if proof == "verified":
@@ -1485,6 +1489,9 @@ class StrategyCloseSafetyTests(unittest.TestCase):
 
     def test_aged_okx_changed_history_invalidates_proof(self):
         self._aged_okx_exit("changed")
+
+    def test_aged_okx_wrong_new_start_fails_closed(self):
+        self._aged_okx_exit("wrong_start")
 
     def test_aged_okx_missing_new_start_fails_closed(self):
         self._aged_okx_exit("no_start")
