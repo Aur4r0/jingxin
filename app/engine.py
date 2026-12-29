@@ -1038,7 +1038,7 @@ def _merge_held_position_symbols(
     return merged
 
 
-def _resolve_strategy_rule_thresholds(strategy: Strategy) -> dict[str, float] | None:
+def _resolve_strategy_rule_thresholds(strategy: Strategy) -> dict | None:
     """Load optional pure-rules threshold config from the strategy's linked strategy doc (zero DDL)."""
     doc_slug = str(getattr(strategy, "doc_slug", "") or "").strip()
     if not doc_slug:
@@ -1057,6 +1057,37 @@ def _resolve_strategy_rule_thresholds(strategy: Strategy) -> dict[str, float] | 
         return None
 
 
+def _resolve_trend_direction(indicators: dict, price: float) -> str:
+    """Resolve EMA trend direction from indicators: 'up', 'down', or 'neutral'.
+
+    Definition:
+    - 'up'   (strong uptrend)  : price > trend_ema and EMA slope > 0
+    - 'down' (strong downtrend): price < trend_ema and EMA slope < 0
+    - 'neutral'                : transitional/ranging or EMA unavailable
+    """
+    ema = _to_float(indicators.get("trend_ema"), 0.0)
+    if ema > 0 and price > 0:
+        slope: float | None = None
+        if indicators.get("trend_ema_prev") is not None:
+            prev = _to_float(indicators.get("trend_ema_prev"), 0.0)
+            if prev > 0:
+                slope = ema - prev
+        if (slope is None or slope == 0.0) and indicators.get("trend_ema_slope") is not None:
+            slope = _to_float(indicators.get("trend_ema_slope"), 0.0)
+        if (slope is None or slope == 0.0) and indicators.get("trend_ema_slope_pct") is not None:
+            slope = _to_float(indicators.get("trend_ema_slope_pct"), 0.0)
+        if slope is not None:
+            if price > ema and slope > 0:
+                return "up"
+            if price < ema and slope < 0:
+                return "down"
+            return "neutral"
+    raw_dir = str(indicators.get("trend_direction") or "").strip().lower()
+    if raw_dir in ("up", "down", "neutral"):
+        return raw_dir
+    return "neutral"
+
+
 def _rules_engine(
     symbol: str,
     indicators: dict,
@@ -1073,14 +1104,28 @@ def _rules_engine(
         * bb_pos >= bb_high  → overbought zone → look to SHORT (or close long)
         * neutral zone       → hold
     - RSI confirmation: RSI <= rsi_low for long entries, RSI >= rsi_high for short entries.
-    - TP/SL derived from Bollinger Bands:
-        Long : TP = bb_middle, SL = bb_lower - (bb_middle - bb_lower) * 0.3
-        Short: TP = bb_middle, SL = bb_upper + (bb_upper - bb_middle) * 0.3
+    - Optional entry filters (NEVER block closing signals for existing positions):
+        * min_bb_width_pct (default 0.0): require bb_width_pct >= min_bb_width_pct to open.
+        * trend_filter (default False) + trend_ema_period (default 50):
+            - strong downtrend (price < EMA and EMA sloping down) blocks counter-trend long.
+            - strong uptrend (price > EMA and EMA sloping up) blocks counter-trend short.
+            - ranging / transitional allows both directions.
+    - TP/SL derived from Bollinger Bands (band_width = bb_upper - bb_lower,
+      multiplier = sl_band_multiplier, default 0.30):
+        Long : TP = bb_middle, SL = bb_lower - (bb_upper - bb_lower) * sl_band_multiplier
+        Short: TP = bb_middle, SL = bb_upper + (bb_upper - bb_lower) * sl_band_multiplier
     - If already holding a position:
         * Long and bb_pos >= close_bb_pos_long → close_long
         * Short and bb_pos <= close_bb_pos_short → close_short
     """
-    from app.strategy_docs import DEFAULT_RULE_THRESHOLDS, normalize_rule_thresholds
+    from app.strategy_docs import (
+        DEFAULT_MIN_BB_WIDTH_PCT,
+        DEFAULT_RULE_THRESHOLDS,
+        DEFAULT_SL_BAND_MULTIPLIER,
+        DEFAULT_TREND_EMA_PERIOD,
+        DEFAULT_TREND_FILTER,
+        normalize_rule_thresholds,
+    )
 
     cfg = normalize_rule_thresholds(rules) if rules is not None else DEFAULT_RULE_THRESHOLDS
     bb_high = cfg["bb_high"]
@@ -1089,6 +1134,10 @@ def _rules_engine(
     rsi_low = cfg["rsi_low"]
     close_bb_pos_long = cfg["close_bb_pos_long"]
     close_bb_pos_short = cfg["close_bb_pos_short"]
+    min_bb_width_pct = float(cfg.get("min_bb_width_pct", DEFAULT_MIN_BB_WIDTH_PCT))
+    trend_filter = bool(cfg.get("trend_filter", DEFAULT_TREND_FILTER))
+    trend_ema_period = int(cfg.get("trend_ema_period", DEFAULT_TREND_EMA_PERIOD))
+    sl_band_multiplier = float(cfg.get("sl_band_multiplier", DEFAULT_SL_BAND_MULTIPLIER))
 
     bb_pos    = _to_float(indicators.get("bb_position"), 50.0)
     rsi       = _to_float(indicators.get("rsi"), 50.0)
@@ -1105,7 +1154,7 @@ def _rules_engine(
             cur_side = _normalize_side(p.get("side", ""))
             break
 
-    # Close signals take priority
+    # Close signals take priority (NEVER blocked by min_bb_width_pct or trend_filter)
     if cur_side == "long" and bb_pos >= close_bb_pos_long:
         return {"action": "close_long", "confidence": 70,
                 "reasoning": f"布林带位置 {bb_pos:.1f} 回到中轨上方，多单止盈平仓",
@@ -1128,19 +1177,61 @@ def _rules_engine(
                 "tp_price": None, "sl_price": None}
 
     band_width = bb_upper - bb_lower
+    derived_width_pct = (band_width / bb_middle * 100.0) if bb_middle > 0 and band_width > 0 else 0.0
+    if indicators.get("bb_width_pct") is not None:
+        bb_width_pct = _to_float(indicators.get("bb_width_pct"), derived_width_pct)
+    else:
+        bb_width_pct = derived_width_pct
+
+    # Minimum Bollinger Band width filter (entry only; closes already handled above)
+    if min_bb_width_pct > 0.0 and bb_width_pct < min_bb_width_pct:
+        return {
+            "action": "hold",
+            "confidence": 55,
+            "reasoning": (
+                f"布林带宽度 {bb_width_pct:.4f}% 低于最小开仓阈值 {min_bb_width_pct:g}%，"
+                "波动过窄不足以覆盖摩擦成本，禁止开新仓"
+            ),
+            "tp_price": None,
+            "sl_price": None,
+        }
 
     # Short entry: overbought zone (preserve full precision; tick-size quantization happens at execution)
     if bb_pos >= bb_high and rsi >= rsi_high:
+        if trend_filter and _resolve_trend_direction(indicators, price) == "up":
+            ema_val = _to_float(indicators.get("trend_ema"), 0.0)
+            return {
+                "action": "hold",
+                "confidence": 55,
+                "reasoning": (
+                    f"趋势过滤拦截逆势做空：当前处于 EMA({trend_ema_period}) 强上行趋势"
+                    f"（price={price:g}, ema={ema_val:g}），禁止开空"
+                ),
+                "tp_price": None,
+                "sl_price": None,
+            }
         tp = bb_middle
-        sl = bb_upper + band_width * 0.3
+        sl = bb_upper + band_width * sl_band_multiplier
         return {"action": "short", "confidence": 75,
                 "reasoning": f"布林带位置 {bb_pos:.1f} ≥ {bb_high:g}，RSI={rsi:.1f} 超买，网格做空，TP={tp} SL={sl}",
                 "tp_price": tp, "sl_price": sl}
 
     # Long entry: oversold zone
     if bb_pos <= bb_low and rsi <= rsi_low:
+        if trend_filter and _resolve_trend_direction(indicators, price) == "down":
+            ema_val = _to_float(indicators.get("trend_ema"), 0.0)
+            return {
+                "action": "hold",
+                "confidence": 55,
+                "reasoning": (
+                    f"趋势过滤拦截逆势做多：当前处于 EMA({trend_ema_period}) 强下行趋势"
+                    f"（price={price:g}, ema={ema_val:g}），禁止开多"
+                ),
+                "tp_price": None,
+                "sl_price": None,
+            }
         tp = bb_middle
-        sl = bb_lower - band_width * 0.3
+        sl = bb_lower - band_width * sl_band_multiplier
         return {"action": "long", "confidence": 75,
                 "reasoning": f"布林带位置 {bb_pos:.1f} ≤ {bb_low:g}，RSI={rsi:.1f} 超卖，网格做多，TP={tp} SL={sl}",
                 "tp_price": tp, "sl_price": sl}
@@ -1164,16 +1255,29 @@ def _run_strategy_for_symbol(
     """Run strategy logic for a single symbol and return explicit SymbolExecutionResult."""
     venue = context.exchange if context is not None else (getattr(strategy, "exchange", None) or "okx").strip().lower()
     timeframe = getattr(strategy, "timeframe", None) or "15m"
+    use_ai = getattr(strategy, "use_ai", True)
+    if use_ai is None:
+        use_ai = True
+
+    from app.strategy_docs import DEFAULT_TREND_EMA_PERIOD
+    rule_thresholds = _resolve_strategy_rule_thresholds(strategy) if not use_ai else None
+    trend_ema_period = (
+        int(rule_thresholds.get("trend_ema_period", DEFAULT_TREND_EMA_PERIOD))
+        if isinstance(rule_thresholds, dict)
+        else DEFAULT_TREND_EMA_PERIOD
+    )
+    ohlcv_limit = max(200, trend_ema_period + 50)
+
     try:
         if adapter is not None:
-            raw_candles = adapter.fetch_ohlcv(symbol, timeframe=timeframe, limit=200)
+            raw_candles = adapter.fetch_ohlcv(symbol, timeframe=timeframe, limit=ohlcv_limit)
             ticker = adapter.fetch_ticker(symbol)
         elif venue == "okx":
-            raw_candles = fetch_ohlcv(symbol, timeframe, 200)
+            raw_candles = fetch_ohlcv(symbol, timeframe, ohlcv_limit)
             ticker = fetch_ticker(symbol)
         else:
             from app.venues import fetch_public_ohlcv_venue
-            raw_candles = fetch_public_ohlcv_venue(venue, symbol, timeframe=timeframe, limit=200)
+            raw_candles = fetch_public_ohlcv_venue(venue, symbol, timeframe=timeframe, limit=ohlcv_limit)
             ticker = {"last": raw_candles[-1][4]} if raw_candles else {}
     except Exception as exc:
         err_msg = f"行情获取失败: {redact_sensitive(exc)}"
@@ -1192,7 +1296,10 @@ def _run_strategy_for_symbol(
 
     candles = raw_candles[:-1] if len(raw_candles) > 20 else raw_candles
     signal_candle_ts = int(candles[-1][0]) if candles else None
-    indicators = calc_indicators(candles)
+    if trend_ema_period != DEFAULT_TREND_EMA_PERIOD:
+        indicators = calc_indicators(candles, trend_ema_period=trend_ema_period)
+    else:
+        indicators = calc_indicators(candles)
     klines_str = format_klines(candles)
     current_price = indicators.get("current_price", (ticker or {}).get("last", 0))
 
@@ -1285,12 +1392,7 @@ def _run_strategy_for_symbol(
     prompt = _with_tpsl_instruction(prompt)
 
     # 4. Call AI or use rules engine
-    use_ai = getattr(strategy, "use_ai", True)
-    if use_ai is None:
-        use_ai = True
-
     if not use_ai:
-        rule_thresholds = _resolve_strategy_rule_thresholds(strategy)
         ai_result = _rules_engine(symbol, indicators, all_positions, rules=rule_thresholds)
         prompt = ""  # 纯规则模式不发送 Prompt
     else:

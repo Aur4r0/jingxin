@@ -44,10 +44,11 @@ def _price_fmt(val) -> str:
     return f"{v:.{decimals}f}"
 
 
-def calc_indicators(candles: list) -> dict:
+def calc_indicators(candles: list, *, trend_ema_period: int = 50) -> dict:
     """
     Calculate technical indicators from OHLCV candles.
     candles: list of [timestamp, open, high, low, close, volume]
+    trend_ema_period: EMA span for trend direction filter (default 50).
     Returns dict with indicator values.
     """
     if not candles or len(candles) < 5:
@@ -206,6 +207,27 @@ def calc_indicators(candles: list) -> dict:
         result["trend_20"] = "下跌"
     else:
         result["trend_20"] = "震荡"
+
+    # Trend EMA for directional filter (default EMA-50, customizable via trend_ema_period)
+    ema_period = max(2, int(trend_ema_period))
+    trend_ema_series = df["close"].ewm(span=ema_period, adjust=False).mean()
+    ema_curr_raw = _safe_float(trend_ema_series.iloc[-1], current_price)
+    ema_prev_raw = _safe_float(trend_ema_series.iloc[-2], ema_curr_raw)
+    ema_slope_raw = ema_curr_raw - ema_prev_raw
+    ema_slope_pct = (ema_slope_raw / ema_prev_raw * 100.0) if ema_prev_raw > 0 else 0.0
+
+    result["trend_ema"] = round(ema_curr_raw, 8)
+    result["trend_ema_prev"] = round(ema_prev_raw, 8)
+    result["trend_ema_period"] = ema_period
+    result["trend_ema_slope"] = round(ema_slope_raw, 8)
+    result["trend_ema_slope_pct"] = round(_safe_float(ema_slope_pct, 0.0), 6)
+    result["trend_ema_ready"] = bool(len(df) >= ema_period)
+    if current_price > ema_curr_raw and ema_curr_raw > ema_prev_raw:
+        result["trend_direction"] = "up"
+    elif current_price < ema_curr_raw and ema_curr_raw < ema_prev_raw:
+        result["trend_direction"] = "down"
+    else:
+        result["trend_direction"] = "neutral"
 
     return result
 
