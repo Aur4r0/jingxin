@@ -10,7 +10,7 @@
     <form id="strategyForm" onsubmit="return saveStrategy(event)">
 <section class="strategy-section"><h2>基本信息</h2>      <!-- 基本信息 -->
       <div class="row g-3 mb-3">
-        <div class="col-md-6">
+        <div class="col-md-5">
           <label class="form-label" for="field-name">策略名称 *</label>
           <input id="field-name" name="name" class="form-control" required value="{{ strategy.name if not is_new else '' }}">
         </div>
@@ -23,8 +23,24 @@
             <option value="bybit" {{ 'selected' if ex == 'bybit' else '' }}>Bybit</option>
           </select>
         </div>
-
-<div class="col-md-3"><label class="form-label">状态</label><p class="form-text mt-2">{{ '已启用' if not is_new and strategy.enabled else '已暂停' }}</p><input name="enabled" type="hidden" value="{{ 'true' if not is_new and strategy.enabled else '' }}"></div></div>
+        <div class="col-md-2">
+          <label class="form-label" for="field-execution_environment">执行环境</label>
+          {% set exec_env = ((strategy.execution_environment if not is_new and strategy.execution_environment else 'demo')|lower) %}
+          <select id="field-execution_environment" name="execution_environment" class="form-select" onchange="syncExecutionEnvUI()">
+            <option value="demo" {{ 'selected' if exec_env != 'live' else '' }}>模拟盘 (DEMO)</option>
+            <option value="live" {{ 'selected' if exec_env == 'live' else '' }}>实盘 · 真实资金</option>
+          </select>
+        </div>
+        <div class="col-md-2"><label class="form-label">状态</label><p class="form-text mt-2">{{ '已启用' if not is_new and strategy.enabled else '已暂停' }}</p><input name="enabled" type="hidden" value="{{ 'true' if not is_new and strategy.enabled else '' }}"></div>
+      </div>
+      <div class="mb-3" id="liveAuthSection">
+        <div class="form-check">
+          <input type="checkbox" class="form-check-input" id="field-live_enabled" name="live_enabled" {{ 'checked' if not is_new and strategy.live_enabled and exec_env == 'live' else '' }} {{ 'disabled' if exec_env != 'live' else '' }}>
+          <label class="form-check-label" for="field-live_enabled">实盘下单授权（允许该策略在实盘环境提交订单）</label>
+        </div>
+        <div id="liveAuthHint" class="form-text">{{ '模拟盘策略无需实盘授权。' if exec_env != 'live' else '仅在勾选此授权并已配置实盘凭据后，实盘策略才允许启用运行。' }}</div>
+        <p id="liveEnvWarning" class="jx-alert mt-2 mb-0" role="alert" style="{{ '' if exec_env == 'live' else 'display:none' }}">高风险提示：当前策略已绑定实盘环境（涉及真实资金）。后端要求同时开启「实盘下单授权」并完成对应交易所实盘凭据配置后，才允许启用执行。</p>
+      </div>
 <p class="form-text">创建后默认暂停，请到策略列表单独启用。编辑已有策略不会改变启停状态。</p>
 </section><section class="strategy-section"><h2>交易设置</h2>      <!-- 交易对 -->
       <h6 class="border-bottom pb-2 mb-3"><i class="bi bi-currency-exchange"></i> 交易对</h6>
@@ -58,8 +74,8 @@
           <div class="form-text">订单价值，不等于实际占用保证金。预估保证金 = 名义金额 ÷ 杠杆；实际以交易所为准。</div>
         </div>
         <div class="col-md-4">
-          <label class="form-label" for="field-leverage">杠杆倍数</label>
-          <input id="field-leverage" name="leverage" type="number" class="form-control" min="1" max="125"
+          <label class="form-label" for="field-leverage">杠杆倍数 (1–20x)</label>
+          <input id="field-leverage" name="leverage" type="number" class="form-control" min="1" max="20"
                  value="{{ strategy.leverage if not is_new else 3 }}">
         </div>
         <div class="col-md-4">
@@ -298,11 +314,13 @@ function addSymbol() {
   document.getElementById('symbolTags').appendChild(span);
   document.getElementById('symbolEmpty').style.display = 'none';
   input.value = '';
+  updateStrategyDirty();
 }
 
 function removeSymbol(btn) {
   btn.parentElement.remove();
   if (getSymbols().length === 0) document.getElementById('symbolEmpty').style.display = '';
+  updateStrategyDirty();
 }
 
 // ─── 涨幅榜扫描配置 ───
@@ -311,14 +329,53 @@ function toggleScanConfig() {
   panel.style.display = document.getElementById('scanEnabled').checked ? '' : 'none';
 }
 
-// ─── 初始化 AI 模式显示 ───
-document.addEventListener('DOMContentLoaded', function() {
-  if (!document.getElementById('useAiSwitch').checked) {
-    document.getElementById('aiConfigSection').style.display = 'none';
-    document.getElementById('promptSection').style.display = 'none';
-    document.getElementById('promptTemplate').removeAttribute('required');
+function syncExecutionEnvUI() {
+  const envEl = document.getElementById('field-execution_environment');
+  const liveChk = document.getElementById('field-live_enabled');
+  const hintEl = document.getElementById('liveAuthHint');
+  const warnEl = document.getElementById('liveEnvWarning');
+  if (!envEl || !liveChk) return;
+  const isLive = envEl.value === 'live';
+  if (!isLive) {
+    liveChk.checked = false;
+    liveChk.disabled = true;
+    if (hintEl) hintEl.textContent = '模拟盘策略无需实盘授权。';
+    if (warnEl) warnEl.style.display = 'none';
+  } else {
+    liveChk.disabled = false;
+    if (hintEl) hintEl.textContent = '仅在勾选此授权并已配置实盘凭据后，实盘策略才允许启用运行。';
+    if (warnEl) warnEl.style.display = '';
   }
-});
+}
+
+// ─── 初始化策略编辑页 UI（幂等，兼容首次加载与顶栏软刷新） ───
+let _symbolObserver = null;
+let _excludeObserver = null;
+
+function initStrategyEditorUI() {
+  const form = getStrategyForm();
+  if (!form) return;
+  syncExecutionEnvUI();
+  toggleAiMode();
+  if (_symbolObserver) { _symbolObserver.disconnect(); _symbolObserver = null; }
+  if (_excludeObserver) { _excludeObserver.disconnect(); _excludeObserver = null; }
+  const symbolTagsEl = document.getElementById('symbolTags');
+  const excludeTagsEl = document.getElementById('excludeTags');
+  if (symbolTagsEl) {
+    _symbolObserver = new MutationObserver(updateStrategyDirty);
+    _symbolObserver.observe(symbolTagsEl, { childList: true });
+  }
+  if (excludeTagsEl) {
+    _excludeObserver = new MutationObserver(updateStrategyDirty);
+    _excludeObserver.observe(excludeTagsEl, { childList: true });
+  }
+  form.querySelectorAll('details').forEach(details => {
+    details.addEventListener('invalid', () => { details.open = true; }, true);
+  });
+  window.originalStrategy = strategyFingerprint();
+  updateStrategyDirty();
+}
+window.initStrategyEditorUI = initStrategyEditorUI;
 
 function getExcludeSymbols() {
   const tags = document.querySelectorAll('#excludeTags .badge');
@@ -336,10 +393,12 @@ function addExclude() {
   span.innerHTML = `${escapeHtml(val)} <button type="button" class="btn-close ms-1" style="font-size:0.55rem" onclick="removeExclude(this)"></button>`;
   document.getElementById('excludeTags').appendChild(span);
   input.value = '';
+  updateStrategyDirty();
 }
 
 function removeExclude(btn) {
   btn.parentElement.remove();
+  updateStrategyDirty();
 }
 
 async function testScan(btn) {
@@ -411,10 +470,14 @@ async function saveStrategy(e) {
   const fd = new FormData(form);
   const btn = document.getElementById('saveBtn');
 
+  const execEnv = (fd.get('execution_environment') || 'demo').toLowerCase();
+  const liveEnabled = execEnv === 'live' && !!document.getElementById('field-live_enabled').checked;
   const payload = {
     name: fd.get('name'),
     enabled: !!fd.get('enabled'),
     exchange: fd.get('exchange') || 'okx',
+    execution_environment: execEnv,
+    live_enabled: liveEnabled,
     ai_provider: fd.get('ai_provider'),
     ai_api_key: fd.get('ai_api_key'),
     ai_base_url: fd.get('ai_base_url'),
@@ -440,7 +503,20 @@ async function saveStrategy(e) {
   };
   if (!payload.ai_api_key) delete payload.ai_api_key;
 
-  if (payload.enabled && !await confirmAction({title:'保存启用中的策略', detail:'该策略当前已启用，修改保存后会用于后续执行，可能提交订单；已经开始的执行任务不会因此取消。',confirmText:'确认保存'})) return false;
+  if (payload.execution_environment === 'live' && (payload.enabled || payload.live_enabled)) {
+    if (!await confirmAction({
+      title: '确认保存实盘策略配置',
+      detail: `策略「${payload.name}」绑定至 ${(payload.exchange || 'okx').toUpperCase()} 实盘环境${payload.live_enabled ? '并已开启实盘下单授权' : ''}${payload.enabled ? '（当前处于启用状态）' : ''}。请核对杠杆、仓位与止损参数，实盘下单将涉及真实资金。`,
+      confirmText: '确认保存实盘配置',
+      danger: true,
+      scope: { exchange: payload.exchange || 'okx', environment: 'live' },
+    })) return false;
+  } else if (payload.enabled && !await confirmAction({
+    title: '保存启用中的策略',
+    detail: '该策略当前已启用，修改保存后会用于后续执行，可能提交订单；已经开始的执行任务不会因此取消。',
+    confirmText: '确认保存',
+    scope: { exchange: payload.exchange || 'okx', environment: payload.execution_environment },
+  })) return false;
   document.getElementById('strategySaveError').textContent = '';
   setLoading(btn, true);
   try {
@@ -507,14 +583,49 @@ async function applyTemplate(id) {
 }
 
 let strategySaved = false;
-const strategyForm = document.getElementById('strategyForm');
-function strategyFingerprint(){return JSON.stringify({fields:Array.from(new FormData(strategyForm)),symbols:getSymbols(),exclude:getExcludeSymbols(),useAi:document.getElementById('useAiSwitch').checked});}
-const originalStrategy = strategyFingerprint();
-function updateStrategyDirty(){document.getElementById('strategyDirtyHint').textContent = strategyFingerprint() !== originalStrategy ? '有未保存的修改' : '';}
-strategyForm.addEventListener('input',updateStrategyDirty);strategyForm.addEventListener('change',updateStrategyDirty);
-new MutationObserver(updateStrategyDirty).observe(document.getElementById('symbolTags'),{childList:true});
-new MutationObserver(updateStrategyDirty).observe(document.getElementById('excludeTags'),{childList:true});
-window.addEventListener('beforeunload',event=>{if(!strategySaved && strategyFingerprint()!==originalStrategy){event.preventDefault();event.returnValue='';}});
-document.querySelectorAll('details').forEach(details=>{details.addEventListener('invalid',()=>{details.open=true;},true);});
+function getStrategyForm() { return document.getElementById('strategyForm'); }
+function strategyFingerprint() {
+  const form = getStrategyForm();
+  if (!form) return '';
+  const useAiEl = document.getElementById('useAiSwitch');
+  const execEnvEl = document.getElementById('field-execution_environment');
+  const liveChkEl = document.getElementById('field-live_enabled');
+  return JSON.stringify({
+    fields: Array.from(new FormData(form)),
+    symbols: getSymbols(),
+    exclude: getExcludeSymbols(),
+    useAi: !!(useAiEl && useAiEl.checked),
+    executionEnvironment: execEnvEl ? execEnvEl.value : 'demo',
+    liveEnabled: !!(liveChkEl && liveChkEl.checked),
+  });
+}
+window.strategyFingerprint = strategyFingerprint;
+window.originalStrategy = '';
+function updateStrategyDirty() {
+  const form = getStrategyForm();
+  if (!form) return;
+  const dirty = strategyFingerprint() !== window.originalStrategy;
+  form.dataset.dirty = dirty ? 'true' : 'false';
+  const hint = document.getElementById('strategyDirtyHint');
+  if (hint) hint.textContent = dirty ? '有未保存的修改' : '';
+}
+document.addEventListener('input', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
+});
+document.addEventListener('change', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
+});
+window.addEventListener('beforeunload', event => {
+  if (!strategySaved && window.originalStrategy && strategyFingerprint() !== window.originalStrategy) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+window.addEventListener('jx:content-refreshed', initStrategyEditorUI);
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initStrategyEditorUI);
+} else {
+  initStrategyEditorUI();
+}
 </script>
 {% endblock %}

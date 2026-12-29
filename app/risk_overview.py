@@ -7,6 +7,8 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import or_
+
 from app.accounting.pnl_service import LedgerSyncStatus, compute_today_pnl_for_risk
 from app.exceptions import ConfigurationError, mask_account_id
 from app.execution.context import (
@@ -274,7 +276,12 @@ def build_risk_overview(
     )
 
     # Recent risk alerts (scoped in single-scope mode; expose global count separately)
-    alerts_q = db.query(StrategyLog).filter(StrategyLog.error_message != "")
+    # Exclude normal pagination continuation (FILL_SYNC_PENDING / PENDING) from risk alerts
+    alerts_q = db.query(StrategyLog).filter(
+        StrategyLog.error_message != "",
+        or_(StrategyLog.execution_status.is_(None), StrategyLog.execution_status != "PENDING"),
+        or_(StrategyLog.risk_result.is_(None), StrategyLog.risk_result != "FILL_SYNC_PENDING"),
+    )
     global_recent_alerts_count = alerts_q.count()
     if not aggregate:
         alerts_q = alerts_q.filter(
@@ -284,18 +291,34 @@ def build_risk_overview(
         )
     recent_alerts = alerts_q.order_by(StrategyLog.created_at.desc()).limit(15).all()
     strat_names = {s.id: s.name for s in strategies}
-    alerts_out = [
-        {
+    alerts_out = []
+    for lg in recent_alerts:
+        exec_status = (getattr(lg, "execution_status", "") or "").strip().upper()
+        risk_res = (getattr(lg, "risk_result", "") or "").strip().upper()
+        is_critical = exec_status in ("PROTECTION_FAILED", "UNKNOWN")
+        severity = (
+            "critical"
+            if is_critical
+            else ("warning" if exec_status in ("RISK_REJECTED", "DATA_ERROR", "PARTIAL_SUCCESS") else "error")
+        )
+        severity_label = (
+            "保护单失败 · 需人工补挂"
+            if exec_status == "PROTECTION_FAILED"
+            else ("状态未知 · 需人工核对" if exec_status == "UNKNOWN" else "")
+        )
+        alerts_out.append({
             "id": lg.id,
             "time": to_beijing_str(lg.created_at),
             "strategy_name": strat_names.get(lg.strategy_id, f"策略 #{lg.strategy_id}"),
             "symbol": lg.symbol,
             "action": lg.parsed_action or "—",
-            "execution_status": getattr(lg, "execution_status", "") or "—",
+            "execution_status": exec_status or "—",
+            "risk_result": risk_res,
+            "severity": severity,
+            "severity_label": severity_label,
+            "needs_manual_attention": is_critical,
             "message": lg.error_message,
-        }
-        for lg in recent_alerts
-    ]
+        })
 
     # Last reconciliation event (prefer current scope; fallback to global ALL)
     last_reconcile = None

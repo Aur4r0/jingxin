@@ -78,11 +78,15 @@
 let editorModal, previewModal;
 let templates = [];
 
-document.addEventListener('DOMContentLoaded', () => {
-  editorModal = new bootstrap.Modal(document.getElementById('editorModal'));
-  previewModal = new bootstrap.Modal(document.getElementById('previewModal'));
+function initPromptTemplatesPage() {
+  const edEl = document.getElementById('editorModal');
+  const pvEl = document.getElementById('previewModal');
+  if (edEl) editorModal = new bootstrap.Modal(edEl);
+  if (pvEl) previewModal = new bootstrap.Modal(pvEl);
   loadTemplates();
-});
+}
+document.addEventListener('DOMContentLoaded', initPromptTemplatesPage);
+window.addEventListener('jx:content-refreshed', initPromptTemplatesPage);
 
 async function loadTemplates() {
   try {

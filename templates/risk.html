@@ -93,6 +93,7 @@ let _riskAbortController = null;
 let _preflightSeq = 0;
 let _preflightAbortController = null;
 let _lastRiskScopeKey = '';
+let _lastRiskOverview = null;
 window._jxManualAttention = window._jxManualAttention || null;
 
 function renderManualAttention() {
@@ -189,6 +190,7 @@ async function loadRisk() {
 
   // 切换作用域时中止过期预检并完整清空旧作用域全部指标、横幅与表格
   if (_lastRiskScopeKey && _lastRiskScopeKey !== scopeKey) {
+    _lastRiskOverview = null;
     _preflightSeq++;
     if (_preflightAbortController) { _preflightAbortController.abort(); _preflightAbortController = null; }
     const pfBox = document.getElementById('preflightBox');
@@ -210,6 +212,7 @@ async function loadRisk() {
       { signal: controller.signal }
     );
     if (seq !== _riskLoadSeq) return;
+    _lastRiskOverview = { scopeKey, data: r };
     const banner = document.getElementById('emergencyBanner');
     if (r.emergency_stop_active) {
       banner.style.display = 'flex';
@@ -312,7 +315,7 @@ async function loadRisk() {
       alertsEl.innerHTML = r.recent_alerts.map(a => `
         <div class="jx-compact-row">
           <div>
-            <strong>${escapeHtml(a.strategy_name)} · ${escapeHtml(a.symbol)}</strong>
+            <strong>${escapeHtml(a.strategy_name)} · ${escapeHtml(a.symbol)}${a.needs_manual_attention ? ` <span class="jx-status negative">${escapeHtml(a.severity_label || a.execution_status)}</span>` : ''}</strong>
             <small>${escapeHtml(a.message)}</small>
           </div>
           <div><small>${escapeHtml(a.time)}</small></div>
@@ -354,6 +357,7 @@ async function loadRisk() {
   } catch (e) {
     if (e && e.name === 'AbortError') return;
     if (seq !== _riskLoadSeq) return;
+    _lastRiskOverview = null;
     if (errEl) errEl.textContent = '读取风控数据失败：' + e.message;
     resetRiskViewState(ex, env, 'error');
   } finally {
@@ -368,6 +372,8 @@ async function pauseAllStrategies() {
     title: `紧急暂停 (${ex.toUpperCase()} / ${env === 'live' ? '实盘' : '模拟盘'})`,
     detail: '将持久化激活紧急停止阻断新开仓，并暂停对应策略调度（重启后不会自动恢复）。不会自动平掉已有持仓。',
     confirmText: '确认紧急暂停',
+    danger: true,
+    scope: { exchange: ex, environment: env },
   })) return;
   const btn = document.getElementById('pauseAllBtn');
   setLoading(btn, true);
@@ -390,6 +396,7 @@ async function resumeTrading() {
     title: `解除紧急停止 (${ex.toUpperCase()} / ${envLabel})`,
     detail: `仅解除当前所选作用域（${ex.toUpperCase()} · ${envLabel}）的开仓阻断标记，不影响其他环境或交易所的紧急停止锁；此前被暂停的策略仍保持暂停，需逐一确认后手动开启。`,
     confirmText: '确认解除当前作用域',
+    scope: { exchange: ex, environment: env },
   })) return;
   try {
     const res = await api('POST', '/risk/resume', { exchanges: [ex], environment: env, clear_all: false });
@@ -404,10 +411,26 @@ async function closeAllPositions() {
   const ex = document.getElementById('riskExchange').value;
   const env = document.getElementById('riskEnv').value;
   const envLabel = env === 'live' ? '实盘 (LIVE - 真实资金)' : '模拟盘 (DEMO)';
+  const scopeKey = `${ex}:${env}`;
+  let positionSummary = '当前作用域持仓同步状态未知，将直接向交易所查询并平掉目标作用域全部实时持仓。';
+  if (_lastRiskOverview && _lastRiskOverview.scopeKey === scopeKey && _lastRiskOverview.data) {
+    const d = _lastRiskOverview.data;
+    if (d.positions_source_confirmed === true) {
+      const count = Number(d.open_positions_count || 0);
+      if (count > 0) {
+        const items = (d.concentration || []).slice(0, 5).map(p => `${p.symbol} (${p.side === 'long' ? '多' : '空'} ${p.size})`).join('、');
+        positionSummary = `当前作用域已确认持仓 ${count} 笔${items ? `：${items}${count > 5 ? ' 等' : ''}` : ''}。`;
+      } else {
+        positionSummary = '当前作用域本地已确认 0 笔持仓，但仍会向交易所查询并平掉目标作用域全部实时持仓。';
+      }
+    }
+  }
   if (!await confirmAction({
     title: `高风险操作：一键市价全平 [${ex.toUpperCase()} · ${envLabel}]`,
-    detail: '将激活持久化紧急停止、撤销开仓挂单、提交只减仓平仓单，并在确认仓位归零后清理保护单。未选中的其他环境不会被自动操作。',
+    detail: `${positionSummary} 将激活持久化紧急停止、撤销开仓挂单、提交只减仓平仓单，并在确认仓位归零后清理保护单。未选中的其他环境不会被自动操作。`,
     confirmText: '确认执行一键全平',
+    danger: true,
+    scope: { exchange: ex, environment: env },
   })) return;
   const btn = document.getElementById('closeAllBtn');
   setLoading(btn, true);
