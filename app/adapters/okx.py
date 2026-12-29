@@ -161,9 +161,9 @@ class OKXAdapter(ExchangeAdapter):
             raise classify_ccxt_error(exc, operation="fetch_order") from None
 
     def fetch_close_fill_pages(
-        self, symbol: str, *, begin_ms: int, after: str | None, verified_head: str | None,
+        self, symbol: str, *, begin_ms: int, after: str | None, through_bill: str | None,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """始终在同一历史接口续查。满页须遇到上次已核验的首笔成交才能结束。"""
+        """每批最多十页。重查前段时必须找到本轮续查的接缝。"""
         from app.fill_ledger import parse_fill
         from app.reconciliation import read
 
@@ -187,11 +187,11 @@ class OKXAdapter(ExchangeAdapter):
                     environment=self.context.environment, source="okx_fills_history",
                 ))
                 after = bill
-            if verified_head is not None:
-                if any(str(row["billId"]) == verified_head for row in page):
+            if through_bill is not None:
+                if any(str(row["billId"]) == through_bill for row in page):
                     return rows, None
-                if len(page) < 100 or int(after) < int(verified_head):
-                    raise ExchangeConnectionError("OKX 历史成交缺少上次已核验的边界记录")
+                if len(page) < 100 or int(after) < int(through_bill):
+                    raise ExchangeConnectionError("OKX 历史成交缺少续查边界记录")
             elif len(page) < 100:
                 return rows, None
         return rows, after

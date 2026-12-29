@@ -572,8 +572,8 @@ def _extract_position_ctime(live_positions: list[dict[str, Any]] | None, norm_sy
     return latest_dt
 
 
-def _sync_okx_close_pages(db, adapter, env, acct, symbol, since_ms):
-    """成交和游标原子提交。恢复旧分页后必须再从最新页补齐期间新增的成交。"""
+def _sync_okx_close_pages(db, adapter, env, acct, symbol, since_ms) -> dict[str, Decimal] | None:
+    """断点只记录下载进度，不证明成交完整。只有本次查询覆盖整个区间才可退出。"""
     from app.fill_ledger import store_fills
 
     scope = dict(exchange="okx", environment=env, account_id=acct, symbol=symbol)
@@ -581,43 +581,72 @@ def _sync_okx_close_pages(db, adapter, env, acct, symbol, since_ms):
     if state is None:
         state = CloseFillCheckpoint(**scope, origin_ms=since_ms, begin_ms=since_ms)
         db.add(state)
-    elif since_ms < state.origin_ms:
-        # 迟到的成交证据可能把所需覆盖范围向前扩展。
+
+    # 旧版本的增量起点可能跳过迟到成交。查询范围变化时也不能沿用旧游标。
+    if state.origin_ms != since_ms or state.begin_ms != since_ms:
         state.origin_ms = state.begin_ms = since_ms
         state.pending_ms = state.after = state.verified_head = state.pending_head = None
 
-    for _ in range(2):
-        now_ms = int(utc_now_naive().replace(tzinfo=timezone.utc).timestamp() * 1000)
-        resumed = state.after is not None
-        if not (0 < state.origin_ms <= state.begin_ms <= now_ms
-                and now_ms - state.begin_ms < 89 * 86400000
-                and resumed == (state.pending_ms is not None) == (state.pending_head is not None)
-                and (not resumed or (state.after and state.begin_ms <= state.pending_ms <= now_ms))):
-            raise ValueError("成交历史超出可核验窗口或同步进度异常")
-        rows, cursor = adapter.fetch_close_fill_pages(
-            symbol, begin_ms=state.begin_ms, after=state.after, verified_head=state.verified_head,
-        )
-        if any((r["exchange"], r["environment"], r["account_key"], r["symbol"])
-               != ("okx", env, acct, symbol) for r in rows):
-            raise ValueError("成交账户或合约不匹配")
-        store_fills(db, rows, acct, exchange="okx", environment=env, already_parsed=True)
-        state.after = cursor
-        # 只以首批实际返回的交易所时间为界，不能用本机时间或末页时间推断覆盖。
-        if not resumed:
-            state.pending_head = rows[0]["bill_id"] if rows else None
-            newest_ms = (int(rows[0]["filled_at"].replace(tzinfo=timezone.utc).timestamp() * 1000)
-                         if rows else state.begin_ms)
-            state.pending_ms = max(state.begin_ms, min(now_ms, newest_ms) - 60000)
-        if not cursor:
-            state.begin_ms = state.pending_ms
-            state.verified_head = state.pending_head
-            state.pending_ms = state.pending_head = None
-        db.commit()
-        if cursor:
-            return False, "sync_failed", "OKX 成交分页尚未完成，已保存进度，禁止自动平仓"
-        if not resumed:
-            return True, "", ""
-    return False, "sync_failed", "OKX 成交尚未追至最新页"
+    now_ms = int(utc_now_naive().replace(tzinfo=timezone.utc).timestamp() * 1000)
+    if not (0 < since_ms <= now_ms and now_ms - since_ms < 89 * 86400000):
+        raise ValueError("成交历史超出可核验窗口")
+
+    resume = state.after
+    if resume is not None and (not resume.isdecimal() or not state.pending_head):
+        raise ValueError("成交分页断点异常")
+    rows, cursor = adapter.fetch_close_fill_pages(
+        symbol, begin_ms=since_ms, after=resume, through_bill=None,
+    )
+    if resume and not cursor:
+        # 跨轮下载期间，上一轮已读区间内也可能出现迟到成交。重新从最新页读到
+        # 本轮的接续点，不能在上轮首笔处停止。重叠页只取接续点及更新的部分。
+        prefix = []
+        after = None
+        while True:
+            batch, after = adapter.fetch_close_fill_pages(
+                symbol, begin_ms=since_ms, after=after, through_bill=resume,
+            )
+            if after is None:
+                end = next(i for i, r in enumerate(batch) if r["bill_id"] == resume) + 1
+                overlap = batch[end:]
+                if overlap != rows[:len(overlap)]:
+                    raise ValueError("续查边界两侧的成交发生变化，禁止自动平仓")
+                prefix.extend(batch[:end])
+                break
+            prefix.extend(batch)
+        rows = prefix + rows
+
+    if not rows or any((r["exchange"], r["environment"], r["account_key"], r["symbol"])
+                       != ("okx", env, acct, symbol) for r in rows):
+        raise ValueError("成交查询为空或账户、合约不匹配")
+    if not cursor:
+        seen = {(r["order_id"], r["fill_id"]): r for r in rows}
+        if len(seen) != len(rows):
+            raise ValueError("成交分页含重复记录")
+        start = datetime.fromtimestamp(since_ms / 1000, timezone.utc).replace(tzinfo=None)
+        cached = db.query(ExecutionFill).filter_by(
+            exchange="okx", environment=env, account_key=acct, symbol=symbol,
+        ).filter(ExecutionFill.filled_at >= start)
+        for fill in cached:
+            row = seen.get((fill.order_id, fill.fill_id))
+            if row is None or any(getattr(fill, key) != row[key] for key in (
+                "filled_at", "side", "position_side", "subtype",
+            )):
+                raise ValueError("本轮成交缺失或与历史账本不一致")
+
+    store_fills(db, rows, acct, exchange="okx", environment=env, already_parsed=True)
+    state.after = cursor
+    state.pending_ms = since_ms if cursor else None
+    state.pending_head = (state.pending_head or rows[0]["bill_id"]) if cursor else None
+    state.verified_head = None if cursor else rows[0]["bill_id"]
+    db.commit()
+    if cursor:
+        return None
+    totals = {}
+    for row in rows:
+        oid = row["order_id"]
+        totals[oid] = totals.get(oid, Decimal("0")) + Decimal(row["contracts"])
+    return totals
 
 
 def sync_symbol_fills_before_close(
@@ -659,26 +688,22 @@ def sync_symbol_fills_before_close(
     from app.adapters.okx import OKXAdapter
     if ex == "okx" and isinstance(adapter, OKXAdapter):
         try:
-            result = _sync_okx_close_pages(db, adapter, env, acct, norm_sym, since_ms)
-            if result[0]:
-                intents, _, local, fills = _scope_evidence(db, ex, env, acct, norm_sym, norm_side)
-                for it in intents:
-                    if it.action not in ("open_long", "open_short"):
-                        continue
-                    qty = _confirmed_intent_qty(it, local, fills)
-                    if qty <= 0:
-                        continue
-                    if it.created_at is None or it.created_at < earliest_open_dt:
-                        return False, "sync_failed", "新增成交关联到更早的开仓，须重新核验覆盖范围"
-                    oid = str(it.exchange_order_id or "").strip()
-                    if not oid or fills.get(oid, Decimal("0")) + _EPS < qty:
-                        # 即使返回短页，也不能越过已知缺口；下次须重新拉取完整区间。
-                        checkpoint = db.get(CloseFillCheckpoint, (ex, env, acct, norm_sym))
-                        if checkpoint is not None:
-                            db.delete(checkpoint)
-                            db.commit()
-                        return False, "sync_failed", "OKX 成交未覆盖已确认的开仓数量"
-            return result
+            fresh = _sync_okx_close_pages(db, adapter, env, acct, norm_sym, since_ms)
+            if fresh is None:
+                return False, "sync_failed", "OKX 成交分页尚未完成，已保存进度，禁止自动平仓"
+            intents, _, local, fills = _scope_evidence(db, ex, env, acct, norm_sym, norm_side)
+            for it in intents:
+                if it.action not in ("open_long", "open_short"):
+                    continue
+                qty = _confirmed_intent_qty(it, local, fills)
+                if qty <= 0:
+                    continue
+                if it.created_at is None or it.created_at < earliest_open_dt:
+                    return False, "sync_failed", "新增成交关联到更早的开仓，须重新核验覆盖范围"
+                oid = str(it.exchange_order_id or "").strip()
+                if not oid or fresh.get(oid, Decimal("0")) + _EPS < qty:
+                    return False, "sync_failed", "OKX 本轮成交未覆盖已确认的开仓数量"
+            return True, "", ""
         except Exception as exc:
             db.rollback()
             return False, "sync_failed", f"OKX 平仓成交覆盖无法确认: {redact_sensitive(exc)}"

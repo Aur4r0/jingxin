@@ -1283,6 +1283,7 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                         posSide=pos, fillPx="100", fillSz="2", ts=str(start_ms + minute * 60000))
 
         history = []
+
         def request(path, api, method, params):
             return {"code": "0", "data": [r for r in history if int(r["ts"]) >= int(params["begin"])]}
 
@@ -1328,6 +1329,19 @@ class StrategyCloseSafetyTests(unittest.TestCase):
     def test_okx_coverage_complete_history_allows_exit(self):
         self._okx_coverage_case("complete")
 
+    def test_okx_coverage_legacy_incremental_checkpoint_restarts_at_open(self):
+        from app.models import CloseFillCheckpoint
+
+        with self.Session() as db:
+            now_ms = int(utc_now().timestamp() * 1000)
+            db.add(CloseFillCheckpoint(
+                exchange="okx", environment="demo", account_id=self._ctx(self.s1_id).account_id,
+                symbol="BTC-USDT-SWAP", origin_ms=now_ms - 3600000, begin_ms=now_ms - 30000,
+                verified_head="999", pending_ms=now_ms - 10000, pending_head="1999", after="1500",
+            ))
+            db.commit()
+        self._okx_coverage_case("complete")
+
     def test_okx_legacy_history_resumes_and_refreshes_before_legal_exit(self):
         from app.adapters.okx import OKXAdapter
         from app.models import CloseFillCheckpoint
@@ -1367,7 +1381,7 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                                        posSide="short", ts=str(int(utc_now().timestamp()*1000))))
                 raise OSError("interrupted")
             if len(calls) == 13:
-                return {"code": "0", "data": []}  # 缺少已核验首笔，不能放行
+                return {"code": "0", "data": []}  # 重查前段失败，不能放行
             return {"code": "0", "data": [
                 row for row in history if int(row["billId"]) < int(params.get("after", 9999))
                 and int(row["ts"]) >= int(params["begin"])
@@ -1386,7 +1400,8 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                 self.assertEqual(result.status, expected, result.error_message)
                 state = db.query(CloseFillCheckpoint).one()
                 if expected == ExecutionStatus.DATA_ERROR:
-                    self.assertEqual(state.after, "4" if attempt < 2 else None)
+                    # 请求失败或前段重查缺页时不推进断点。
+                    self.assertEqual(state.after, "4")
                     self.assertEqual(adapter.close_calls, [])
                 else:
                     self.assertIsNone(state.after)
@@ -1394,7 +1409,7 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                     self.assertEqual([c["amount"] for c in adapter.close_calls], [Decimal("2")])
         self.assertEqual(calls[10], calls[11])
         self.assertNotIn("after", calls[12])
-        self.assertGreater(int(calls[12]["begin"]), int(calls[0]["begin"]))
+        self.assertEqual(calls[12]["begin"], calls[0]["begin"])
 
     def test_16_b1_unsynced_external_close_and_manual_reopen_synced_on_demand_blocks_close(self):
         """B1a: External sell 2 + manual buy 2 are NOT in local ExecutionFill yet, only returned by
