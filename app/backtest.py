@@ -175,6 +175,7 @@ def simulate_candles(
     funding_rates: dict[int, float] | None = None,
     signal_fn: Callable[[str, dict, list], dict] | None = None,
     doc_metadata: dict[str, Any] | None = None,
+    rules: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run a deterministic single-symbol rules backtest over OHLCV candles.
 
@@ -198,7 +199,19 @@ def simulate_candles(
     taker_rate = float(fee_rate if taker_fee_rate is None else taker_fee_rate)
     maker_rate = float(fee_rate if maker_fee_rate is None else maker_fee_rate)
     slip = max(0.0, float(slippage_bps)) / 10000.0
-    strategy_fn = signal_fn or _rules_engine
+    resolved_rules: dict[str, float] | None = None
+    if rules is not None:
+        from app.strategy_docs import DocError, normalize_rule_thresholds
+        try:
+            resolved_rules = normalize_rule_thresholds(rules)
+        except DocError as exc:
+            raise BacktestError(str(exc)) from exc
+    if signal_fn is not None:
+        strategy_fn = signal_fn
+    elif resolved_rules is not None:
+        strategy_fn = lambda sym, ind, positions: _rules_engine(sym, ind, positions, rules=resolved_rules)
+    else:
+        strategy_fn = _rules_engine
 
     balance = float(initial_equity)  # Realized cash balance (deducts entry fee on open, settles PnL & exit fee on close)
     pos: _SimPosition | None = None
@@ -626,25 +639,31 @@ def run_symbol_backtest(
     min_confidence: int = 0,
     cooldown_bars: int = 0,
     min_rr_ratio: float = 0.0,
+    rules: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Fetch public OHLCV candles (with optional date range + CandleCache) and run simulate_candles."""
     from app.venues import fetch_public_ohlcv_venue, normalize_exchange
 
     ex = normalize_exchange(exchange)
     doc_meta: dict[str, Any] = {}
+    doc_rules: dict[str, float] | None = None
     if doc_slug:
         try:
             from app.strategy_docs import load_doc
             doc = load_doc(doc_slug)
+            doc_rules = dict(doc.rules)
             doc_meta = {
                 "slug": doc.slug,
                 "name": doc.name,
                 "version": doc.version,
                 "mode": doc.mode,
                 "sha256": doc.sha256,
+                "rules": dict(doc.rules),
             }
         except Exception:
             doc_meta = {"slug": doc_slug}
+
+    effective_rules = rules if rules is not None else doc_rules
 
     if start_date and end_date and db is not None:
         candles = ensure_cached_candles(
@@ -671,6 +690,7 @@ def run_symbol_backtest(
         cooldown_bars=cooldown_bars,
         min_rr_ratio=min_rr_ratio,
         doc_metadata=doc_meta,
+        rules=effective_rules,
     )
     result["exchange"] = ex
     result["timeframe"] = timeframe

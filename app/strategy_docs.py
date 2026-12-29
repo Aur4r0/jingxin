@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -30,9 +31,75 @@ VALID_MODES = {"ai", "rules"}
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})", re.IGNORECASE)
 
+DEFAULT_RULE_THRESHOLDS: dict[str, float] = {
+    "bb_high": 80.0,
+    "bb_low": 20.0,
+    "rsi_high": 60.0,
+    "rsi_low": 40.0,
+    "close_bb_pos_long": 65.0,
+    "close_bb_pos_short": 35.0,
+}
+
 
 class DocError(ValueError):
     """Raised when a strategy document fails parsing or validation."""
+
+
+def normalize_rule_thresholds(raw: dict[str, Any] | None = None) -> dict[str, float]:
+    """Validate and normalize optional pure-rules threshold configuration.
+
+    Returns a new dict with all six thresholds filled (defaulting unspecified keys
+    to 80/20/60/40/65/35). Raises DocError on any non-mapping, unknown key,
+    non-numeric/non-finite/bool value, out-of-range value, or inverted pair.
+    """
+    if raw is None:
+        return dict(DEFAULT_RULE_THRESHOLDS)
+    if not isinstance(raw, dict):
+        raise DocError("rules 配置块必须为键值映射对象")
+
+    unknown = sorted(set(raw.keys()) - set(DEFAULT_RULE_THRESHOLDS.keys()))
+    if unknown:
+        raise DocError(f"rules 配置包含未知字段: {', '.join(unknown)}")
+
+    resolved: dict[str, float] = {}
+    for key, default_val in DEFAULT_RULE_THRESHOLDS.items():
+        if key not in raw or raw[key] is None:
+            resolved[key] = default_val
+            continue
+        val = raw[key]
+        if isinstance(val, bool):
+            raise DocError(f"rules.{key} 必须为 0–100 之间的有限数值，不能为布尔值")
+        try:
+            num = float(val)
+        except (TypeError, ValueError) as exc:
+            raise DocError(f"rules.{key} 必须为 0–100 之间的有限数值") from exc
+        if not math.isfinite(num) or not (0.0 <= num <= 100.0):
+            raise DocError(f"rules.{key} 超出有效范围 [0, 100]: {val}")
+        resolved[key] = num
+
+    if resolved["bb_low"] >= resolved["bb_high"]:
+        raise DocError(
+            f"rules 配置无效：bb_low ({resolved['bb_low']:g}) 必须小于 bb_high ({resolved['bb_high']:g})"
+        )
+    if resolved["rsi_low"] >= resolved["rsi_high"]:
+        raise DocError(
+            f"rules 配置无效：rsi_low ({resolved['rsi_low']:g}) 必须小于 rsi_high ({resolved['rsi_high']:g})"
+        )
+    if resolved["close_bb_pos_long"] <= resolved["bb_low"]:
+        raise DocError(
+            f"rules 配置无效：close_bb_pos_long ({resolved['close_bb_pos_long']:g}) 必须大于 bb_low ({resolved['bb_low']:g})"
+        )
+    if resolved["close_bb_pos_short"] >= resolved["bb_high"]:
+        raise DocError(
+            f"rules 配置无效：close_bb_pos_short ({resolved['close_bb_pos_short']:g}) 必须小于 bb_high ({resolved['bb_high']:g})"
+        )
+    if resolved["close_bb_pos_short"] > resolved["close_bb_pos_long"]:
+        raise DocError(
+            f"rules 配置无效：close_bb_pos_short ({resolved['close_bb_pos_short']:g}) "
+            f"不能大于 close_bb_pos_long ({resolved['close_bb_pos_long']:g})"
+        )
+
+    return resolved
 
 
 @dataclass
@@ -61,6 +128,7 @@ class StrategyDoc:
     cooldown_minutes: int = 0
     daily_loss_limit_pct: float = 0.0
     min_rr_ratio: float = 0.0
+    rules: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_RULE_THRESHOLDS))
     prompt: str = ""
     sha256: str = ""
 
@@ -102,6 +170,7 @@ class StrategyDoc:
                 "daily_loss_limit_pct": self.daily_loss_limit_pct,
                 "min_rr_ratio": self.min_rr_ratio,
             },
+            "rules": dict(self.rules),
             "prompt": self.prompt,
             "sha256": self.sha256,
         }
@@ -163,6 +232,7 @@ def parse_doc_text(text: str, fallback_slug: str = "") -> StrategyDoc:
     scan = meta.get("scan") if isinstance(meta.get("scan"), dict) else {}
     ai = meta.get("ai") if isinstance(meta.get("ai"), dict) else {}
     risk = meta.get("risk") if isinstance(meta.get("risk"), dict) else {}
+    rules = normalize_rule_thresholds(meta.get("rules"))
 
     leverage = int(risk.get("leverage", 3))
     if not (1 <= leverage <= MAX_HARD_LEVERAGE):
@@ -204,6 +274,7 @@ def parse_doc_text(text: str, fallback_slug: str = "") -> StrategyDoc:
         cooldown_minutes=max(0, int(risk.get("cooldown_minutes", 0))),
         daily_loss_limit_pct=max(0.0, min(100.0, float(risk.get("daily_loss_limit_pct", 0.0)))),
         min_rr_ratio=max(0.0, float(risk.get("min_rr_ratio", 0.0))),
+        rules=rules,
         prompt=prompt,
         sha256=hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
     )
@@ -245,6 +316,7 @@ def render_doc(doc: StrategyDoc) -> str:
             "daily_loss_limit_pct": doc.daily_loss_limit_pct,
             "min_rr_ratio": doc.min_rr_ratio,
         },
+        "rules": normalize_rule_thresholds(doc.rules),
     }
     header = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
     body = (doc.prompt or "").strip()
