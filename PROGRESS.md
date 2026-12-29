@@ -104,6 +104,20 @@
 - `tests/test_monitor.py` 硬断言模板引用 `/static/monitor.js?v=20261225-1`，保持该版本号可确保既有监控测试零回归。
 - `app/routers/pages.py` 的 `strategy_edit_page` 原本未将 `exchange`、`execution_environment`、`live_enabled` 等字段复制到 `StrategyView`，本次已同步补齐，避免编辑页回填丢失。
 
+## 复审阻塞修复（H-1 与 L-1，2026-12-30）
+
+- **H-1（软刷新后游离 DOM 引用与纯规则初始化丢失）**：
+  - `templates/base.html`：`_softRefreshMainContent()` 替换 `.pp-content.innerHTML` 后派发 `jx:content-refreshed` 事件。
+  - `templates/strategy_edit.html`：移除静态缓存的 `strategyForm`，改为动态 `getStrategyForm()`；表单 `input`/`change` 监听改为 `document` 事件委托；`addSymbol`/`removeSymbol`/`addExclude`/`removeExclude` 显式触发 `updateStrategyDirty()`；抽取幂等 `initStrategyEditorUI()`（同步执行环境 UI、纯规则/AI 显隐及 `#promptTemplate` `required`、重建 `MutationObserver`、重置 `window.originalStrategy`），在首次加载与 `jx:content-refreshed` 时自动重跑。
+  - `templates/prompt_templates.html`：同步抽取 `initPromptTemplatesPage()` 并在 `jx:content-refreshed` 时重建弹窗实例并刷新列表，消除同类软刷新游离隐患。
+- **L-1（静态脚本缓存版本号同步）**：
+  - `templates/positions.html`、`templates/logs.html`、`templates/overview.html`、`templates/trades.html` 的 `/static/monitor.js` 与 `templates/strategy_docs.html` 的 `/static/strategy_docs.js` 全部统一更新为 `?v=20261230-1`（同步更新 `tests/test_monitor.py` 断言）。
+- **复审后全量验证**：
+  - Python 全量测试：`Ran 421 tests in 30.799s`，`OK`（含 `test_soft_refresh_reinit_and_static_cache_versions` 与 `test_ui_typography.py`）。
+  - Node 全量测试：`node --test tests/*.test.cjs` -> `tests 6, pass 6, fail 0`。
+  - 隔离 Headless Chrome 端到端实测：5/5 场景全部通过（新增 Scenario 5：纯规则策略干净态顶栏软刷新后 `#aiConfigSection`/`#promptSection` 保持隐藏且 `#promptTemplate` 无 `required`，新 DOM 编辑名称与增删交易对后 `dataset.dirty === "true"` 且指纹变化，二次切换顶栏环境完整保留草稿）。
+  - 发布路径检查与空白检查：`scripts/release_check.py` 通过，`git diff --check origin/main...HEAD` 通过。
+
 ## 下一步
 
-- 交由协调器安排独立只读复审，复审通过后创建 GitHub PR（未创建/合并 PR，未触碰 preview/生产目录）。
+- 交由协调器复核后创建 GitHub PR（未创建/合并 PR，未触碰 preview/生产目录）。

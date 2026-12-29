@@ -268,6 +268,7 @@
           if (typeof loadFullReport === 'function') loadFullReport();
           if (typeof loadDocList === 'function') loadDocList();
           if (typeof loadRuns === 'function') loadRuns();
+          window.dispatchEvent(new CustomEvent('jx:content-refreshed', { detail: { simulated: _currentSimulated } }));
           window.dispatchEvent(new CustomEvent('envchange', { detail: { simulated: _currentSimulated } }));
         };
         if (document.startViewTransition) {

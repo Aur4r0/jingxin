@@ -314,11 +314,13 @@ function addSymbol() {
   document.getElementById('symbolTags').appendChild(span);
   document.getElementById('symbolEmpty').style.display = 'none';
   input.value = '';
+  updateStrategyDirty();
 }
 
 function removeSymbol(btn) {
   btn.parentElement.remove();
   if (getSymbols().length === 0) document.getElementById('symbolEmpty').style.display = '';
+  updateStrategyDirty();
 }
 
 // ─── 涨幅榜扫描配置 ───
@@ -346,15 +348,34 @@ function syncExecutionEnvUI() {
   }
 }
 
-// ─── 初始化 AI 模式显示 ───
-document.addEventListener('DOMContentLoaded', function() {
+// ─── 初始化策略编辑页 UI（幂等，兼容首次加载与顶栏软刷新） ───
+let _symbolObserver = null;
+let _excludeObserver = null;
+
+function initStrategyEditorUI() {
+  const form = getStrategyForm();
+  if (!form) return;
   syncExecutionEnvUI();
-  if (!document.getElementById('useAiSwitch').checked) {
-    document.getElementById('aiConfigSection').style.display = 'none';
-    document.getElementById('promptSection').style.display = 'none';
-    document.getElementById('promptTemplate').removeAttribute('required');
+  toggleAiMode();
+  if (_symbolObserver) { _symbolObserver.disconnect(); _symbolObserver = null; }
+  if (_excludeObserver) { _excludeObserver.disconnect(); _excludeObserver = null; }
+  const symbolTagsEl = document.getElementById('symbolTags');
+  const excludeTagsEl = document.getElementById('excludeTags');
+  if (symbolTagsEl) {
+    _symbolObserver = new MutationObserver(updateStrategyDirty);
+    _symbolObserver.observe(symbolTagsEl, { childList: true });
   }
-});
+  if (excludeTagsEl) {
+    _excludeObserver = new MutationObserver(updateStrategyDirty);
+    _excludeObserver.observe(excludeTagsEl, { childList: true });
+  }
+  form.querySelectorAll('details').forEach(details => {
+    details.addEventListener('invalid', () => { details.open = true; }, true);
+  });
+  window.originalStrategy = strategyFingerprint();
+  updateStrategyDirty();
+}
+window.initStrategyEditorUI = initStrategyEditorUI;
 
 function getExcludeSymbols() {
   const tags = document.querySelectorAll('#excludeTags .badge');
@@ -372,10 +393,12 @@ function addExclude() {
   span.innerHTML = `${escapeHtml(val)} <button type="button" class="btn-close ms-1" style="font-size:0.55rem" onclick="removeExclude(this)"></button>`;
   document.getElementById('excludeTags').appendChild(span);
   input.value = '';
+  updateStrategyDirty();
 }
 
 function removeExclude(btn) {
   btn.parentElement.remove();
+  updateStrategyDirty();
 }
 
 async function testScan(btn) {
@@ -560,16 +583,49 @@ async function applyTemplate(id) {
 }
 
 let strategySaved = false;
-const strategyForm = document.getElementById('strategyForm');
-function strategyFingerprint(){return JSON.stringify({fields:Array.from(new FormData(strategyForm)),symbols:getSymbols(),exclude:getExcludeSymbols(),useAi:document.getElementById('useAiSwitch').checked,executionEnvironment:document.getElementById('field-execution_environment').value,liveEnabled:document.getElementById('field-live_enabled').checked});}
-const originalStrategy = strategyFingerprint();
+function getStrategyForm() { return document.getElementById('strategyForm'); }
+function strategyFingerprint() {
+  const form = getStrategyForm();
+  if (!form) return '';
+  const useAiEl = document.getElementById('useAiSwitch');
+  const execEnvEl = document.getElementById('field-execution_environment');
+  const liveChkEl = document.getElementById('field-live_enabled');
+  return JSON.stringify({
+    fields: Array.from(new FormData(form)),
+    symbols: getSymbols(),
+    exclude: getExcludeSymbols(),
+    useAi: !!(useAiEl && useAiEl.checked),
+    executionEnvironment: execEnvEl ? execEnvEl.value : 'demo',
+    liveEnabled: !!(liveChkEl && liveChkEl.checked),
+  });
+}
 window.strategyFingerprint = strategyFingerprint;
-window.originalStrategy = originalStrategy;
-function updateStrategyDirty(){const dirty = strategyFingerprint() !== originalStrategy; strategyForm.dataset.dirty = dirty ? 'true' : 'false'; document.getElementById('strategyDirtyHint').textContent = dirty ? '有未保存的修改' : '';}
-strategyForm.addEventListener('input',updateStrategyDirty);strategyForm.addEventListener('change',updateStrategyDirty);
-new MutationObserver(updateStrategyDirty).observe(document.getElementById('symbolTags'),{childList:true});
-new MutationObserver(updateStrategyDirty).observe(document.getElementById('excludeTags'),{childList:true});
-window.addEventListener('beforeunload',event=>{if(!strategySaved && strategyFingerprint()!==originalStrategy){event.preventDefault();event.returnValue='';}});
-document.querySelectorAll('details').forEach(details=>{details.addEventListener('invalid',()=>{details.open=true;},true);});
+window.originalStrategy = '';
+function updateStrategyDirty() {
+  const form = getStrategyForm();
+  if (!form) return;
+  const dirty = strategyFingerprint() !== window.originalStrategy;
+  form.dataset.dirty = dirty ? 'true' : 'false';
+  const hint = document.getElementById('strategyDirtyHint');
+  if (hint) hint.textContent = dirty ? '有未保存的修改' : '';
+}
+document.addEventListener('input', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
+});
+document.addEventListener('change', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
+});
+window.addEventListener('beforeunload', event => {
+  if (!strategySaved && window.originalStrategy && strategyFingerprint() !== window.originalStrategy) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+window.addEventListener('jx:content-refreshed', initStrategyEditorUI);
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initStrategyEditorUI);
+} else {
+  initStrategyEditorUI();
+}
 </script>
 {% endblock %}

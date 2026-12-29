@@ -386,6 +386,23 @@ class FrontendSafetyAndStateSyncTests(unittest.TestCase):
         self.assertEqual(updated["execution_environment"], "demo")
         self.assertFalse(updated["live_enabled"])
 
+    def test_soft_refresh_reinit_and_static_cache_versions(self):
+        # H-1: strategy_edit must not cache detached strategyForm and must reinit on jx:content-refreshed
+        edit_html = self.client.get("/strategies/new").text
+        self.assertNotIn("const strategyForm = document.getElementById('strategyForm')", edit_html)
+        self.assertIn("function getStrategyForm()", edit_html)
+        self.assertIn("function initStrategyEditorUI()", edit_html)
+        self.assertIn("window.addEventListener('jx:content-refreshed', initStrategyEditorUI)", edit_html)
+
+        # prompt_templates also reinitializes on jx:content-refreshed
+        pt_html = self.client.get("/prompt-templates").text
+        self.assertIn("window.addEventListener('jx:content-refreshed', initPromptTemplatesPage)", pt_html)
+
+        # L-1: modified static scripts carry updated cache-busting query version
+        for path in ("/positions", "/logs", "/overview", "/trades"):
+            self.assertIn("/static/monitor.js?v=20261230-1", self.client.get(path).text, path)
+        self.assertIn("/static/strategy_docs.js?v=20261230-1", self.client.get("/strategy-docs").text)
+
 
 if __name__ == "__main__":
     unittest.main()
