@@ -36,7 +36,7 @@ from app.execution.result import (
 from app.execution.runner import execute_close_with_adapter, execute_open_with_adapter
 from app.risk.account_limits import account_risk_coordinator
 from app.time_utils import utc_day_start_naive, utc_now_naive
-from app.indicators import calc_indicators, format_klines
+from app.indicators import _price_fmt, calc_indicators, format_klines
 from app.ai_client import call_ai
 from app.runtime_status import snapshot as runtime_snapshot
 from app.risk_guard import check_open_risk, make_client_order_id, size_order_with_contract
@@ -942,35 +942,45 @@ def _run_strategy_for_symbol(
         "symbol": symbol,
         "klines": klines_str,
         "current_time": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "current_price": str(current_price),
-        "bb_upper": str(indicators.get("bb_upper", "N/A")),
-        "bb_middle": str(indicators.get("bb_middle", "N/A")),
-        "bb_lower": str(indicators.get("bb_lower", "N/A")),
+        "current_price": _price_fmt(current_price),
+        "bb_upper": _price_fmt(indicators["bb_upper"]) if "bb_upper" in indicators else "N/A",
+        "bb_middle": _price_fmt(indicators["bb_middle"]) if "bb_middle" in indicators else "N/A",
+        "bb_lower": _price_fmt(indicators["bb_lower"]) if "bb_lower" in indicators else "N/A",
         "bb_position": str(indicators.get("bb_position", "N/A")),
         "rsi": str(indicators.get("rsi", "N/A")),
-        "macd": str(indicators.get("macd", "N/A")),
-        "macd_signal": str(indicators.get("macd_signal", "N/A")),
-        "macd_histogram": str(indicators.get("macd_histogram", "N/A")),
+        "macd": _price_fmt(indicators["macd"]) if "macd" in indicators else "N/A",
+        "macd_signal": _price_fmt(indicators["macd_signal"]) if "macd_signal" in indicators else "N/A",
+        "macd_histogram": _price_fmt(indicators["macd_histogram"]) if "macd_histogram" in indicators else "N/A",
+        "macd_cross": str(indicators.get("macd_cross", "无")),
         "avg_volume": str(indicators.get("avg_volume", "N/A")),
         "last_volume": str(indicators.get("last_volume", "N/A")),
         "volume_change": str(indicators.get("volume_change", "N/A")),
         "volume_trend": str(indicators.get("volume_trend", "N/A")),
         "upper_shadow_ratio": str(indicators.get("upper_shadow_body_ratio", "N/A")),
+        "lower_shadow_ratio": str(indicators.get("lower_shadow_ratio", "N/A")),
+        "trend_20": str(indicators.get("trend_20", "震荡")),
+        "change_20_pct": _to_float(indicators.get("change_20_pct"), 0.0),
         "equity": str(round(equity, 2)),
         "available_balance": str(round(available, 2)),
         "position_info": pos_info,
         "indicators": json.dumps(indicators, ensure_ascii=False),
         # 衍生指标：带宽百分比 & 成交量放量倍数（供剥头皮模板使用）
         "bb_width_pct": _to_float(
-            (indicators.get("bb_upper", 0) - indicators.get("bb_lower", 0))
-            / indicators.get("bb_middle", 1) * 100
-            if indicators.get("bb_middle") else 0,
-            0.0,
+            indicators.get("bb_width_pct"),
+            _to_float(
+                (indicators.get("bb_upper", 0) - indicators.get("bb_lower", 0))
+                / indicators.get("bb_middle", 1) * 100
+                if indicators.get("bb_middle") else 0,
+                0.0,
+            ),
         ),
         "volume_ratio": _to_float(
-            indicators.get("last_volume", 0) / indicators.get("avg_volume", 1)
-            if indicators.get("avg_volume") else 1.0,
-            1.0,
+            indicators.get("volume_ratio"),
+            _to_float(
+                indicators.get("last_volume", 0) / indicators.get("avg_volume", 1)
+                if indicators.get("avg_volume") else 1.0,
+                1.0,
+            ),
         ),
         "account_balance": str(round(equity, 2)),
         "position_notional_usdt": str(round(_to_float(getattr(strategy, "position_usdt", 0.0), 0.0), 2)),
@@ -981,7 +991,7 @@ def _run_strategy_for_symbol(
     except KeyError as e:
         prompt = strategy.prompt_template
         for k, v in template_vars.items():
-            prompt = prompt.replace("{" + k + "}", v)
+            prompt = prompt.replace("{" + k + "}", str(v))
 
     prompt = _with_tpsl_instruction(prompt)
 
