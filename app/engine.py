@@ -5,10 +5,13 @@ import logging
 import math
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from threading import Lock
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.models import (
@@ -33,9 +36,14 @@ from app.execution.result import (
     StrategyExecutionResult,
     SymbolExecutionResult,
 )
-from app.execution.runner import execute_close_with_adapter, execute_open_with_adapter
+from app.decimal_utils import to_decimal
+from app.execution.runner import (
+    compute_risk_based_notional,
+    execute_close_with_adapter,
+    execute_open_with_adapter,
+)
 from app.risk.account_limits import account_risk_coordinator
-from app.time_utils import utc_day_start_naive, utc_now_naive
+from app.time_utils import utc_day_start_naive, utc_now, utc_now_naive
 from app.indicators import _price_fmt, calc_indicators, format_klines
 from app.ai_client import call_ai
 from app.runtime_status import snapshot as runtime_snapshot
@@ -526,9 +534,150 @@ def stop_scheduler():
         scheduler.shutdown(wait=True)
 
 
+_TIMEFRAME_MINUTES: dict[str, int] = {
+    "1m": 1,
+    "3m": 3,
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "1h": 60,
+    "2h": 120,
+    "4h": 240,
+    "6h": 360,
+    "12h": 720,
+    "1d": 1440,
+}
+
+
+def _resolve_utc_aligned_period_minutes(
+    timeframe: str | None,
+    interval_minutes: int | None,
+) -> tuple[int, bool]:
+    """Return (effective_minutes, is_utc_aligned) for scheduling and missed-close catchup."""
+    tf = str(timeframe or "15m").strip().lower()
+    tf_minutes = _TIMEFRAME_MINUTES.get(tf)
+
+    if interval_minutes is not None and not isinstance(interval_minutes, bool):
+        try:
+            parsed = int(interval_minutes)
+        except (TypeError, ValueError):
+            parsed = 0
+        effective = parsed if parsed > 0 else (tf_minutes or 15)
+    else:
+        effective = tf_minutes or 15
+
+    if effective < 60:
+        return effective, (60 % effective == 0)
+    if effective == 60:
+        return effective, True
+    if effective < 1440:
+        return effective, (effective % 60 == 0 and 1440 % effective == 0)
+    if effective == 1440:
+        return effective, True
+    return effective, False
+
+
+def build_strategy_schedule_trigger(
+    timeframe: str | None,
+    interval_minutes: int | None,
+    *,
+    close_offset_seconds: int = 20,
+):
+    """Build a UTC clock-aligned APScheduler CronTrigger for K-line close execution.
+
+    - When interval_minutes aligns cleanly with UTC 60m (<60m) or 1440m (hourly multiples),
+      returns CronTrigger(timezone="UTC") firing at UTC boundary + close_offset_seconds.
+    - When interval_minutes cannot evenly divide 60/1440, safely falls back to
+      IntervalTrigger(minutes=effective_minutes) and logs a clear warning.
+    """
+    if isinstance(close_offset_seconds, bool):
+        offset = 20
+    else:
+        offset = max(0, min(59, int(close_offset_seconds)))
+
+    effective, aligned = _resolve_utc_aligned_period_minutes(timeframe, interval_minutes)
+
+    if not aligned:
+        logger.warning(
+            "Strategy schedule interval_minutes=%s (timeframe=%s) cannot align cleanly to UTC "
+            "60m/1440m boundaries; falling back to IntervalTrigger(minutes=%d)",
+            interval_minutes,
+            timeframe,
+            effective,
+        )
+        return IntervalTrigger(minutes=effective)
+
+    if effective == 1:
+        return CronTrigger(minute="*", second=offset, timezone="UTC")
+    if effective < 60:
+        minutes_expr = ",".join(str(m) for m in range(0, 60, effective))
+        return CronTrigger(minute=minutes_expr, second=offset, timezone="UTC")
+    if effective == 60:
+        return CronTrigger(minute=0, second=offset, timezone="UTC")
+    if effective < 1440:
+        hour_step = effective // 60
+        hours_expr = ",".join(str(h) for h in range(0, 24, hour_step))
+        return CronTrigger(hour=hours_expr, minute=0, second=offset, timezone="UTC")
+    return CronTrigger(hour=0, minute=0, second=offset, timezone="UTC")
+
+
+def should_catchup_missed_close(
+    strategy,
+    now_utc: datetime,
+    *,
+    grace_seconds: int = 300,
+    last_log_at: datetime | None = None,
+    close_offset_seconds: int = 20,
+) -> bool:
+    """Return True if now_utc is within [close_offset_seconds, grace_seconds] after the most
+    recent theoretical UTC close boundary (i.e. after the scheduled CronTrigger fire time has
+    already passed) and the strategy has no execution log at or after that close.
+    """
+    if strategy is None or now_utc is None:
+        return False
+    if getattr(strategy, "enabled", True) is False:
+        return False
+    if isinstance(grace_seconds, bool) or grace_seconds < 0:
+        return False
+
+    offset = 20 if isinstance(close_offset_seconds, bool) else max(0, min(59, int(close_offset_seconds)))
+
+    tf = getattr(strategy, "timeframe", None)
+    interval_min = getattr(strategy, "interval_minutes", None)
+    effective, aligned = _resolve_utc_aligned_period_minutes(tf, interval_min)
+    if not aligned:
+        return False
+
+    now_dt = (
+        now_utc.replace(tzinfo=timezone.utc)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(timezone.utc)
+    )
+    day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    period_sec = effective * 60
+    elapsed_day_sec = (now_dt - day_start).total_seconds()
+    slot_idx = int(elapsed_day_sec // period_sec)
+    latest_close_utc = day_start + timedelta(seconds=slot_idx * period_sec)
+
+    elapsed_since_close = (now_dt - latest_close_utc).total_seconds()
+    if elapsed_since_close < offset or elapsed_since_close > grace_seconds:
+        return False
+
+    if last_log_at is not None:
+        log_dt = (
+            last_log_at.replace(tzinfo=timezone.utc)
+            if last_log_at.tzinfo is None
+            else last_log_at.astimezone(timezone.utc)
+        )
+        if log_dt >= latest_close_utc:
+            return False
+
+    return True
+
+
 def reload_all_jobs():
     """Reload jobs for all strategies from DB."""
-    # Remove existing strategy jobs
+    # Remove existing strategy jobs (including one-shot catchups)
     for job in scheduler.get_jobs():
         if job.id.startswith("strategy_"):
             job.remove()
@@ -539,6 +688,7 @@ def reload_all_jobs():
         cfg = db.query(SystemConfig).first()
         strategies = db.query(Strategy).filter(Strategy.enabled == True).all()
         scheduled = 0
+        now_utc = utc_now()
         for s in strategies:
             env = resolve_strategy_environment(s, cfg)
             if env == "live":
@@ -558,6 +708,38 @@ def reload_all_jobs():
                     continue
             _add_strategy_job(s)
             scheduled += 1
+
+            # Short-window catchup on restart: only within [close_offset_seconds, 300]s of latest UTC close with no post-close log
+            last_log_row = (
+                db.query(StrategyLog.created_at)
+                .filter(StrategyLog.strategy_id == s.id)
+                .order_by(StrategyLog.created_at.desc())
+                .first()
+            )
+            last_log_at = last_log_row[0] if last_log_row else None
+            if should_catchup_missed_close(
+                s,
+                now_utc,
+                grace_seconds=300,
+                last_log_at=last_log_at,
+                close_offset_seconds=20,
+            ):
+                catchup_id = f"strategy_catchup_{s.id}"
+                scheduler.add_job(
+                    run_strategy,
+                    DateTrigger(run_date=now_utc + timedelta(seconds=2)),
+                    id=catchup_id,
+                    args=[s.id],
+                    replace_existing=True,
+                    max_instances=1,
+                )
+                logger.info(
+                    "Scheduled missed-close catchup %s for strategy %s (timeframe=%s, interval=%smin)",
+                    catchup_id,
+                    s.id,
+                    getattr(s, "timeframe", None) or "15m",
+                    s.interval_minutes,
+                )
         logger.info(f"Loaded {scheduled}/{len(strategies)} strategy jobs")
     finally:
         db.close()
@@ -598,17 +780,25 @@ def reload_all_jobs():
 
 
 def _add_strategy_job(strategy: Strategy):
-    """Add a scheduled job for a strategy."""
+    """Add a UTC-aligned scheduled job for a strategy."""
     job_id = f"strategy_{strategy.id}"
+    tf = getattr(strategy, "timeframe", None) or "15m"
+    trigger = build_strategy_schedule_trigger(tf, strategy.interval_minutes)
     scheduler.add_job(
         run_strategy,
-        IntervalTrigger(minutes=strategy.interval_minutes),
+        trigger,
         id=job_id,
         args=[strategy.id],
         replace_existing=True,
         max_instances=1,
     )
-    logger.info(f"Added job {job_id} every {strategy.interval_minutes}min")
+    logger.info(
+        "Added job %s (timeframe=%s, interval=%smin, trigger=%s)",
+        job_id,
+        tf,
+        strategy.interval_minutes,
+        trigger,
+    )
 
 
 def update_strategy_job(strategy_id: int):
@@ -619,10 +809,11 @@ def update_strategy_job(strategy_id: int):
         job_id = f"strategy_{strategy_id}"
 
         if not strategy or not strategy.enabled:
-            existing = scheduler.get_job(job_id)
-            if existing:
-                existing.remove()
-                logger.info(f"Removed job {job_id}")
+            for jid in (job_id, f"strategy_catchup_{strategy_id}"):
+                existing = scheduler.get_job(jid)
+                if existing:
+                    existing.remove()
+                    logger.info(f"Removed job {jid}")
             return
 
         cfg = db.query(SystemConfig).first()
@@ -1704,9 +1895,41 @@ def _execute_open(db, strategy: Strategy, symbol: str, side: str,
                     return
 
     # 5. Calculate remaining contract capacity (prefer strict contracts.py when OKX metadata is available)
-    position_usdt = _to_float(getattr(strategy, 'position_usdt', None) or 0)
-    if position_usdt <= 0:
-        position_usdt = equity * (strategy.max_position_pct / 100) * max(strategy.leverage, 1)
+    raw_risk_pct = getattr(strategy, "risk_per_trade_pct", 0.0)
+    try:
+        risk_pct_dec = (
+            Decimal("0")
+            if raw_risk_pct is None
+            else to_decimal(raw_risk_pct, field_name="risk_per_trade_pct")
+        )
+        if risk_pct_dec < 0:
+            raise ValueError(f"risk_per_trade_pct 不能为负数: {risk_pct_dec}")
+    except ValueError as exc:
+        log.error_message = f"风险仓位参数无效: {exc}"
+        log.risk_result = "REJECTED"
+        log.execution_status = ExecutionStatus.RISK_REJECTED.value
+        return
+
+    if risk_pct_dec > 0:
+        try:
+            computed_notional = compute_risk_based_notional(
+                equity=equity,
+                entry_price=current_price,
+                sl_price=sl_price,
+                risk_per_trade_pct=risk_pct_dec,
+                leverage=max(int(getattr(strategy, "leverage", 1) or 1), 1),
+                max_position_pct=getattr(strategy, "max_position_pct", 10.0),
+            )
+            position_usdt = float(computed_notional)
+        except ValueError as exc:
+            log.error_message = f"风险仓位计算拦截: {exc}"
+            log.risk_result = "REJECTED"
+            log.execution_status = ExecutionStatus.RISK_REJECTED.value
+            return
+    else:
+        position_usdt = _to_float(getattr(strategy, 'position_usdt', None) or 0)
+        if position_usdt <= 0:
+            position_usdt = equity * (strategy.max_position_pct / 100) * max(strategy.leverage, 1)
 
     held_contracts = 0.0
     for p in all_positions:

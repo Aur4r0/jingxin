@@ -23,6 +23,7 @@ class StrategyCreate(BaseModel):
     timeframe: str = "15m"
     position_usdt: float = Field(100.0, ge=1)       # Fixed USDT notional per trade
     max_position_pct: float = Field(10.0, ge=0.1, le=100)  # legacy
+    risk_per_trade_pct: float = Field(0.0, ge=0.0, le=5.0)
     leverage: int = Field(3, ge=1, le=20)
     take_profit_pct: float = Field(3.0, ge=0.1, le=100)    # legacy
     stop_loss_pct: float = Field(2.0, ge=0.1, le=100)      # legacy
@@ -58,6 +59,7 @@ class StrategyUpdate(BaseModel):
     timeframe: Optional[str] = None
     position_usdt: Optional[float] = None
     max_position_pct: Optional[float] = None
+    risk_per_trade_pct: Optional[float] = Field(None, ge=0.0, le=5.0)
     leverage: Optional[int] = Field(None, ge=1, le=20)
     take_profit_pct: Optional[float] = None
     stop_loss_pct: Optional[float] = None
@@ -93,6 +95,7 @@ class StrategyOut(BaseModel):
     timeframe: str = "15m"
     position_usdt: float
     max_position_pct: float
+    risk_per_trade_pct: float = 0.0
     leverage: int
     take_profit_pct: float
     stop_loss_pct: float

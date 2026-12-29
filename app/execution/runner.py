@@ -42,6 +42,53 @@ def _norm_side(side: Any) -> str:
     return s
 
 
+def compute_risk_based_notional(
+    equity: Any,
+    entry_price: Any,
+    sl_price: Any,
+    risk_per_trade_pct: Any,
+    leverage: Any,
+    max_position_pct: Any = 10.0,
+) -> Decimal:
+    """Compute risk-based notional USDT using exact Decimal arithmetic.
+
+    Formula:
+      stop_distance_pct = abs(entry_price - sl_price) / entry_price
+      risk_budget = equity * (risk_per_trade_pct / 100)
+      raw_notional = risk_budget / stop_distance_pct
+      cap_pct = max_position_pct if max_position_pct > 0 else 10.0
+      cap_notional = equity * leverage * (cap_pct / 100)
+      notional = min(raw_notional, cap_notional)
+
+    Fail-closed: raises ValueError when any required input is non-finite, boolean, <= 0,
+    or when stop_distance_pct <= 0.
+    """
+    equity_dec = require_positive_decimal(equity, "equity")
+    entry_dec = require_positive_decimal(entry_price, "entry_price")
+    sl_dec = require_positive_decimal(sl_price, "sl_price")
+    risk_pct_dec = require_positive_decimal(risk_per_trade_pct, "risk_per_trade_pct")
+    leverage_dec = require_positive_decimal(leverage, "leverage")
+
+    stop_distance_pct = abs(entry_dec - sl_dec) / entry_dec
+    if not stop_distance_pct.is_finite() or stop_distance_pct <= 0:
+        raise ValueError(f"stop_distance_pct 必须大于 0（entry={entry_dec}, sl={sl_dec}）")
+
+    if max_position_pct is None or max_position_pct == "":
+        cap_pct_dec = Decimal("10.0")
+    else:
+        parsed_cap = to_decimal(max_position_pct, field_name="max_position_pct")
+        cap_pct_dec = parsed_cap if parsed_cap > 0 else Decimal("10.0")
+
+    risk_budget = equity_dec * (risk_pct_dec / Decimal("100"))
+    raw_notional = risk_budget / stop_distance_pct
+    cap_notional = equity_dec * leverage_dec * (cap_pct_dec / Decimal("100"))
+    final_notional = min(raw_notional, cap_notional)
+
+    if not final_notional.is_finite() or final_notional <= 0:
+        raise ValueError(f"计算名义仓位无效: {final_notional}")
+    return final_notional
+
+
 def adjust_tpsl_decimal(
     *,
     specs: MarketSpecs,
@@ -506,11 +553,54 @@ def execute_open_with_adapter(
                 return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.RISK_REJECTED, action=side, error_message=post_risk.reason)
 
         # 2f. Decimal sizing with exchange contract specs + reserved exposure (P1-01 & P1-05)
-        pos_usdt_raw = to_decimal(getattr(strategy, "position_usdt", None), default=Decimal("0"))
-        if pos_usdt_raw <= 0:
-            pct = to_decimal(getattr(strategy, "max_position_pct", 10.0), default=Decimal("10"))
-            lev = Decimal(max(1, int(getattr(strategy, "leverage", 1) or 1)))
-            pos_usdt_raw = to_decimal(equity) * (pct / Decimal("100")) * lev
+        raw_risk_pct = getattr(strategy, "risk_per_trade_pct", 0.0)
+        try:
+            risk_pct_dec = (
+                Decimal("0")
+                if raw_risk_pct is None
+                else to_decimal(raw_risk_pct, field_name="risk_per_trade_pct")
+            )
+            if risk_pct_dec < 0:
+                raise ValueError(f"risk_per_trade_pct 不能为负数: {risk_pct_dec}")
+        except ValueError as exc:
+            msg = f"风险仓位参数无效: {exc}"
+            log.error_message = msg
+            log.risk_result = "REJECTED"
+            log.execution_status = ExecutionStatus.RISK_REJECTED.value
+            return SymbolExecutionResult(
+                symbol=norm_sym,
+                status=ExecutionStatus.RISK_REJECTED,
+                action=side,
+                error_message=msg,
+            )
+
+        if risk_pct_dec > 0:
+            try:
+                pos_usdt_raw = compute_risk_based_notional(
+                    equity=equity,
+                    entry_price=px_dec,
+                    sl_price=sl_dec,
+                    risk_per_trade_pct=risk_pct_dec,
+                    leverage=max(1, int(getattr(strategy, "leverage", 1) or 1)),
+                    max_position_pct=getattr(strategy, "max_position_pct", 10.0),
+                )
+            except ValueError as exc:
+                msg = f"风险仓位计算拦截: {exc}"
+                log.error_message = msg
+                log.risk_result = "REJECTED"
+                log.execution_status = ExecutionStatus.RISK_REJECTED.value
+                return SymbolExecutionResult(
+                    symbol=norm_sym,
+                    status=ExecutionStatus.RISK_REJECTED,
+                    action=side,
+                    error_message=msg,
+                )
+        else:
+            pos_usdt_raw = to_decimal(getattr(strategy, "position_usdt", None), default=Decimal("0"))
+            if pos_usdt_raw <= 0:
+                pct = to_decimal(getattr(strategy, "max_position_pct", 10.0), default=Decimal("10"))
+                lev = Decimal(max(1, int(getattr(strategy, "leverage", 1) or 1)))
+                pos_usdt_raw = to_decimal(equity) * (pct / Decimal("100")) * lev
 
         held_contracts = sum(
             (abs(to_decimal(p.get("contracts"), default=Decimal("0")))

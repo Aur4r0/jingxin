@@ -26,6 +26,8 @@ class BacktestRequest(BaseModel):
     start_date: str = ""
     end_date: str = ""
     position_usdt: float = Field(100.0, ge=1.0)
+    risk_per_trade_pct: float = Field(0.0, ge=0.0, le=5.0)
+    max_position_pct: float = Field(10.0, ge=0.1, le=100.0)
     leverage: int = Field(3, ge=1, le=20)
     initial_equity: float = Field(1000.0, ge=10.0)
     fee_rate: float = Field(0.0005, ge=0.0, le=0.02)
@@ -48,6 +50,8 @@ def api_run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
             db=db,
             doc_slug=req.doc_slug.strip(),
             position_usdt=req.position_usdt,
+            risk_per_trade_pct=req.risk_per_trade_pct,
+            max_position_pct=req.max_position_pct,
             leverage=req.leverage,
             initial_equity=req.initial_equity,
             fee_rate=req.fee_rate,

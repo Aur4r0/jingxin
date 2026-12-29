@@ -203,6 +203,7 @@ class StrategyDoc:
     ai_model: str = ""
     ai_base_url: str = ""
     position_usdt: float = 100.0
+    risk_per_trade_pct: float = 0.0
     leverage: int = 3
     min_confidence: int = 0
     max_open_positions: int = 0
@@ -244,6 +245,7 @@ class StrategyDoc:
             },
             "risk": {
                 "position_usdt": self.position_usdt,
+                "risk_per_trade_pct": self.risk_per_trade_pct,
                 "leverage": self.leverage,
                 "min_confidence": self.min_confidence,
                 "max_open_positions": self.max_open_positions,
@@ -323,6 +325,16 @@ def parse_doc_text(text: str, fallback_slug: str = "") -> StrategyDoc:
     if position_usdt < 1:
         raise DocError("单笔名义仓位 position_usdt 不能小于 1 USDT")
 
+    raw_risk_pct = risk.get("risk_per_trade_pct", 0.0)
+    if raw_risk_pct is None:
+        risk_per_trade_pct = 0.0
+    else:
+        if isinstance(raw_risk_pct, bool) or not isinstance(raw_risk_pct, (int, float)):
+            raise DocError("risk.risk_per_trade_pct 必须为 [0.0, 5.0] 之间的有限数值，不能为布尔值或字符串")
+        risk_per_trade_pct = float(raw_risk_pct)
+        if not math.isfinite(risk_per_trade_pct) or not (0.0 <= risk_per_trade_pct <= 5.0):
+            raise DocError(f"risk.risk_per_trade_pct 超出有效范围 [0.0, 5.0]: {raw_risk_pct}")
+
     symbols = [str(s).strip().upper() for s in (meta.get("symbols") or []) if str(s).strip()]
     scan_exclude = [str(s).strip().upper() for s in (scan.get("exclude") or []) if str(s).strip()]
 
@@ -349,6 +361,7 @@ def parse_doc_text(text: str, fallback_slug: str = "") -> StrategyDoc:
         ai_model=str(ai.get("model") or "").strip(),
         ai_base_url=str(ai.get("base_url") or "").strip(),
         position_usdt=position_usdt,
+        risk_per_trade_pct=risk_per_trade_pct,
         leverage=leverage,
         min_confidence=max(0, min(100, int(risk.get("min_confidence", 0)))),
         max_open_positions=max(0, min(50, int(risk.get("max_open_positions", 0)))),
@@ -390,6 +403,7 @@ def render_doc(doc: StrategyDoc) -> str:
         },
         "risk": {
             "position_usdt": doc.position_usdt,
+            "risk_per_trade_pct": doc.risk_per_trade_pct,
             "leverage": doc.leverage,
             "min_confidence": doc.min_confidence,
             "max_open_positions": doc.max_open_positions,
@@ -584,6 +598,7 @@ def import_doc_to_strategy(db, doc: StrategyDoc):
         interval_minutes=doc.interval_minutes,
         timeframe=doc.timeframe,
         position_usdt=doc.position_usdt,
+        risk_per_trade_pct=doc.risk_per_trade_pct,
         leverage=doc.leverage,
         min_confidence=doc.min_confidence,
         cooldown_minutes=doc.cooldown_minutes,

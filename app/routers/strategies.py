@@ -52,6 +52,7 @@ def _strategy_to_out(s: Strategy) -> StrategyOut:
         timeframe=getattr(s, "timeframe", None) or "15m",
         position_usdt=s.position_usdt or 100.0,
         max_position_pct=s.max_position_pct,
+        risk_per_trade_pct=getattr(s, "risk_per_trade_pct", 0.0) or 0.0,
         leverage=s.leverage,
         take_profit_pct=s.take_profit_pct,
         stop_loss_pct=s.stop_loss_pct,
@@ -202,6 +203,7 @@ def create_strategy(data: StrategyCreate, db: Session = Depends(get_db)):
         timeframe=data.timeframe or "15m",
         position_usdt=data.position_usdt,
         max_position_pct=data.max_position_pct,
+        risk_per_trade_pct=data.risk_per_trade_pct,
         leverage=data.leverage,
         take_profit_pct=data.take_profit_pct,
         stop_loss_pct=data.stop_loss_pct,
@@ -267,6 +269,8 @@ def update_strategy(strategy_id: int, data: StrategyUpdate, db: Session = Depend
         s.position_usdt = data.position_usdt
     if data.max_position_pct is not None:
         s.max_position_pct = data.max_position_pct
+    if data.risk_per_trade_pct is not None:
+        s.risk_per_trade_pct = data.risk_per_trade_pct
     if data.leverage is not None:
         s.leverage = data.leverage
     if data.take_profit_pct is not None:
