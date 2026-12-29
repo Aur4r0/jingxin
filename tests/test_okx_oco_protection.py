@@ -1,0 +1,328 @@
+"""Offline tests: OKX OCO TP/SL, net-mode reduceOnly, and orphaned protection order cleanup."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+
+import ccxt
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.adapters.base import MarketSpecs
+from app.adapters.okx import OKXAdapter
+from app.exceptions import ExchangeConnectionError
+from app.execution.context import ExecutionContext
+from app.execution.order_service import order_service
+from app.execution.order_state import OrderState, ProtectionState
+from app.execution.result import ExecutionStatus
+from app.execution.runner import execute_open_with_adapter
+from app.models import Base, ExecutionIntent, ProtectionOrder, RiskEvent, Strategy, StrategyLog
+from app.risk.account_limits import account_risk_coordinator
+from app.time_utils import utc_now, utc_now_naive
+
+SYMBOL = "BTC-USDT-SWAP"
+SCOPE = ("okx", "demo", "acct")
+
+
+class FakeOkxClient:
+    """In-memory OKX algo endpoint; `net` rejects posSide, `reject` fails matching payloads."""
+
+    def __init__(self, *, net=False, reject=None):
+        self.net = net
+        self.reject = reject or (lambda p: None)
+        self.sent: list[dict] = []
+        self.algos: list[dict] = []
+        self.cancel_requests: list[list[dict]] = []
+        self.uncancellable: set[str] = set()
+
+    def amount_to_precision(self, symbol, amount):
+        return f"{amount:g}"
+
+    def privatePostTradeOrderAlgo(self, payload):
+        self.sent.append(dict(payload))
+        if self.net and "posSide" in payload:
+            raise ccxt.BadRequest('okx {"code":"1","data":[{"sCode":"51000","sMsg":"Parameter posSide error"}]}')
+        exc = self.reject(payload)
+        if exc is not None:
+            raise exc
+        algo_id = f"algo-{len(self.sent)}"
+        self.add(algo_id, **payload)
+        return {"code": "0", "data": [{"algoId": algo_id, "sCode": "0"}]}
+
+    def add(self, algo_id, **fields):
+        self.algos.append({"instId": SYMBOL, "posSide": "net", "state": "live", "actualSz": "0", **fields, "algoId": algo_id})
+
+    def privateGetTradePendingAlgoOrders(self, query):
+        return {"data": [a for a in self.algos if a["ordType"] == query["ordType"]]}
+
+    def privatePostTradeCancelAlgos(self, items):
+        self.cancel_requests.append(items)
+        data = []
+        for item in items:
+            ok = item["algoId"] not in self.uncancellable
+            data.append({"algoId": item["algoId"], "sCode": "0" if ok else "51400"})
+            if ok:
+                self.algos = [a for a in self.algos if a["algoId"] != item["algoId"]]
+        return {"code": "0" if all(d["sCode"] == "0" for d in data) else "2", "data": data}
+
+
+def make_adapter(client, positions=()):
+    adapter = object.__new__(OKXAdapter)
+    adapter._client = client
+    adapter._ensure_markets = MagicMock()
+    adapter.fetch_positions = MagicMock(return_value=list(positions))
+    return adapter
+
+
+class OkxOcoPayloadTests(unittest.TestCase):
+    def place(self, client, side="long"):
+        return make_adapter(client).place_tp_sl(
+            SYMBOL, side, Decimal("2"), Decimal("110"), Decimal("95"),
+            tp_client_order_id="cidT", sl_client_order_id="cidS",
+        )
+
+    def test_hedge_mode_sends_one_oco_with_pos_side(self):
+        client = FakeOkxClient()
+        res = self.place(client)
+        self.assertEqual(client.sent, [{
+            "instId": SYMBOL, "tdMode": "isolated", "side": "sell", "posSide": "long", "ordType": "oco", "sz": "2",
+            "tpTriggerPx": "110", "tpOrdPx": "-1", "tpTriggerPxType": "last",
+            "slTriggerPx": "95", "slOrdPx": "-1", "slTriggerPxType": "last", "algoClOrdId": "cidT",
+        }])
+        self.assertEqual((res["tp_order_id"], res["sl_order_id"]), ("algo-1", "algo-1"))
+        self.assertEqual((res["tp_client_order_id"], res["sl_client_order_id"]), ("cidT", "cidT"))
+
+    def test_net_mode_oco_is_reduce_only(self):
+        client = FakeOkxClient(net=True)
+        self.place(client, side="short")
+        accepted = client.sent[-1]
+        self.assertEqual(len(client.algos), 1)
+        self.assertNotIn("posSide", accepted)
+        self.assertIs(accepted["reduceOnly"], True)
+        self.assertEqual((accepted["ordType"], accepted["side"]), ("oco", "buy"))
+
+    def test_net_mode_single_leg_is_reduce_only(self):
+        client = FakeOkxClient(net=True)
+        res = make_adapter(client).place_single_protection(SYMBOL, "long", "sl", Decimal("1"), Decimal("95"))
+        self.assertEqual(res["status"], "active")
+        accepted = client.sent[-1]
+        self.assertIs(accepted["reduceOnly"], True)
+        self.assertEqual(accepted["ordType"], "conditional")
+        self.assertNotIn("tpTriggerPx", accepted)
+
+    def test_rejected_take_profit_still_leaves_a_stop_loss(self):
+        client = FakeOkxClient(reject=lambda p: ccxt.InvalidOrder("51279 bad TP") if "tpTriggerPx" in p else None)
+        res = self.place(client)
+        self.assertEqual(res["tp_order_id"], "")
+        self.assertTrue(res["sl_order_id"])
+        self.assertEqual(res["sl_client_order_id"], "cidS")
+        self.assertFalse(res["tp_unknown"] or res["sl_unknown"])
+
+    def test_missing_algo_id_is_unknown_and_not_resubmitted(self):
+        client = FakeOkxClient()
+        client.privatePostTradeOrderAlgo = MagicMock(return_value={"code": "0", "data": [{"sCode": "0"}]})
+        res = self.place(client)
+        self.assertTrue(res["tp_unknown"] and res["sl_unknown"])
+        client.privatePostTradeOrderAlgo.assert_called_once()
+
+    def test_position_display_reads_oco_prices(self):
+        client = FakeOkxClient()
+        self.place(client)
+        adapter = make_adapter(client)
+        self.assertEqual(adapter.fetch_pending_tpsl_map(), {(SYMBOL, "long"): (110.0, 95.0)})
+        self.assertEqual(adapter.fetch_position_tpsl(SYMBOL, "long"), (110.0, 95.0))
+
+    def test_legacy_module_uses_oco_and_does_not_resubmit_on_timeout(self):
+        from app import exchange
+
+        client = FakeOkxClient(net=True)
+        with patch.object(exchange, "get_exchange", return_value=client):
+            res = exchange.place_tp_sl(SYMBOL, "long", 2, 110, 95)
+            self.assertEqual(res["tp_order_id"], res["sl_order_id"])
+            self.assertIs(client.sent[-1]["reduceOnly"], True)
+            self.assertEqual(exchange.fetch_position_tpsl(SYMBOL, "long"), (110.0, 95.0))
+
+            client = FakeOkxClient(reject=lambda p: ccxt.RequestTimeout("timeout"))
+            exchange.get_exchange.return_value = client
+            self.assertEqual(exchange.place_tp_sl(SYMBOL, "long", 2, 110, 95), {"tp_order_id": "", "sl_order_id": ""})
+            self.assertEqual(len(client.sent), 1)
+
+
+class OrphanProtectionCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.engine = create_engine(
+            f"sqlite:///{os.path.join(self._tmp.name, 'oco.db')}", connect_args={"check_same_thread": False}
+        )
+        Base.metadata.create_all(bind=self.engine)
+        self.db = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)()
+        self.client = FakeOkxClient()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+        self._tmp.cleanup()
+
+    def seed(self, intent_id="old", *, legs=(("tp", "tp-1"), ("sl", "sl-1")), age_seconds=600):
+        """A PROTECTED intent holding pre-upgrade separate TP and SL orders."""
+        intent = ExecutionIntent(
+            intent_id=intent_id, idempotency_key=f"k-{intent_id}", client_order_id=f"c-{intent_id}",
+            exchange=SCOPE[0], environment=SCOPE[1], account_id=SCOPE[2], strategy_id=1, symbol=SYMBOL,
+            action="open_long", side="long", order_state=OrderState.FILLED.value,
+            protection_state=ProtectionState.PROTECTED.value, requested_quantity="2", filled_quantity="2",
+            planned_price="100", tp_price="110", sl_price="95",
+        )
+        self.db.add(intent)
+        self.db.flush()
+        for leg, oid in legs:
+            self.db.add(ProtectionOrder(
+                intent_id=intent_id, exchange=SCOPE[0], environment=SCOPE[1], account_id=SCOPE[2],
+                symbol=SYMBOL, side="long", leg=leg, exchange_order_id=oid, quantity="2", status="ACTIVE",
+                created_at=utc_now_naive() - timedelta(seconds=age_seconds),
+            ))
+        self.db.commit()
+        return intent
+
+    def add_live(self, algo_id, leg="sl"):
+        self.client.add(algo_id, ordType="conditional", posSide="long", sz="2", **{f"{leg}TriggerPx": "95"})
+
+    def live_ids(self):
+        return {a["algoId"] for a in self.client.algos}
+
+    def cleanup(self, adapter):
+        return order_service.cleanup_orphan_protection(self.db, scope=SCOPE, adapter=adapter)
+
+    def statuses(self):
+        self.db.expire_all()
+        return {r.exchange_order_id: r.status for r in self.db.query(ProtectionOrder).all()}
+
+    def test_recovery_job_cancels_leftover_leg_but_not_manual_orders(self):
+        intent = self.seed()
+        self.add_live("sl-1")
+        self.add_live("manual-sl")
+        order_service.recover_unfinished_intents(self.db, lambda *a: make_adapter(self.client))
+        self.assertEqual(self.live_ids(), {"manual-sl"})
+        self.assertEqual(self.statuses(), {"tp-1": "CANCELLED", "sl-1": "CANCELLED"})
+        self.assertEqual(intent.protection_state, ProtectionState.CANCELLED.value)
+
+    def test_open_position_keeps_its_protection(self):
+        self.seed()
+        self.add_live("sl-1")
+        held = [{"symbol": SYMBOL, "side": "long", "contracts": 2}]
+        self.assertEqual(self.cleanup(make_adapter(self.client, held)), [])
+        self.assertEqual(self.client.cancel_requests, [])
+
+    def test_position_visible_on_second_read_is_not_stripped(self):
+        self.seed()
+        self.add_live("sl-1")
+        adapter = make_adapter(self.client)
+        adapter.fetch_positions.side_effect = [[], [{"symbol": SYMBOL, "side": "long", "contracts": 2}]]
+        self.assertEqual(self.cleanup(adapter), [])
+        self.assertEqual(self.client.cancel_requests, [])
+        self.assertEqual(self.statuses()["sl-1"], "ACTIVE")
+
+    def test_recent_protection_is_left_alone(self):
+        self.seed(age_seconds=5)
+        self.add_live("sl-1")
+        adapter = make_adapter(self.client)
+        self.assertEqual(self.cleanup(adapter), [])
+        self.assertEqual(self.client.cancel_requests, [])
+        self.assertEqual(self.statuses()["sl-1"], "ACTIVE")
+
+    def test_query_failure_keeps_rows_open(self):
+        self.seed()
+        self.add_live("sl-1")
+        adapter = make_adapter(self.client)
+        adapter.fetch_protection_orders = MagicMock(side_effect=ExchangeConnectionError("down"))
+        self.assertEqual(len(self.cleanup(adapter)), 1)
+        self.assertEqual(self.statuses(), {"tp-1": "ACTIVE", "sl-1": "ACTIVE"})
+        self.assertEqual(self.db.query(RiskEvent).filter_by(event_type="orphan_protection_cleanup_failed").count(), 1)
+
+    def test_unconfirmed_cancel_stays_open_and_is_retried(self):
+        intent = self.seed()
+        self.add_live("tp-1", leg="tp")
+        self.add_live("sl-1")
+        self.client.uncancellable = {"sl-1"}
+        self.assertEqual(len(self.cleanup(make_adapter(self.client))), 1)
+        self.assertEqual(self.statuses(), {"tp-1": "CANCELLED", "sl-1": "ACTIVE"})
+        self.assertEqual(intent.protection_state, ProtectionState.PROTECTED.value)
+
+        self.client.uncancellable = set()
+        self.assertEqual(self.cleanup(make_adapter(self.client)), [])
+        self.assertEqual(self.live_ids(), set())
+        self.assertEqual(self.statuses()["sl-1"], "CANCELLED")
+
+    def test_reconcile_on_flat_position_cancels_on_exchange(self):
+        intent = self.seed()
+        self.add_live("sl-1")
+        state = order_service.reconcile_protection(self.db, intent, make_adapter(self.client))
+        self.assertEqual(state, ProtectionState.CANCELLED)
+        self.assertEqual(self.live_ids(), set())
+
+    def test_reconcile_on_flat_position_blocks_when_cancel_fails(self):
+        intent = self.seed()
+        self.add_live("sl-1")
+        self.client.uncancellable = {"sl-1"}
+        state = order_service.reconcile_protection(self.db, intent, make_adapter(self.client))
+        self.assertEqual(state, ProtectionState.UNKNOWN)
+        self.assertEqual(self.statuses()["sl-1"], "ACTIVE")
+
+    def test_cancels_in_batches_of_ten(self):
+        legs = [("sl", f"sl-{i}") for i in range(12)]
+        self.seed(legs=legs)
+        for _, oid in legs:
+            self.add_live(oid)
+        self.assertEqual(self.cleanup(make_adapter(self.client)), [])
+        self.assertEqual([len(b) for b in self.client.cancel_requests], [10, 2])
+        self.assertEqual(self.live_ids(), set())
+
+    def open_new_long(self, adapter):
+        strategy = Strategy(
+            name="S", enabled=True, exchange="okx", execution_environment="demo", prompt_template="t",
+            symbols_json='["BTC-USDT-SWAP"]', position_usdt=200.0, leverage=2,
+        )
+        self.db.add(strategy)
+        self.db.commit()
+        adapter.get_market_specs = MagicMock(return_value=MarketSpecs(
+            "okx", SYMBOL, "BTC/USDT:USDT", "BTC", "USDT", "USDT", "linear",
+            Decimal("1"), Decimal("0.1"), Decimal("0.1"), Decimal("0.1"),
+        ))
+        adapter.fetch_open_orders = MagicMock(return_value=[])
+        adapter.place_order = MagicMock(side_effect=lambda sym, side, qty, *a, **k: {
+            "id": "ord-new", "status": "closed", "filled": float(qty), "amount": float(qty), "average": 100.0,
+        })
+        self.addCleanup(account_risk_coordinator.clear_all)
+        return execute_open_with_adapter(
+            self.db, context=ExecutionContext(*SCOPE, strategy.id, "ex-1", "v1", utc_now()), adapter=adapter,
+            strategy=strategy, symbol=SYMBOL, side="long", current_price=100.0, equity=10000.0, live_positions=[],
+            log=StrategyLog(strategy_id=strategy.id, symbol=SYMBOL), ai_tp_price=110.0, ai_sl_price=95.0,
+            confidence=90, signal_candle_ts=1700000000, ledger_sync_confirmed=True,
+        )
+
+    def test_new_open_first_removes_leftover_order(self):
+        self.seed()
+        self.add_live("sl-1")
+        adapter = make_adapter(self.client)
+        res = self.open_new_long(adapter)
+        self.assertEqual(res.status, ExecutionStatus.SUCCESS, res.error_message)
+        adapter.place_order.assert_called_once()
+        self.assertEqual([a["ordType"] for a in self.client.algos], ["oco"])
+
+    def test_new_open_is_refused_while_leftover_order_remains(self):
+        self.seed()
+        self.add_live("sl-1")
+        self.client.uncancellable = {"sl-1"}
+        adapter = make_adapter(self.client)
+        res = self.open_new_long(adapter)
+        self.assertEqual(res.status, ExecutionStatus.DATA_ERROR)
+        self.assertIn("残留", res.error_message)
+        adapter.place_order.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

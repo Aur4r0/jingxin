@@ -541,6 +541,17 @@ def execute_open_with_adapter(
             log.execution_status = ExecutionStatus.RISK_REJECTED.value
             return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.RISK_REJECTED, action=side, error_message=msg)
 
+        # A leftover TP/SL from a closed position would hit the new one, so it must be gone first.
+        orphan_errors = order_service.cleanup_orphan_protection(
+            db, scope=context.account_scope_key, adapter=adapter, symbol=norm_sym
+        )
+        if orphan_errors:
+            msg = f"旧仓位残留的止盈止损单未清理，暂停新开仓: {'；'.join(orphan_errors)}"
+            log.error_message = msg
+            log.risk_result = "REJECTED"
+            log.execution_status = ExecutionStatus.DATA_ERROR.value
+            return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.DATA_ERROR, action=side, error_message=msg)
+
         # Reserve risk budget immediately while holding account lock (keyed by idempotency_key to prevent leaks!)
         notional_dec = specs.calc_notional_usdt(qty_dec, px_dec)
         res = account_risk_coordinator.reserve(

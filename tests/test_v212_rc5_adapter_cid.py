@@ -73,8 +73,8 @@ class Rc5AdapterClientOrderIdTests(unittest.TestCase):
         accepted_algos: list[dict] = []
         create_calls: list[dict] = []
 
-        def fake_create_order(symbol, order_type, side, amount, params=None):
-            params = dict(params or {})
+        def fake_order_algo(params):
+            params = dict(params)
             create_calls.append(params)
             # Exchange actually accepts the order with algoClOrdId, then response times out!
             algo_id = f"okx-algo-{len(create_calls)}"
@@ -82,7 +82,7 @@ class Rc5AdapterClientOrderIdTests(unittest.TestCase):
                 "algoId": algo_id,
                 "algoClOrdId": params.get("algoClOrdId", ""),
                 "posSide": "long",
-                "sz": str(amount),
+                "sz": params["sz"],
                 "actualSz": "0",
                 "state": "live",
             }
@@ -93,9 +93,10 @@ class Rc5AdapterClientOrderIdTests(unittest.TestCase):
             accepted_algos.append(entry)
             raise ccxt.RequestTimeout("simulated OKX timeout after accept")
 
-        okx._client.create_order.side_effect = fake_create_order
+        okx._client.amount_to_precision.side_effect = lambda _symbol, amount: str(amount)
+        okx._client.privatePostTradeOrderAlgo.side_effect = fake_order_algo
         okx._client.privateGetTradePendingAlgoOrders.side_effect = lambda q: (
-            {"data": list(accepted_algos)} if q.get("ordType") == "conditional" else {"data": []}
+            {"data": list(accepted_algos)} if q.get("ordType") == "oco" else {"data": []}
         )
 
         # 1. attach_protection hits RequestTimeout -> MUST enter UNKNOWN & persist both client_order_ids!
@@ -106,12 +107,13 @@ class Rc5AdapterClientOrderIdTests(unittest.TestCase):
         po_rows = db.query(ProtectionOrder).filter_by(intent_id=intent.intent_id).all()
         self.assertEqual(len(po_rows), 2, "Both TP and SL UNKNOWN ProtectionOrder rows MUST be persisted!")
         self.assertTrue(all(r.status == "UNKNOWN" and r.client_order_id for r in po_rows))
-        self.assertEqual(len(create_calls), 2)
+        self.assertEqual({r.client_order_id for r in po_rows}, {create_calls[0]["algoClOrdId"]})
+        self.assertEqual(len(create_calls), 1, "TP and SL MUST be submitted as one OCO!")
 
         # 2. reconcile_protection finds accepted orders by algoClOrdId -> adopts them with ZERO duplicate orders!
         st2 = order_service.reconcile_protection(db, intent, okx)
         self.assertEqual(st2, ProtectionState.PROTECTED)
-        self.assertEqual(len(create_calls), 2, "MUST NOT submit duplicate OKX protection orders on recovery!")
+        self.assertEqual(len(create_calls), 1, "MUST NOT submit duplicate OKX protection orders on recovery!")
         db.close()
 
     def test_02_binance_place_tp_sl_timeout_preserves_client_order_id_and_reconciles_without_duplicates(self):
