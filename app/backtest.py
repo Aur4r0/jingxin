@@ -175,7 +175,7 @@ def simulate_candles(
     funding_rates: dict[int, float] | None = None,
     signal_fn: Callable[[str, dict, list], dict] | None = None,
     doc_metadata: dict[str, Any] | None = None,
-    rules: dict[str, float] | None = None,
+    rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a deterministic single-symbol rules backtest over OHLCV candles.
 
@@ -186,6 +186,37 @@ def simulate_candles(
     if position_usdt < 1 or initial_equity <= 0:
         raise BacktestError("初始权益与单笔仓位必须为正数")
 
+    from app.strategy_docs import (
+        DEFAULT_TREND_EMA_PERIOD,
+        DEFAULT_TREND_FILTER,
+        DocError,
+        normalize_rule_thresholds,
+    )
+
+    resolved_rules: dict[str, Any] | None = None
+    if rules is not None:
+        try:
+            resolved_rules = normalize_rule_thresholds(rules)
+        except DocError as exc:
+            raise BacktestError(str(exc)) from exc
+
+    trend_filter_enabled = (
+        bool(resolved_rules.get("trend_filter", DEFAULT_TREND_FILTER))
+        if resolved_rules is not None
+        else DEFAULT_TREND_FILTER
+    )
+    trend_ema_period = (
+        int(resolved_rules.get("trend_ema_period", DEFAULT_TREND_EMA_PERIOD))
+        if resolved_rules is not None
+        else DEFAULT_TREND_EMA_PERIOD
+    )
+    effective_warmup_bars = (
+        max(int(warmup_bars), trend_ema_period + 5)
+        if trend_filter_enabled
+        else int(warmup_bars)
+    )
+    indicator_window_size = max(200, trend_ema_period + 50)
+
     tf_ms = None
     try:
         tf_ms = timeframe_to_ms(timeframe)
@@ -193,19 +224,12 @@ def simulate_candles(
         tf_ms = None
 
     cleaned, data_quality = _validate_and_clean_candles(candles, timeframe_ms=tf_ms)
-    if len(cleaned) <= warmup_bars + 1:
-        raise BacktestError(f"历史 K 线数量不足（至少需要 {warmup_bars + 2} 根）")
+    if len(cleaned) <= effective_warmup_bars + 1:
+        raise BacktestError(f"历史 K 线数量不足（至少需要 {effective_warmup_bars + 2} 根）")
 
     taker_rate = float(fee_rate if taker_fee_rate is None else taker_fee_rate)
     maker_rate = float(fee_rate if maker_fee_rate is None else maker_fee_rate)
     slip = max(0.0, float(slippage_bps)) / 10000.0
-    resolved_rules: dict[str, float] | None = None
-    if rules is not None:
-        from app.strategy_docs import DocError, normalize_rule_thresholds
-        try:
-            resolved_rules = normalize_rule_thresholds(rules)
-        except DocError as exc:
-            raise BacktestError(str(exc)) from exc
     if signal_fn is not None:
         strategy_fn = signal_fn
     elif resolved_rules is not None:
@@ -297,9 +321,9 @@ def simulate_candles(
         })
         pos = None
 
-    # Walk EVERY bar from warmup_bars through len(cleaned) - 1 (inclusive! Fixes BT-01!)
+    # Walk EVERY bar from effective_warmup_bars through len(cleaned) - 1 (inclusive! Fixes BT-01!)
     last_idx = len(cleaned) - 1
-    for i in range(warmup_bars, len(cleaned)):
+    for i in range(effective_warmup_bars, len(cleaned)):
         bar = cleaned[i]
         ts, bar_open, high, low, close, _v = (
             int(bar[0]), float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4]), float(bar[5])
@@ -374,8 +398,11 @@ def simulate_candles(
 
         # 6. Decide signal on closed bar i (for execution on bar i + 1 open; never on final bar)
         if i < last_idx:
-            window = cleaned[max(0, i - 199): i + 1]
-            indicators = calc_indicators(window)
+            window = cleaned[max(0, i - (indicator_window_size - 1)): i + 1]
+            if trend_ema_period != DEFAULT_TREND_EMA_PERIOD:
+                indicators = calc_indicators(window, trend_ema_period=trend_ema_period)
+            else:
+                indicators = calc_indicators(window)
             sim_positions = (
                 [{"symbol": symbol, "side": pos.side, "contracts": 1.0}]
                 if pos is not None
@@ -480,6 +507,7 @@ def simulate_candles(
             "fill_timing": "next_bar_open",
             "intrabar_tie_breaker": "stop_loss_first",
             "gap_handling": "fill_at_bar_open",
+            "warmup_bars": effective_warmup_bars,
             "maker_fee_rate": maker_rate,
             "taker_fee_rate": taker_rate,
             "slippage_bps": slippage_bps,
@@ -639,14 +667,14 @@ def run_symbol_backtest(
     min_confidence: int = 0,
     cooldown_bars: int = 0,
     min_rr_ratio: float = 0.0,
-    rules: dict[str, float] | None = None,
+    rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch public OHLCV candles (with optional date range + CandleCache) and run simulate_candles."""
     from app.venues import fetch_public_ohlcv_venue, normalize_exchange
 
     ex = normalize_exchange(exchange)
     doc_meta: dict[str, Any] = {}
-    doc_rules: dict[str, float] | None = None
+    doc_rules: dict[str, Any] | None = None
     if doc_slug:
         try:
             from app.strategy_docs import load_doc
@@ -671,7 +699,12 @@ def run_symbol_backtest(
             start_date=start_date, end_date=end_date,
         )
     else:
-        capped_limit = max(60, min(1000, int(limit)))
+        min_fetch = 60
+        if isinstance(effective_rules, dict) and effective_rules.get("trend_filter") is True:
+            raw_ema = effective_rules.get("trend_ema_period", 50)
+            if isinstance(raw_ema, int) and not isinstance(raw_ema, bool):
+                min_fetch = max(min_fetch, raw_ema + 10)
+        capped_limit = max(min_fetch, min(1000, int(limit)))
         candles = fetch_public_ohlcv_venue(ex, symbol, timeframe=timeframe, limit=capped_limit)
     if not candles:
         raise BacktestError(f"无法获取 {ex.upper()} {symbol} ({timeframe}) 公共历史 K 线，请检查网络或代理设置")

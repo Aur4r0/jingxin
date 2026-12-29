@@ -40,28 +40,48 @@ DEFAULT_RULE_THRESHOLDS: dict[str, float] = {
     "close_bb_pos_short": 35.0,
 }
 
+DEFAULT_MIN_BB_WIDTH_PCT: float = 0.0
+DEFAULT_TREND_FILTER: bool = False
+DEFAULT_TREND_EMA_PERIOD: int = 50
+DEFAULT_SL_BAND_MULTIPLIER: float = 0.30
+
+OPTIONAL_RULE_DEFAULTS: dict[str, Any] = {
+    "min_bb_width_pct": DEFAULT_MIN_BB_WIDTH_PCT,
+    "trend_filter": DEFAULT_TREND_FILTER,
+    "trend_ema_period": DEFAULT_TREND_EMA_PERIOD,
+    "sl_band_multiplier": DEFAULT_SL_BAND_MULTIPLIER,
+}
+
+ALLOWED_RULE_KEYS: frozenset[str] = frozenset(DEFAULT_RULE_THRESHOLDS.keys()) | frozenset(OPTIONAL_RULE_DEFAULTS.keys())
+
 
 class DocError(ValueError):
     """Raised when a strategy document fails parsing or validation."""
 
 
-def normalize_rule_thresholds(raw: dict[str, Any] | None = None) -> dict[str, float]:
-    """Validate and normalize optional pure-rules threshold configuration.
+def normalize_rule_thresholds(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate and normalize optional pure-rules configuration.
 
-    Returns a new dict with all six thresholds filled (defaulting unspecified keys
-    to 80/20/60/40/65/35). Raises DocError on any non-mapping, unknown key,
-    non-numeric/non-finite/bool value, out-of-range value, or inverted pair.
+    Returns a new dict with all six core thresholds filled (defaulting unspecified keys
+    to 80/20/60/40/65/35), plus any explicitly provided optional filter/SL fields:
+    - min_bb_width_pct: float in [0.0, 100.0] (default 0.0)
+    - trend_filter: bool (default False)
+    - trend_ema_period: int in [10, 400] (default 50)
+    - sl_band_multiplier: float in (0.0, 2.0] (default 0.30)
+
+    Raises DocError on any non-mapping, unknown key, wrong type/bool/non-finite value,
+    out-of-range value, or inverted threshold pair.
     """
     if raw is None:
         return dict(DEFAULT_RULE_THRESHOLDS)
     if not isinstance(raw, dict):
         raise DocError("rules 配置块必须为键值映射对象")
 
-    unknown = sorted(set(raw.keys()) - set(DEFAULT_RULE_THRESHOLDS.keys()))
+    unknown = sorted(set(raw.keys()) - ALLOWED_RULE_KEYS)
     if unknown:
         raise DocError(f"rules 配置包含未知字段: {', '.join(unknown)}")
 
-    resolved: dict[str, float] = {}
+    resolved: dict[str, Any] = {}
     for key, default_val in DEFAULT_RULE_THRESHOLDS.items():
         if key not in raw or raw[key] is None:
             resolved[key] = default_val
@@ -99,6 +119,42 @@ def normalize_rule_thresholds(raw: dict[str, Any] | None = None) -> dict[str, fl
             f"不能大于 close_bb_pos_long ({resolved['close_bb_pos_long']:g})"
         )
 
+    # Optional field: min_bb_width_pct (float in [0.0, 100.0])
+    if "min_bb_width_pct" in raw and raw["min_bb_width_pct"] is not None:
+        val = raw["min_bb_width_pct"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise DocError("rules.min_bb_width_pct 必须为 0–100 之间的有限数值，不能为布尔值或字符串")
+        num = float(val)
+        if not math.isfinite(num) or not (0.0 <= num <= 100.0):
+            raise DocError(f"rules.min_bb_width_pct 超出有效范围 [0.0, 100.0]: {val}")
+        resolved["min_bb_width_pct"] = num
+
+    # Optional field: trend_filter (strict bool)
+    if "trend_filter" in raw and raw["trend_filter"] is not None:
+        val = raw["trend_filter"]
+        if not isinstance(val, bool):
+            raise DocError(f"rules.trend_filter 必须为布尔值（true/false）: {val!r}")
+        resolved["trend_filter"] = val
+
+    # Optional field: trend_ema_period (strict int in [10, 400])
+    if "trend_ema_period" in raw and raw["trend_ema_period"] is not None:
+        val = raw["trend_ema_period"]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise DocError(f"rules.trend_ema_period 必须为 [10, 400] 之间的整数: {val!r}")
+        if not (10 <= val <= 400):
+            raise DocError(f"rules.trend_ema_period 超出有效范围 [10, 400]: {val}")
+        resolved["trend_ema_period"] = val
+
+    # Optional field: sl_band_multiplier (float in (0.0, 2.0])
+    if "sl_band_multiplier" in raw and raw["sl_band_multiplier"] is not None:
+        val = raw["sl_band_multiplier"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise DocError("rules.sl_band_multiplier 必须为 (0.0, 2.0] 之间的有限数值，不能为布尔值或字符串")
+        num = float(val)
+        if not math.isfinite(num) or not (0.0 < num <= 2.0):
+            raise DocError(f"rules.sl_band_multiplier 超出有效范围 (0.0, 2.0]: {val}")
+        resolved["sl_band_multiplier"] = num
+
     return resolved
 
 
@@ -128,7 +184,7 @@ class StrategyDoc:
     cooldown_minutes: int = 0
     daily_loss_limit_pct: float = 0.0
     min_rr_ratio: float = 0.0
-    rules: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_RULE_THRESHOLDS))
+    rules: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_RULE_THRESHOLDS))
     prompt: str = ""
     sha256: str = ""
 
