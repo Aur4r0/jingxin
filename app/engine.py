@@ -547,18 +547,17 @@ def _run_strategy_impl(strategy_id: int) -> StrategyExecutionResult | None:
                     exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
                     status=ExecutionStatus.DATA_ERROR, error_message=err_msg,
                 )
-            if not symbols:
-                logger.info(f"Strategy {strategy_id}: 涨幅榜扫描未找到符合条件的币种")
-                return StrategyExecutionResult(
-                    execution_id=ctx.execution_id, strategy_id=strategy.id,
-                    exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
-                    status=ExecutionStatus.HOLD,
-                )
         else:
-            symbols = strategy.symbols
+            symbols = list(strategy.symbols or [])
+
+        # 自动并入当前同作用域且明确归属本策略的活跃持仓币种（去重保序），避免跌出扫描榜后失去平仓评估机会
+        symbols = _merge_held_position_symbols(db, strategy, ctx, symbols)
 
         if not symbols:
-            logger.warning(f"Strategy {strategy_id} has no symbols configured")
+            if strategy.scan_enabled:
+                logger.info(f"Strategy {strategy_id}: 涨幅榜扫描未找到符合条件的币种")
+            else:
+                logger.warning(f"Strategy {strategy_id} has no symbols configured")
             return StrategyExecutionResult(
                 execution_id=ctx.execution_id, strategy_id=strategy.id,
                 exchange=ctx.exchange, environment=ctx.environment, account_id=ctx.account_id,
@@ -784,24 +783,150 @@ def _scan_symbols_for_strategy(strategy: Strategy) -> list[str]:
     return result_symbols
 
 
-def _rules_engine(symbol: str, indicators: dict, all_positions: list) -> dict:
+def _is_valid_position_scope_value(value: str | None) -> bool:
+    v = str(value or "").strip()
+    if not v:
+        return False
+    upper = v.upper()
+    if upper in ("LEGACY", "UNKNOWN") or upper.startswith("UNCONFIGURED:"):
+        return False
+    return True
+
+
+def _merge_held_position_symbols(
+    db,
+    strategy: Strategy,
+    ctx,
+    base_symbols: list[str] | None,
+) -> list[str]:
+    """Merge active held-position symbols belonging to this strategy and scope (deduped, order-preserving).
+
+    Strictly isolates by (ctx.exchange, ctx.environment, ctx.account_id) and strategy_id == strategy.id,
+    excluding LEGACY / UNKNOWN / UNCONFIGURED scopes, other strategies, and zero-size positions.
+    """
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    for raw in base_symbols or []:
+        sym = str(raw or "").strip()
+        if not sym:
+            continue
+        norm = _normalize_symbol(sym)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        merged.append(sym)
+
+    strategy_id = getattr(strategy, "id", None)
+    exchange = str(getattr(ctx, "exchange", "") or "").strip().lower()
+    environment = str(getattr(ctx, "environment", "") or "").strip().lower()
+    account_id = str(getattr(ctx, "account_id", "") or "").strip()
+
+    if (
+        strategy_id is None
+        or not _is_valid_position_scope_value(exchange)
+        or not _is_valid_position_scope_value(environment)
+        or not _is_valid_position_scope_value(account_id)
+    ):
+        return merged
+
+    rows = (
+        db.query(Position)
+        .filter(
+            Position.strategy_id == strategy_id,
+            Position.exchange == exchange,
+            Position.environment == environment,
+            Position.account_id == account_id,
+            Position.exchange != "LEGACY",
+            Position.environment != "LEGACY",
+            Position.account_id != "LEGACY",
+            Position.size > 0,
+        )
+        .order_by(Position.id.asc())
+        .all()
+    )
+
+    added_symbols: list[str] = []
+    for pos in rows:
+        size_val = _to_float(getattr(pos, "size", 0.0), 0.0)
+        if not math.isfinite(size_val) or size_val <= 0:
+            continue
+        if (
+            not _is_valid_position_scope_value(getattr(pos, "exchange", ""))
+            or not _is_valid_position_scope_value(getattr(pos, "environment", ""))
+            or not _is_valid_position_scope_value(getattr(pos, "account_id", ""))
+        ):
+            continue
+        raw_sym = str(getattr(pos, "symbol", "") or "").strip()
+        norm = _normalize_symbol(raw_sym)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        merged.append(norm)
+        added_symbols.append(norm)
+
+    if added_symbols:
+        logger.info(
+            "Strategy %s merged %d same-scope held position symbol(s) into evaluation: %s",
+            strategy_id,
+            len(added_symbols),
+            added_symbols,
+        )
+    return merged
+
+
+def _resolve_strategy_rule_thresholds(strategy: Strategy) -> dict[str, float] | None:
+    """Load optional pure-rules threshold config from the strategy's linked strategy doc (zero DDL)."""
+    doc_slug = str(getattr(strategy, "doc_slug", "") or "").strip()
+    if not doc_slug:
+        return None
+    try:
+        from app.strategy_docs import load_doc
+        doc = load_doc(doc_slug)
+        return dict(doc.rules)
+    except Exception as exc:
+        logger.warning(
+            "Strategy %s failed to load rules thresholds from doc '%s', falling back to defaults: %s",
+            getattr(strategy, "id", "?"),
+            doc_slug,
+            redact_sensitive(exc),
+        )
+        return None
+
+
+def _rules_engine(
+    symbol: str,
+    indicators: dict,
+    all_positions: list,
+    rules: dict | None = None,
+) -> dict:
     """
     Pure rule-based grid-like strategy. No AI required.
 
     Logic (Bollinger Band grid):
     - BB position 0–100 maps the price between lower and upper band.
-    - Zones:
-        * bb_pos <= 20  → oversold zone → look to LONG (or close short)
-        * bb_pos >= 80  → overbought zone → look to SHORT (or close long)
-        * 30 < bb_pos < 70 → neutral → hold
-    - RSI confirmation: RSI < 40 for long entries, RSI > 60 for short entries.
+    - Zones (default thresholds 80/20/60/40/65/35, customizable via `rules`):
+        * bb_pos <= bb_low   → oversold zone → look to LONG (or close short)
+        * bb_pos >= bb_high  → overbought zone → look to SHORT (or close long)
+        * neutral zone       → hold
+    - RSI confirmation: RSI <= rsi_low for long entries, RSI >= rsi_high for short entries.
     - TP/SL derived from Bollinger Bands:
         Long : TP = bb_middle, SL = bb_lower - (bb_middle - bb_lower) * 0.3
         Short: TP = bb_middle, SL = bb_upper + (bb_upper - bb_middle) * 0.3
     - If already holding a position:
-        * Long and bb_pos >= 65 → close_long
-        * Short and bb_pos <= 35 → close_short
+        * Long and bb_pos >= close_bb_pos_long → close_long
+        * Short and bb_pos <= close_bb_pos_short → close_short
     """
+    from app.strategy_docs import DEFAULT_RULE_THRESHOLDS, normalize_rule_thresholds
+
+    cfg = normalize_rule_thresholds(rules) if rules is not None else DEFAULT_RULE_THRESHOLDS
+    bb_high = cfg["bb_high"]
+    bb_low = cfg["bb_low"]
+    rsi_high = cfg["rsi_high"]
+    rsi_low = cfg["rsi_low"]
+    close_bb_pos_long = cfg["close_bb_pos_long"]
+    close_bb_pos_short = cfg["close_bb_pos_short"]
+
     bb_pos    = _to_float(indicators.get("bb_position"), 50.0)
     rsi       = _to_float(indicators.get("rsi"), 50.0)
     bb_upper  = _to_float(indicators.get("bb_upper"), 0.0)
@@ -811,17 +936,18 @@ def _rules_engine(symbol: str, indicators: dict, all_positions: list) -> dict:
 
     # Check existing position for this symbol
     cur_side = None
+    norm_symbol = _normalize_symbol(symbol)
     for p in all_positions:
-        if p.get("symbol") == symbol and abs(_to_float(p.get("contracts"), 0)) > 0:
+        if _normalize_symbol(p.get("symbol", "")) == norm_symbol and abs(_to_float(p.get("contracts"), 0)) > 0:
             cur_side = _normalize_side(p.get("side", ""))
             break
 
     # Close signals take priority
-    if cur_side == "long" and bb_pos >= 65:
+    if cur_side == "long" and bb_pos >= close_bb_pos_long:
         return {"action": "close_long", "confidence": 70,
                 "reasoning": f"布林带位置 {bb_pos:.1f} 回到中轨上方，多单止盈平仓",
                 "tp_price": None, "sl_price": None}
-    if cur_side == "short" and bb_pos <= 35:
+    if cur_side == "short" and bb_pos <= close_bb_pos_short:
         return {"action": "close_short", "confidence": 70,
                 "reasoning": f"布林带位置 {bb_pos:.1f} 回到中轨下方，空单止盈平仓",
                 "tp_price": None, "sl_price": None}
@@ -841,19 +967,19 @@ def _rules_engine(symbol: str, indicators: dict, all_positions: list) -> dict:
     band_width = bb_upper - bb_lower
 
     # Short entry: overbought zone (preserve full precision; tick-size quantization happens at execution)
-    if bb_pos >= 80 and rsi >= 60:
+    if bb_pos >= bb_high and rsi >= rsi_high:
         tp = bb_middle
         sl = bb_upper + band_width * 0.3
         return {"action": "short", "confidence": 75,
-                "reasoning": f"布林带位置 {bb_pos:.1f} ≥ 80，RSI={rsi:.1f} 超买，网格做空，TP={tp} SL={sl}",
+                "reasoning": f"布林带位置 {bb_pos:.1f} ≥ {bb_high:g}，RSI={rsi:.1f} 超买，网格做空，TP={tp} SL={sl}",
                 "tp_price": tp, "sl_price": sl}
 
     # Long entry: oversold zone
-    if bb_pos <= 20 and rsi <= 40:
+    if bb_pos <= bb_low and rsi <= rsi_low:
         tp = bb_middle
         sl = bb_lower - band_width * 0.3
         return {"action": "long", "confidence": 75,
-                "reasoning": f"布林带位置 {bb_pos:.1f} ≤ 20，RSI={rsi:.1f} 超卖，网格做多，TP={tp} SL={sl}",
+                "reasoning": f"布林带位置 {bb_pos:.1f} ≤ {bb_low:g}，RSI={rsi:.1f} 超卖，网格做多，TP={tp} SL={sl}",
                 "tp_price": tp, "sl_price": sl}
 
     return {"action": "hold", "confidence": 55,
@@ -1001,7 +1127,8 @@ def _run_strategy_for_symbol(
         use_ai = True
 
     if not use_ai:
-        ai_result = _rules_engine(symbol, indicators, all_positions)
+        rule_thresholds = _resolve_strategy_rule_thresholds(strategy)
+        ai_result = _rules_engine(symbol, indicators, all_positions, rules=rule_thresholds)
         prompt = ""  # 纯规则模式不发送 Prompt
     else:
         ai_result = call_ai(strategy, prompt)
