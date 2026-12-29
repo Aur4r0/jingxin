@@ -55,7 +55,8 @@ class BacktestUnitTests(unittest.TestCase):
 
     def test_simulate_candles_respects_min_rr_filter(self):
         candles = _oscillating_candles(160)
-        strict = simulate_candles(candles, min_rr_ratio=10.0)
+        # With ddof=0 BB + Wilder RSI, 2 extreme trough bars reach RR ~10.x; use 20.0 to verify full rejection.
+        strict = simulate_candles(candles, min_rr_ratio=20.0)
         self.assertEqual(strict["total_trades"], 0)
         self.assertGreater(strict["rejected_counts"].get("low_rr_ratio", 0), 0)
 
