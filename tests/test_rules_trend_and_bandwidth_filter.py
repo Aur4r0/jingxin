@@ -28,7 +28,7 @@ from sqlalchemy.orm import sessionmaker
 from app.adapters.base import ExchangeAdapter, MarketSpecs
 from app.backtest import BacktestError, run_symbol_backtest, simulate_candles
 from app.config import encrypt_value
-from app.engine import _rules_engine, run_strategy
+from app.engine import _resolve_trend_direction, _rules_engine, run_strategy
 from app.execution.result import ExecutionStatus
 from app.indicators import calc_indicators
 from app.models import Base, Strategy, StrategyLog, SystemConfig
@@ -39,6 +39,8 @@ from app.strategy_docs import (
     DEFAULT_SL_BAND_MULTIPLIER,
     DEFAULT_TREND_EMA_PERIOD,
     DEFAULT_TREND_FILTER,
+    DEFAULT_TREND_SLOPE_BARS,
+    DEFAULT_TREND_SLOPE_THRESHOLD_PCT,
     DocError,
     StrategyDoc,
     load_doc,
@@ -168,6 +170,8 @@ class TestRulesConfigValidation(unittest.TestCase):
         self.assertEqual(DEFAULT_MIN_BB_WIDTH_PCT, 0.0)
         self.assertIs(DEFAULT_TREND_FILTER, False)
         self.assertEqual(DEFAULT_TREND_EMA_PERIOD, 50)
+        self.assertEqual(DEFAULT_TREND_SLOPE_BARS, 5)
+        self.assertEqual(DEFAULT_TREND_SLOPE_THRESHOLD_PCT, 0.5)
         self.assertEqual(DEFAULT_SL_BAND_MULTIPLIER, 0.30)
 
         # Legacy doc without new fields stays 100% identical to DEFAULT_RULE_THRESHOLDS
@@ -180,12 +184,16 @@ class TestRulesConfigValidation(unittest.TestCase):
             "  min_bb_width_pct: 1.25\n"
             "  trend_filter: true\n"
             "  trend_ema_period: 80\n"
+            "  trend_slope_bars: 12\n"
+            "  trend_slope_threshold_pct: 0.75\n"
             "  sl_band_multiplier: 0.15\n"
         )
         doc = parse_doc_text(md, fallback_slug="loop5-test")
         self.assertEqual(doc.rules["min_bb_width_pct"], 1.25)
         self.assertIs(doc.rules["trend_filter"], True)
         self.assertEqual(doc.rules["trend_ema_period"], 80)
+        self.assertEqual(doc.rules["trend_slope_bars"], 12)
+        self.assertEqual(doc.rules["trend_slope_threshold_pct"], 0.75)
         self.assertEqual(doc.rules["sl_band_multiplier"], 0.15)
         # Core thresholds still filled with defaults
         self.assertEqual(doc.rules["bb_high"], 80.0)
@@ -203,22 +211,30 @@ class TestRulesConfigValidation(unittest.TestCase):
             "min_bb_width_pct": 0.0,
             "trend_filter": False,
             "trend_ema_period": 10,
+            "trend_slope_bars": 2,
+            "trend_slope_threshold_pct": 0.0,
             "sl_band_multiplier": 0.001,
         })
         self.assertEqual(low_cfg["min_bb_width_pct"], 0.0)
         self.assertIs(low_cfg["trend_filter"], False)
         self.assertEqual(low_cfg["trend_ema_period"], 10)
+        self.assertEqual(low_cfg["trend_slope_bars"], 2)
+        self.assertEqual(low_cfg["trend_slope_threshold_pct"], 0.0)
         self.assertEqual(low_cfg["sl_band_multiplier"], 0.001)
 
         high_cfg = normalize_rule_thresholds({
             "min_bb_width_pct": 100.0,
             "trend_filter": True,
             "trend_ema_period": 400,
+            "trend_slope_bars": 50,
+            "trend_slope_threshold_pct": 20.0,
             "sl_band_multiplier": 2.0,
         })
         self.assertEqual(high_cfg["min_bb_width_pct"], 100.0)
         self.assertIs(high_cfg["trend_filter"], True)
         self.assertEqual(high_cfg["trend_ema_period"], 400)
+        self.assertEqual(high_cfg["trend_slope_bars"], 50)
+        self.assertEqual(high_cfg["trend_slope_threshold_pct"], 20.0)
         self.assertEqual(high_cfg["sl_band_multiplier"], 2.0)
 
     def test_invalid_new_fields_strictly_rejected(self):
@@ -249,6 +265,27 @@ class TestRulesConfigValidation(unittest.TestCase):
             {"trend_ema_period": float("nan")},
             {"trend_ema_period": float("inf")},
             {"trend_ema_period": "50"},
+            # trend_slope_bars
+            {"trend_slope_bars": True},
+            {"trend_slope_bars": False},
+            {"trend_slope_bars": 1},
+            {"trend_slope_bars": 0},
+            {"trend_slope_bars": -5},
+            {"trend_slope_bars": 51},
+            {"trend_slope_bars": 5.0},
+            {"trend_slope_bars": 5.5},
+            {"trend_slope_bars": float("nan")},
+            {"trend_slope_bars": float("inf")},
+            {"trend_slope_bars": "5"},
+            # trend_slope_threshold_pct
+            {"trend_slope_threshold_pct": True},
+            {"trend_slope_threshold_pct": False},
+            {"trend_slope_threshold_pct": -0.01},
+            {"trend_slope_threshold_pct": 20.01},
+            {"trend_slope_threshold_pct": float("nan")},
+            {"trend_slope_threshold_pct": float("inf")},
+            {"trend_slope_threshold_pct": float("-inf")},
+            {"trend_slope_threshold_pct": "0.5"},
             # sl_band_multiplier
             {"sl_band_multiplier": True},
             {"sl_band_multiplier": False},
@@ -270,7 +307,17 @@ class TestRulesConfigValidation(unittest.TestCase):
 
         # Also rejected through simulate_candles as BacktestError
         candles = _oscillating_candles(80)
-        for bad in ({"min_bb_width_pct": -1}, {"trend_filter": "yes"}, {"trend_ema_period": 5}, {"sl_band_multiplier": 0.0}):
+        for bad in (
+            {"min_bb_width_pct": -1},
+            {"trend_filter": "yes"},
+            {"trend_ema_period": 5},
+            {"trend_slope_bars": 1},
+            {"trend_slope_bars": True},
+            {"trend_slope_threshold_pct": -0.1},
+            {"trend_slope_threshold_pct": float("nan")},
+            {"trend_slope_threshold_pct": float("inf")},
+            {"sl_band_multiplier": 0.0},
+        ):
             with self.subTest(backtest_bad=bad):
                 with self.assertRaises(BacktestError):
                     simulate_candles(candles, rules=bad)
@@ -692,6 +739,201 @@ class TestBacktestAndLiveIntegration(unittest.TestCase):
             finally:
                 account_risk_coordinator.clear_all()
                 engine.dispose()
+
+
+class TestTrendSlopeDeadzoneRegression(unittest.TestCase):
+    """Loop 7 regression tests: multi-bar EMA slope deadzone eliminates P0 tautology starvation."""
+
+    @staticmethod
+    def _mixed_regime_candles() -> tuple[list[list[float]], dict[str, tuple[int, int]]]:
+        """Build a continuous multi-regime series:
+        - [0..199]  : ranging oscillation around 100.0 (slow EMA -> slope inside deadzone -> neutral)
+        - [200..319]: strong uptrend with periodic sharp spikes (overbought counter-trend shorts)
+        - [320..439]: strong downtrend with periodic sharp dips (oversold counter-trend longs)
+        """
+        closes: list[float] = []
+        # Segment A: ranging oscillation (bars 0..199)
+        for i in range(200):
+            wave = math.sin(i * 0.55) * 4.5 + math.sin(i * 0.13) * 1.2
+            closes.append(100.0 + wave)
+
+        # Segment B: strong uptrend (bars 200..319) with periodic sharp spikes
+        price = closes[-1]
+        for j in range(120):
+            price += 0.75
+            spike = 5.5 if (j >= 20 and j % 15 == 0) else 0.0
+            closes.append(price + spike)
+
+        # Segment C: strong downtrend (bars 320..439) with periodic sharp dips
+        price = closes[-1]
+        for k in range(120):
+            price -= 0.75
+            dip = -5.5 if (k >= 20 and k % 15 == 0) else 0.0
+            closes.append(max(25.0, price + dip))
+
+        candles = _make_candles(closes)
+        segments = {
+            "ranging": (55, 199),
+            "uptrend": (200, 319),
+            "downtrend": (320, 439),
+        }
+        return candles, segments
+
+    def test_calc_indicators_multi_bar_slope_formula_and_edge_cases(self):
+        closes = [100.0 + i * 0.8 for i in range(80)]
+        candles = _make_candles(closes)
+        ind = calc_indicators(
+            candles,
+            trend_ema_period=20,
+            trend_slope_bars=7,
+            trend_slope_threshold_pct=0.5,
+        )
+        ema_series = pd.Series(closes, dtype=float).ewm(span=20, adjust=False).mean()
+        expected_pct = round(
+            (float(ema_series.iloc[-1]) - float(ema_series.iloc[-8])) / float(ema_series.iloc[-8]) * 100.0,
+            6,
+        )
+        self.assertEqual(ind["trend_slope_bars"], 7)
+        self.assertEqual(ind["ema_slope_pct"], expected_pct)
+        self.assertEqual(ind["trend_ema_slope_pct"], expected_pct)
+        self.assertEqual(ind["trend_direction"], "up")
+
+        # Insufficient bars (len == trend_slope_bars) -> ema_slope_pct is None -> neutral
+        short_candles = _make_candles([100.0 + i for i in range(8)])
+        short_ind = calc_indicators(short_candles, trend_ema_period=20, trend_slope_bars=8)
+        self.assertIsNone(short_ind["ema_slope_pct"])
+        self.assertIsNone(short_ind["trend_ema_slope_pct"])
+        self.assertEqual(short_ind["trend_direction"], "neutral")
+        self.assertEqual(_resolve_trend_direction(short_ind, short_ind["current_price"]), "neutral")
+
+        # Non-positive denominator (zero prices -> ema base == 0.0) -> ema_slope_pct is None -> neutral
+        zero_candles = [[1700000000000 + i * 900_000, 0.0, 0.0, 0.0, 0.0, 100.0] for i in range(15)]
+        zero_ind = calc_indicators(zero_candles, trend_ema_period=5, trend_slope_bars=5)
+        self.assertIsNone(zero_ind["ema_slope_pct"])
+        self.assertEqual(zero_ind["trend_direction"], "neutral")
+
+    def test_resolve_trend_direction_deadzone_and_boundaries(self):
+        # Within deadzone -> neutral (even though price > ema and slope > 0!)
+        self.assertEqual(
+            _resolve_trend_direction({"trend_ema": 100.0, "ema_slope_pct": 0.49}, 105.0, trend_slope_threshold_pct=0.5),
+            "neutral",
+        )
+        self.assertEqual(
+            _resolve_trend_direction({"trend_ema": 100.0, "ema_slope_pct": -0.49}, 95.0, trend_slope_threshold_pct=0.5),
+            "neutral",
+        )
+        # Exact threshold boundary -> up / down
+        self.assertEqual(
+            _resolve_trend_direction({"trend_ema": 100.0, "ema_slope_pct": 0.5}, 105.0, trend_slope_threshold_pct=0.5),
+            "up",
+        )
+        self.assertEqual(
+            _resolve_trend_direction({"trend_ema": 100.0, "ema_slope_pct": -0.5}, 95.0, trend_slope_threshold_pct=0.5),
+            "down",
+        )
+        # EMA crossover transition -> neutral
+        self.assertEqual(
+            _resolve_trend_direction({"trend_ema": 100.0, "ema_slope_pct": 1.5}, 98.0, trend_slope_threshold_pct=0.5),
+            "neutral",
+        )
+        self.assertEqual(
+            _resolve_trend_direction({"trend_ema": 100.0, "ema_slope_pct": -1.5}, 102.0, trend_slope_threshold_pct=0.5),
+            "neutral",
+        )
+        # Explicit ema_slope_pct=None must NOT fall back to single-bar trend_ema_prev
+        self.assertEqual(
+            _resolve_trend_direction(
+                {"trend_ema": 100.0, "trend_ema_prev": 90.0, "ema_slope_pct": None},
+                105.0,
+                trend_slope_threshold_pct=0.5,
+            ),
+            "neutral",
+        )
+
+    def test_mixed_regime_simulate_candles_no_starvation_and_precise_counter_trend_blocking(self):
+        candles, segments = self._mixed_regime_candles()
+        rules_on = {
+            "trend_filter": True,
+            "trend_ema_period": 50,
+            "trend_slope_bars": 5,
+            "trend_slope_threshold_pct": 0.5,
+        }
+        rules_off = {
+            "trend_filter": False,
+            "trend_ema_period": 50,
+            "trend_slope_bars": 5,
+            "trend_slope_threshold_pct": 0.5,
+        }
+
+        # Inspect trend_direction distribution across all post-warmup bars
+        dir_by_open_ts: dict[int, str] = {}
+        counts = {"up": 0, "down": 0, "neutral": 0}
+        for i in range(55, len(candles) - 1):
+            window = candles[max(0, i - 199): i + 1]
+            ind = calc_indicators(
+                window,
+                trend_ema_period=50,
+                trend_slope_bars=5,
+                trend_slope_threshold_pct=0.5,
+            )
+            direction = _resolve_trend_direction(ind, ind["current_price"], trend_slope_threshold_pct=0.5)
+            counts[direction] += 1
+            # Signal decided on bar i executes on bar i + 1 open_ts
+            dir_by_open_ts[int(candles[i + 1][0])] = direction
+
+        total_eval = sum(counts.values())
+        neutral_ratio = counts["neutral"] / total_eval
+        self.assertGreater(neutral_ratio, 0.20, f"Expected substantial neutral ratio in mixed series, got {counts}")
+        self.assertGreater(counts["up"], 20, f"Expected strong uptrend bars, got {counts}")
+        self.assertGreater(counts["down"], 20, f"Expected strong downtrend bars, got {counts}")
+
+        res_on = simulate_candles(candles, symbol="BTC-USDT-SWAP", rules=rules_on, warmup_bars=55)
+        res_off = simulate_candles(candles, symbol="BTC-USDT-SWAP", rules=rules_off, warmup_bars=55)
+
+        # Must NOT starve: total_trades > 0 when trend_filter=True
+        self.assertGreater(res_on["total_trades"], 0, "trend_filter=True must not starve trades in ranging market")
+
+        # Ranging segment trades occur even with trend_filter=True
+        r_start_ts = int(candles[segments["ranging"][0]][0])
+        r_end_ts = int(candles[segments["ranging"][1]][0])
+        ranging_trades_on = [t for t in res_on["trades"] if r_start_ts <= t["open_ts"] <= r_end_ts]
+        self.assertGreater(len(ranging_trades_on), 0, "Expected trades during ranging/neutral regime")
+
+        # Strong uptrend: counter-trend shorts occur when filter is OFF, and ZERO occur on 'up' bars when ON
+        up_shorts_off = [t for t in res_off["trades"] if t["side"] == "short" and dir_by_open_ts.get(t["open_ts"]) == "up"]
+        up_shorts_on = [t for t in res_on["trades"] if t["side"] == "short" and dir_by_open_ts.get(t["open_ts"]) == "up"]
+        self.assertGreater(len(up_shorts_off), 0, "Expected counter-trend shorts in uptrend when trend_filter=False")
+        self.assertEqual(len(up_shorts_on), 0, "trend_filter=True must block counter-trend shorts during 'up' bars")
+
+        # Strong downtrend: counter-trend longs occur when filter is OFF, and ZERO occur on 'down' bars when ON
+        down_longs_off = [t for t in res_off["trades"] if t["side"] == "long" and dir_by_open_ts.get(t["open_ts"]) == "down"]
+        down_longs_on = [t for t in res_on["trades"] if t["side"] == "long" and dir_by_open_ts.get(t["open_ts"]) == "down"]
+        self.assertGreater(len(down_longs_off), 0, "Expected counter-trend longs in downtrend when trend_filter=False")
+        self.assertEqual(len(down_longs_on), 0, "trend_filter=True must block counter-trend longs during 'down' bars")
+
+    def test_large_trend_slope_bars_warmup_and_no_lookahead(self):
+        # trend_ema_period=30, trend_slope_bars=25 => effective_warmup_bars = 55 => needs >= 57 bars
+        rules = {
+            "trend_filter": True,
+            "trend_ema_period": 30,
+            "trend_slope_bars": 25,
+            "trend_slope_threshold_pct": 0.4,
+        }
+        with self.assertRaises(BacktestError):
+            simulate_candles(_oscillating_candles(56), rules=rules)
+
+        base_candles = _oscillating_candles(120)
+        mutated_candles = [list(c) for c in base_candles]
+        for idx in range(86, 120):
+            mutated_candles[idx][1] *= 2.2
+            mutated_candles[idx][2] *= 2.2
+            mutated_candles[idx][3] *= 2.2
+            mutated_candles[idx][4] *= 2.2
+
+        res_base = simulate_candles(base_candles, rules=rules)
+        res_mut = simulate_candles(mutated_candles, rules=rules)
+        self.assertEqual(res_base["execution_model"]["warmup_bars"], 55)
+        self.assertEqual(res_base["equity_curve"][:31], res_mut["equity_curve"][:31])
 
 
 if __name__ == "__main__":

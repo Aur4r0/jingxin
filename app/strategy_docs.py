@@ -43,12 +43,16 @@ DEFAULT_RULE_THRESHOLDS: dict[str, float] = {
 DEFAULT_MIN_BB_WIDTH_PCT: float = 0.0
 DEFAULT_TREND_FILTER: bool = False
 DEFAULT_TREND_EMA_PERIOD: int = 50
+DEFAULT_TREND_SLOPE_BARS: int = 5
+DEFAULT_TREND_SLOPE_THRESHOLD_PCT: float = 0.5
 DEFAULT_SL_BAND_MULTIPLIER: float = 0.30
 
 OPTIONAL_RULE_DEFAULTS: dict[str, Any] = {
     "min_bb_width_pct": DEFAULT_MIN_BB_WIDTH_PCT,
     "trend_filter": DEFAULT_TREND_FILTER,
     "trend_ema_period": DEFAULT_TREND_EMA_PERIOD,
+    "trend_slope_bars": DEFAULT_TREND_SLOPE_BARS,
+    "trend_slope_threshold_pct": DEFAULT_TREND_SLOPE_THRESHOLD_PCT,
     "sl_band_multiplier": DEFAULT_SL_BAND_MULTIPLIER,
 }
 
@@ -67,6 +71,8 @@ def normalize_rule_thresholds(raw: dict[str, Any] | None = None) -> dict[str, An
     - min_bb_width_pct: float in [0.0, 100.0] (default 0.0)
     - trend_filter: bool (default False)
     - trend_ema_period: int in [10, 400] (default 50)
+    - trend_slope_bars: int in [2, 50] (default 5)
+    - trend_slope_threshold_pct: float in [0.0, 20.0] (default 0.5)
     - sl_band_multiplier: float in (0.0, 2.0] (default 0.30)
 
     Raises DocError on any non-mapping, unknown key, wrong type/bool/non-finite value,
@@ -144,6 +150,25 @@ def normalize_rule_thresholds(raw: dict[str, Any] | None = None) -> dict[str, An
         if not (10 <= val <= 400):
             raise DocError(f"rules.trend_ema_period 超出有效范围 [10, 400]: {val}")
         resolved["trend_ema_period"] = val
+
+    # Optional field: trend_slope_bars (strict int in [2, 50])
+    if "trend_slope_bars" in raw and raw["trend_slope_bars"] is not None:
+        val = raw["trend_slope_bars"]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise DocError(f"rules.trend_slope_bars 必须为 [2, 50] 之间的整数: {val!r}")
+        if not (2 <= val <= 50):
+            raise DocError(f"rules.trend_slope_bars 超出有效范围 [2, 50]: {val}")
+        resolved["trend_slope_bars"] = val
+
+    # Optional field: trend_slope_threshold_pct (float in [0.0, 20.0])
+    if "trend_slope_threshold_pct" in raw and raw["trend_slope_threshold_pct"] is not None:
+        val = raw["trend_slope_threshold_pct"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise DocError("rules.trend_slope_threshold_pct 必须为 [0.0, 20.0] 之间的有限数值，不能为布尔值或字符串")
+        num = float(val)
+        if not math.isfinite(num) or not (0.0 <= num <= 20.0):
+            raise DocError(f"rules.trend_slope_threshold_pct 超出有效范围 [0.0, 20.0]: {val}")
+        resolved["trend_slope_threshold_pct"] = num
 
     # Optional field: sl_band_multiplier (float in (0.0, 2.0])
     if "sl_band_multiplier" in raw and raw["sl_band_multiplier"] is not None:

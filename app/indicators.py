@@ -44,11 +44,19 @@ def _price_fmt(val) -> str:
     return f"{v:.{decimals}f}"
 
 
-def calc_indicators(candles: list, *, trend_ema_period: int = 50) -> dict:
+def calc_indicators(
+    candles: list,
+    *,
+    trend_ema_period: int = 50,
+    trend_slope_bars: int = 5,
+    trend_slope_threshold_pct: float = 0.5,
+) -> dict:
     """
     Calculate technical indicators from OHLCV candles.
     candles: list of [timestamp, open, high, low, close, volume]
     trend_ema_period: EMA span for trend direction filter (default 50).
+    trend_slope_bars: Multi-bar lookback window for EMA slope percentage (default 5).
+    trend_slope_threshold_pct: Deadzone threshold (%) for EMA slope trend classification (default 0.5).
     Returns dict with indicator values.
     """
     if not candles or len(candles) < 5:
@@ -208,24 +216,41 @@ def calc_indicators(candles: list, *, trend_ema_period: int = 50) -> dict:
     else:
         result["trend_20"] = "震荡"
 
-    # Trend EMA for directional filter (default EMA-50, customizable via trend_ema_period)
+    # Trend EMA for directional filter (default EMA-50, multi-bar slope deadzone)
     ema_period = max(2, int(trend_ema_period))
+    slope_bars = max(2, int(trend_slope_bars))
+    slope_thresh = max(0.0, _safe_float(trend_slope_threshold_pct, 0.5))
     trend_ema_series = df["close"].ewm(span=ema_period, adjust=False).mean()
-    ema_curr_raw = _safe_float(trend_ema_series.iloc[-1], current_price)
+    ema_curr_val = float(trend_ema_series.iloc[-1])
+    ema_curr_raw = _safe_float(ema_curr_val, current_price)
     ema_prev_raw = _safe_float(trend_ema_series.iloc[-2], ema_curr_raw)
-    ema_slope_raw = ema_curr_raw - ema_prev_raw
-    ema_slope_pct = (ema_slope_raw / ema_prev_raw * 100.0) if ema_prev_raw > 0 else 0.0
+
+    ema_slope_pct: float | None = None
+    ema_slope_diff: float | None = None
+    if len(trend_ema_series) > slope_bars:
+        ema_base_val = float(trend_ema_series.iloc[-1 - slope_bars])
+        if math.isfinite(ema_curr_val) and math.isfinite(ema_base_val) and ema_base_val > 0.0:
+            raw_diff = ema_curr_val - ema_base_val
+            raw_pct = (raw_diff / ema_base_val) * 100.0
+            if math.isfinite(raw_pct):
+                ema_slope_diff = round(raw_diff, 8)
+                ema_slope_pct = round(raw_pct, 6)
 
     result["trend_ema"] = round(ema_curr_raw, 8)
     result["trend_ema_prev"] = round(ema_prev_raw, 8)
     result["trend_ema_period"] = ema_period
-    result["trend_ema_slope"] = round(ema_slope_raw, 8)
-    result["trend_ema_slope_pct"] = round(_safe_float(ema_slope_pct, 0.0), 6)
-    result["trend_ema_ready"] = bool(len(df) >= ema_period)
-    if current_price > ema_curr_raw and ema_curr_raw > ema_prev_raw:
-        result["trend_direction"] = "up"
-    elif current_price < ema_curr_raw and ema_curr_raw < ema_prev_raw:
-        result["trend_direction"] = "down"
+    result["trend_slope_bars"] = slope_bars
+    result["trend_ema_slope"] = ema_slope_diff
+    result["trend_ema_slope_pct"] = ema_slope_pct
+    result["ema_slope_pct"] = ema_slope_pct
+    result["trend_ema_ready"] = bool(len(df) >= max(ema_period, slope_bars + 1))
+    if ema_slope_pct is not None and ema_curr_raw > 0.0:
+        if ema_slope_pct >= slope_thresh and current_price > ema_curr_raw:
+            result["trend_direction"] = "up"
+        elif ema_slope_pct <= -slope_thresh and current_price < ema_curr_raw:
+            result["trend_direction"] = "down"
+        else:
+            result["trend_direction"] = "neutral"
     else:
         result["trend_direction"] = "neutral"
 
