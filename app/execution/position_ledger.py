@@ -220,12 +220,25 @@ def record_intent_fills(
 
     if dedup_qty > 0:
         final_qty = max(dedup_qty, reported_filled, stored_filled)
-        final_avg = (dedup_notional / dedup_qty) if dedup_notional > 0 else (reported_avg or stored_avg)
         final_fee = max(dedup_fee, reported_fee, stored_fee)
     else:
         final_qty = max(reported_filled, stored_filled)
-        final_avg = reported_avg if reported_avg is not None else stored_avg
         final_fee = max(reported_fee, stored_fee)
+
+    # Select average price strictly from the source matching `final_qty` so stale
+    # out-of-order snapshots or incomplete `trades` subsets never overwrite a fresher average.
+    final_avg: Decimal | None = None
+    if dedup_qty > 0 and dedup_qty >= final_qty - _EPS and dedup_notional > 0:
+        final_avg = dedup_notional / dedup_qty
+    elif reported_filled > 0 and reported_filled >= final_qty - _EPS and reported_avg is not None:
+        if reported_filled > stored_filled + _EPS or stored_avg is None:
+            final_avg = reported_avg
+        else:
+            final_avg = stored_avg
+    elif stored_filled > 0 and stored_filled >= final_qty - _EPS and stored_avg is not None:
+        final_avg = stored_avg
+    else:
+        final_avg = stored_avg if stored_avg is not None else reported_avg
 
     return final_qty, final_avg, final_fee
 
@@ -254,6 +267,45 @@ def _confirmed_intent_qty(
     return max(dedup_qty, ex_qty)
 
 
+def _classify_external_fill(ef: ExecutionFill, norm_side: str) -> str | None:
+    """Classify an uncorrelated ExecutionFill relative to `norm_side` ('long'|'short').
+
+    Returns 'open', 'close', or None (if fill belongs to the opposite hedge side).
+    """
+    pos_side = str(ef.position_side or "").strip().lower()
+    if pos_side in ("long", "short") and pos_side != norm_side:
+        return None
+
+    subtype = str(ef.subtype or "").strip()
+    if norm_side == "long":
+        if subtype == "3":
+            return "open"
+        if subtype in ("5", "100", "104", "125"):
+            return "close"
+        if subtype in ("4", "6", "101", "105", "126"):
+            return None
+    elif norm_side == "short":
+        if subtype == "4":
+            return "open"
+        if subtype in ("6", "101", "105", "126"):
+            return "close"
+        if subtype in ("3", "5", "100", "104", "125"):
+            return None
+
+    fill_side = str(ef.side or "").strip().lower()
+    if norm_side == "long":
+        if fill_side == "buy":
+            return "open"
+        if fill_side == "sell":
+            return "close"
+    elif norm_side == "short":
+        if fill_side == "sell":
+            return "open"
+        if fill_side == "buy":
+            return "close"
+    return None
+
+
 def _compute_scope_symbol_side_ledger(
     db,
     *,
@@ -262,10 +314,15 @@ def _compute_scope_symbol_side_ledger(
     account_id: str,
     symbol: str,
     side: str,
-) -> tuple[dict[int, Decimal], dict[int, str], bool]:
+) -> tuple[dict[int, Decimal], dict[int, str], bool, Decimal, bool]:
     """Compute provable remaining contracts and open-epoch batch_id per strategy for (scope, symbol, side).
 
-    Returns (provable_remaining_by_strategy, batch_id_by_strategy, has_any_intents).
+    Chronologically merges:
+    - Local ExecutionIntent open/close fills
+    - Correlated ProtectionOrder (TP/SL) fills
+    - External / manual ExecutionFill rows (uncorrelated to local intents or protection orders)
+
+    Returns (provable_remaining_by_strategy, batch_id_by_strategy, has_any_intents, manual_rem, attribution_uncertain).
     """
     norm_sym = to_canonical_swap_symbol(symbol)
     norm_side = norm_pos_side(side)
@@ -284,7 +341,7 @@ def _compute_scope_symbol_side_ledger(
         .all()
     )
     if not intents:
-        return {}, {}, False
+        return {}, {}, False, Decimal("0"), False
 
     intent_ids = [i.intent_id for i in intents]
     dedup_fills_by_intent: dict[str, Decimal] = {}
@@ -293,25 +350,27 @@ def _compute_scope_symbol_side_ledger(
             to_decimal(row.quantity, default=Decimal("0"))
         )
 
-    oids = {str(i.exchange_order_id).strip() for i in intents if i.exchange_order_id}
+    all_scope_fills = (
+        db.query(ExecutionFill)
+        .filter(
+            ExecutionFill.exchange == exchange,
+            ExecutionFill.environment == environment,
+            ExecutionFill.account_key == account_id,
+            ExecutionFill.symbol == norm_sym,
+        )
+        .order_by(ExecutionFill.filled_at.asc(), ExecutionFill.id.asc())
+        .all()
+    )
+
+    intent_oids = {str(i.exchange_order_id).strip() for i in intents if i.exchange_order_id}
     ex_fills_by_oid: dict[str, Decimal] = {}
-    if oids:
-        for ef in (
-            db.query(ExecutionFill)
-            .filter(
-                ExecutionFill.exchange == exchange,
-                ExecutionFill.environment == environment,
-                ExecutionFill.account_key == account_id,
-                ExecutionFill.symbol == norm_sym,
-                ExecutionFill.order_id.in_(list(oids)),
-            )
-            .all()
-        ):
+    for ef in all_scope_fills:
+        if ef.order_id in intent_oids:
             ex_fills_by_oid[ef.order_id] = ex_fills_by_oid.get(ef.order_id, Decimal("0")) + abs(
                 to_decimal(ef.contracts, default=Decimal("0"))
             )
 
-    # Also account for any filled ProtectionOrder (TP/SL hit) correlated via ExecutionFill or status=FILLED
+    # Correlated ProtectionOrder (TP/SL hit) rows
     prot_rows = (
         db.query(ProtectionOrder)
         .filter(
@@ -325,69 +384,113 @@ def _compute_scope_symbol_side_ledger(
         .all()
     )
     intent_strategy_map = {i.intent_id: int(i.strategy_id) for i in intents if i.strategy_id is not None}
-    prot_closed_by_strategy: dict[int, Decimal] = {}
     prot_oids = {str(p.exchange_order_id).strip(): p for p in prot_rows if p.exchange_order_id}
-    if prot_oids:
-        seen_prot_oids: set[str] = set()
-        for ef in (
-            db.query(ExecutionFill)
-            .filter(
-                ExecutionFill.exchange == exchange,
-                ExecutionFill.environment == environment,
-                ExecutionFill.account_key == account_id,
-                ExecutionFill.symbol == norm_sym,
-                ExecutionFill.order_id.in_(list(prot_oids.keys())),
-            )
-            .all()
-        ):
-            po = prot_oids.get(ef.order_id)
-            if po is None:
-                continue
-            sid = intent_strategy_map.get(po.intent_id)
-            if sid is None:
-                continue
-            seen_prot_oids.add(ef.order_id)
-            prot_closed_by_strategy[sid] = prot_closed_by_strategy.get(sid, Decimal("0")) + abs(
-                to_decimal(ef.contracts, default=Decimal("0"))
-            )
-        for p in prot_rows:
-            if p.status == "FILLED" and p.exchange_order_id not in seen_prot_oids:
-                sid = intent_strategy_map.get(p.intent_id)
-                if sid is not None:
-                    prot_closed_by_strategy[sid] = prot_closed_by_strategy.get(sid, Decimal("0")) + abs(
-                        to_decimal(p.quantity, default=Decimal("0"))
-                    )
 
-    # Walk intents chronologically per strategy to track running balance and current open-epoch batch ID
-    running_rem: dict[int, Decimal] = {}
-    epoch_open_ids: dict[int, list[str]] = {}
+    # Build unified chronological event stream: (ts, kind_priority, seq_id, event_kind, sid, qty, ref_id)
+    # kind_priority breaks same-timestamp ties naturally:
+    #   0: local_open, 1: local_close / prot_close, 2: external_close, 3: external_open
+    events: list[tuple[datetime, int, int, str, int | None, Decimal, str]] = []
+    epoch_zero = datetime(1970, 1, 1)
 
     for it in intents:
         sid = int(it.strategy_id)
         qty = _confirmed_intent_qty(it, dedup_fills_by_intent, ex_fills_by_oid)
         if qty <= 0:
             continue
-        cur = running_rem.get(sid, Decimal("0"))
+        ts = it.created_at or epoch_zero
         if it.action in ("open_long", "open_short"):
-            if cur <= _EPS:
-                epoch_open_ids[sid] = [it.intent_id]
-            else:
-                epoch_open_ids.setdefault(sid, []).append(it.intent_id)
-            running_rem[sid] = cur + qty
+            events.append((ts, 0, int(it.id or 0), "local_open", sid, qty, it.intent_id))
         elif it.action in ("close_long", "close_short"):
-            new_cur = max(Decimal("0"), cur - qty)
-            running_rem[sid] = new_cur
-            if new_cur <= _EPS:
-                running_rem[sid] = Decimal("0")
-                epoch_open_ids[sid] = []
+            events.append((ts, 1, int(it.id or 0), "local_close", sid, qty, it.intent_id))
 
-    # Subtract any correlated TP/SL protection fills
-    for sid, prot_closed in prot_closed_by_strategy.items():
-        if prot_closed > 0 and sid in running_rem:
-            new_cur = max(Decimal("0"), running_rem[sid] - prot_closed)
+    seen_prot_oids: set[str] = set()
+    for ef in all_scope_fills:
+        qty = abs(to_decimal(ef.contracts, default=Decimal("0")))
+        if qty <= 0:
+            continue
+        ts = ef.filled_at or epoch_zero
+        if ef.order_id in intent_oids:
+            continue  # Already accounted for via ExecutionIntent
+        if ef.order_id in prot_oids:
+            po = prot_oids[ef.order_id]
+            sid = intent_strategy_map.get(po.intent_id)
+            if sid is not None:
+                seen_prot_oids.add(ef.order_id)
+                events.append((ts, 1, int(ef.id or 0), "prot_close", sid, qty, po.intent_id))
+            continue
+
+        ext_kind = _classify_external_fill(ef, norm_side)
+        if ext_kind == "close":
+            events.append((ts, 2, int(ef.id or 0), "external_close", None, qty, ef.fill_id))
+        elif ext_kind == "open":
+            events.append((ts, 3, int(ef.id or 0), "external_open", None, qty, ef.fill_id))
+
+    for po in prot_rows:
+        if po.status == "FILLED" and po.exchange_order_id not in seen_prot_oids:
+            sid = intent_strategy_map.get(po.intent_id)
+            qty = abs(to_decimal(po.quantity, default=Decimal("0")))
+            if sid is not None and qty > 0:
+                ts = po.updated_at or po.created_at or epoch_zero
+                events.append((ts, 1, int(po.id or 0), "prot_close", sid, qty, po.intent_id))
+
+    events.sort(key=lambda e: (e[0], e[1], e[2]))
+
+    running_rem: dict[int, Decimal] = {}
+    epoch_open_ids: dict[int, list[str]] = {}
+    manual_rem = Decimal("0")
+    attribution_uncertain = False
+
+    for _, _, _, kind, sid, qty, ref_id in events:
+        if kind == "local_open" and sid is not None:
+            cur = running_rem.get(sid, Decimal("0"))
+            if cur <= _EPS:
+                epoch_open_ids[sid] = [ref_id]
+            else:
+                epoch_open_ids.setdefault(sid, []).append(ref_id)
+            running_rem[sid] = cur + qty
+
+        elif kind in ("local_close", "prot_close") and sid is not None:
+            cur = running_rem.get(sid, Decimal("0"))
+            new_cur = max(Decimal("0"), cur - qty)
             running_rem[sid] = new_cur if new_cur > _EPS else Decimal("0")
             if running_rem[sid] <= _EPS:
                 epoch_open_ids[sid] = []
+            if sum(running_rem.values(), Decimal("0")) <= _EPS and manual_rem <= _EPS:
+                attribution_uncertain = False
+
+        elif kind == "external_open":
+            manual_rem += qty
+
+        elif kind == "external_close":
+            active_sids = [s for s, q in running_rem.items() if q > _EPS]
+            strat_total = sum((running_rem[s] for s in active_sids), Decimal("0"))
+            combined_total = strat_total + manual_rem
+
+            if strat_total <= _EPS:
+                # Only manual position existed -> simply reduce manual balance
+                manual_rem = max(Decimal("0"), manual_rem - qty)
+                if manual_rem <= _EPS:
+                    manual_rem = Decimal("0")
+                    attribution_uncertain = False
+            elif qty + _EPS >= combined_total:
+                # External close flattened the ENTIRE open position (all strategies + manual):
+                # settle every old strategy batch cleanly to 0 so any subsequent manual reopen is 100% manual!
+                for s in active_sids:
+                    running_rem[s] = Decimal("0")
+                    epoch_open_ids[s] = []
+                manual_rem = Decimal("0")
+                attribution_uncertain = False
+            elif manual_rem <= _EPS and len(active_sids) == 1:
+                # Single strategy held all open contracts; external partial close reduces that strategy's balance
+                only_sid = active_sids[0]
+                new_cur = max(Decimal("0"), running_rem[only_sid] - qty)
+                running_rem[only_sid] = new_cur if new_cur > _EPS else Decimal("0")
+                if running_rem[only_sid] <= _EPS:
+                    epoch_open_ids[only_sid] = []
+            else:
+                # External partial close while multiple owners (strategy+manual or multi-strategy) hold contracts:
+                # cannot uniquely prove whose lot was closed -> fail-closed until flattened!
+                attribution_uncertain = True
 
     batch_ids: dict[int, str] = {}
     for sid, open_ids in epoch_open_ids.items():
@@ -396,7 +499,7 @@ def _compute_scope_symbol_side_ledger(
             batch_ids[sid] = f"lot:{digest}"
 
     provable = {sid: q for sid, q in running_rem.items() if q > _EPS}
-    return provable, batch_ids, True
+    return provable, batch_ids, True, manual_rem, attribution_uncertain
 
 
 @dataclass(frozen=True)
@@ -481,7 +584,7 @@ def compute_strategy_position_attribution(
             reason="账户环境或策略归属无效（如 LEGACY/未配置），禁止策略自动平仓，请使用人工或紧急处置",
         )
 
-    provable_map, batch_map, _ = _compute_scope_symbol_side_ledger(
+    provable_map, batch_map, _, manual_rem, attribution_uncertain = _compute_scope_symbol_side_ledger(
         db,
         exchange=exchange,
         environment=environment,
@@ -492,6 +595,27 @@ def compute_strategy_position_attribution(
     my_provable = provable_map.get(int(strategy_id), Decimal("0"))
     other_provable = sum((q for sid, q in provable_map.items() if sid != int(strategy_id)), Decimal("0"))
     batch_id = batch_map.get(int(strategy_id), "")
+
+    if attribution_uncertain:
+        return StrategyAttributionResult(
+            exchange=exchange,
+            environment=environment,
+            account_id=account_id,
+            strategy_id=strategy_id,
+            symbol=norm_sym,
+            side=norm_side,
+            live_qty=live_qty,
+            strategy_provable_qty=my_provable,
+            other_strategies_provable_qty=other_provable,
+            closeable_qty=Decimal("0"),
+            has_external_excess=True,
+            status="ambiguous",
+            position_batch_id=batch_id,
+            reason=(
+                f"{norm_sym} {norm_side} 发生外部部分平仓且同时存在多个归属来源（策略/人工），"
+                "无法证明剩余持仓归属本策略，已暂停策略自动平仓，请人工核对或紧急处置"
+            ),
+        )
 
     if my_provable <= _EPS:
         return StrategyAttributionResult(
@@ -514,7 +638,8 @@ def compute_strategy_position_attribution(
         )
 
     total_provable = my_provable + other_provable
-    if other_provable > _EPS and live_qty + _EPS < total_provable:
+    total_known = total_provable + manual_rem
+    if (other_provable > _EPS or manual_rem > _EPS) and live_qty + _EPS < total_known:
         return StrategyAttributionResult(
             exchange=exchange,
             environment=environment,
@@ -530,9 +655,9 @@ def compute_strategy_position_attribution(
             status="ambiguous",
             position_batch_id=batch_id,
             reason=(
-                f"{norm_sym} {norm_side} 存在多策略共用持仓且交易所剩余量 ({live_qty}) 低于各策略可证明总量 "
-                f"({total_provable}，本策略 {my_provable} + 其他策略 {other_provable})，归属无法唯一切分，"
-                "已暂停策略自动平仓，请人工核对或紧急处置"
+                f"{norm_sym} {norm_side} 存在多来源共用持仓且交易所剩余量 ({live_qty}) 低于已知总量 "
+                f"({total_known}，本策略 {my_provable} + 其他策略 {other_provable} + 外部/人工 {manual_rem})，"
+                "归属无法唯一切分，已暂停策略自动平仓，请人工核对或紧急处置"
             ),
         )
 
@@ -655,7 +780,7 @@ def get_strategy_provable_symbols(
         norm_sym = to_canonical_swap_symbol(row.symbol)
         if not norm_sym or norm_sym in seen:
             continue
-        provable_map, _, _ = _compute_scope_symbol_side_ledger(
+        provable_map, _, _, _, attribution_uncertain = _compute_scope_symbol_side_ledger(
             db,
             exchange=exchange,
             environment=environment,
@@ -663,7 +788,7 @@ def get_strategy_provable_symbols(
             symbol=norm_sym,
             side=row.side,
         )
-        if provable_map.get(int(strategy_id), Decimal("0")) > _EPS:
+        if not attribution_uncertain and provable_map.get(int(strategy_id), Decimal("0")) > _EPS:
             seen.add(norm_sym)
             active_symbols.append(norm_sym)
     return active_symbols
@@ -686,7 +811,7 @@ def resolve_synced_position_strategy_id(
     norm_sym = to_canonical_swap_symbol(symbol)
     norm_side = norm_pos_side(side)
 
-    provable_map, _, has_intents = _compute_scope_symbol_side_ledger(
+    provable_map, _, has_intents, manual_rem, attribution_uncertain = _compute_scope_symbol_side_ledger(
         db,
         exchange=exchange,
         environment=environment,
@@ -696,8 +821,8 @@ def resolve_synced_position_strategy_id(
     )
     if has_intents:
         # Only attribute the synced Position row when a SINGLE strategy uniquely covers the live position
-        # (not already closed, not mixed with manual excess, not mixed with another strategy).
-        if len(provable_map) == 1:
+        # (not already closed, not mixed with manual excess, not mixed with another strategy, not uncertain).
+        if not attribution_uncertain and manual_rem <= _EPS and len(provable_map) == 1:
             sid, qty = next(iter(provable_map.items()))
             if live_size <= qty + _EPS:
                 return sid

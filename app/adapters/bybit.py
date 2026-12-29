@@ -110,7 +110,7 @@ class BybitAdapter(ExchangeAdapter):
     def fetch_order(self, order_id: str, symbol: str, *, client_order_id: str = "") -> dict[str, Any]:
         try:
             ccxt_sym = to_ccxt_swap_symbol(symbol)
-            params: dict[str, Any] = {}
+            params: dict[str, Any] = {"acknowledged": True}
             if client_order_id and not order_id:
                 params["orderLinkId"] = client_order_id
             order = self._client.fetch_order(order_id or None, ccxt_sym, params=params)

@@ -838,90 +838,115 @@ def execute_close_with_adapter(
     except Exception:
         pass
 
-    # Check if there is an unresolved close intent for this (scope, strategy, symbol, side) even if exchange is now flat
-    unresolved_close = (
-        db.query(ExecutionIntent)
-        .filter(
-            ExecutionIntent.exchange == context.exchange,
-            ExecutionIntent.environment == context.environment,
-            ExecutionIntent.account_id == context.account_id,
-            ExecutionIntent.strategy_id == strategy.id,
-            ExecutionIntent.symbol == norm_sym,
-            ExecutionIntent.side == norm_side,
-            ExecutionIntent.action == action,
-            ExecutionIntent.order_state.in_([
-                OrderState.RISK_APPROVED.value,
-                OrderState.SUBMITTING.value,
-                OrderState.SUBMITTED.value,
-                OrderState.PARTIALLY_FILLED.value,
-                OrderState.UNKNOWN.value,
-            ]),
-        )
-        .order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc())
-        .first()
-    )
-
-    attr = compute_strategy_position_attribution(
-        db,
+    close_lock = order_service.get_close_lock(
         exchange=context.exchange,
         environment=context.environment,
         account_id=context.account_id,
         strategy_id=strategy.id,
         symbol=norm_sym,
         side=norm_side,
-        live_positions=live_positions,
     )
 
-    if attr.status == "flat" and unresolved_close is None:
-        log.parsed_action = "hold"
-        extra = f"当前无{norm_side}方向持仓，已忽略平仓指令"
-        log.parsed_reasoning = f"{log.parsed_reasoning}；{extra}" if log.parsed_reasoning else extra
-        log.error_message = ""
-        log.execution_status = ExecutionStatus.HOLD.value
-        log.duration_ms = int((time.monotonic() - t0) * 1000)
-        return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.HOLD, action="hold")
+    with close_lock:
+        # Refresh ORM session state and live exchange positions INSIDE close_lock so concurrent
+        # cross-signal closes atomically observe prior commits and never over-close into manual holdings.
+        db.expire_all()
+        try:
+            fresh_positions = adapter.fetch_positions(norm_sym)
+        except Exception as exc:
+            msg = f"平仓前无法确认实时持仓（Fail Closed 禁止平仓）: {redact_sensitive(exc)}"
+            log.error_message = msg
+            log.risk_result = "DATA_ERROR"
+            log.execution_status = ExecutionStatus.DATA_ERROR.value
+            log.duration_ms = int((time.monotonic() - t0) * 1000)
+            return SymbolExecutionResult(
+                symbol=norm_sym, status=ExecutionStatus.DATA_ERROR, action=action, error_message=msg
+            )
 
-    if unresolved_close is None and (attr.status in ("unattributed", "ambiguous", "invalid_scope") or attr.closeable_qty <= qty_epsilon):
-        reason = attr.reason or f"无法证明 {norm_sym} {norm_side} 持仓归属本策略，已暂停策略自动平仓"
-        log.risk_result = "ATTRIBUTION_UNPROVEN"
-        log.error_message = reason
-        log.execution_status = ExecutionStatus.RISK_REJECTED.value
-        log.order_placed = False
-        log.filled_quantity = 0.0
-        log.duration_ms = int((time.monotonic() - t0) * 1000)
-        db.add(RiskEvent(
+        # Check if there is an unresolved close intent for this (scope, strategy, symbol, side) even if exchange is now flat
+        unresolved_close = (
+            db.query(ExecutionIntent)
+            .filter(
+                ExecutionIntent.exchange == context.exchange,
+                ExecutionIntent.environment == context.environment,
+                ExecutionIntent.account_id == context.account_id,
+                ExecutionIntent.strategy_id == strategy.id,
+                ExecutionIntent.symbol == norm_sym,
+                ExecutionIntent.side == norm_side,
+                ExecutionIntent.action == action,
+                ExecutionIntent.order_state.in_([
+                    OrderState.RISK_APPROVED.value,
+                    OrderState.SUBMITTING.value,
+                    OrderState.SUBMITTED.value,
+                    OrderState.PARTIALLY_FILLED.value,
+                    OrderState.UNKNOWN.value,
+                ]),
+            )
+            .order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc())
+            .first()
+        )
+
+        attr = compute_strategy_position_attribution(
+            db,
             exchange=context.exchange,
             environment=context.environment,
             account_id=context.account_id,
             strategy_id=strategy.id,
-            execution_id=context.execution_id,
-            event_type="close_attribution_blocked",
-            severity="critical" if attr.status == "ambiguous" else "warning",
             symbol=norm_sym,
-            message=reason,
-        ))
-        db.commit()
-        return SymbolExecutionResult(
-            symbol=norm_sym,
-            status=ExecutionStatus.RISK_REJECTED,
-            action=action,
-            error_message=reason,
+            side=norm_side,
+            live_positions=fresh_positions,
         )
 
-    target_qty = attr.closeable_qty
-    outcome = order_service.execute_close_order(
-        db,
-        context=context,
-        adapter=adapter,
-        symbol=norm_sym,
-        side=norm_side,
-        quantity=target_qty,
-        position_batch_id=attr.position_batch_id,
-        signal_candle_ts=signal_candle_ts,
-        pre_live_qty=attr.live_qty,
-        has_external_excess=attr.has_external_excess,
-        qty_epsilon=qty_epsilon,
-    )
+        if attr.status == "flat" and unresolved_close is None:
+            log.parsed_action = "hold"
+            extra = f"当前无{norm_side}方向持仓，已忽略平仓指令"
+            log.parsed_reasoning = f"{log.parsed_reasoning}；{extra}" if log.parsed_reasoning else extra
+            log.error_message = ""
+            log.execution_status = ExecutionStatus.HOLD.value
+            log.duration_ms = int((time.monotonic() - t0) * 1000)
+            return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.HOLD, action="hold")
+
+        if unresolved_close is None and (attr.status in ("unattributed", "ambiguous", "invalid_scope") or attr.closeable_qty <= qty_epsilon):
+            reason = attr.reason or f"无法证明 {norm_sym} {norm_side} 持仓归属本策略，已暂停策略自动平仓"
+            log.risk_result = "ATTRIBUTION_UNPROVEN"
+            log.error_message = reason
+            log.execution_status = ExecutionStatus.RISK_REJECTED.value
+            log.order_placed = False
+            log.filled_quantity = 0.0
+            log.duration_ms = int((time.monotonic() - t0) * 1000)
+            db.add(RiskEvent(
+                exchange=context.exchange,
+                environment=context.environment,
+                account_id=context.account_id,
+                strategy_id=strategy.id,
+                execution_id=context.execution_id,
+                event_type="close_attribution_blocked",
+                severity="critical" if attr.status == "ambiguous" else "warning",
+                symbol=norm_sym,
+                message=reason,
+            ))
+            db.commit()
+            return SymbolExecutionResult(
+                symbol=norm_sym,
+                status=ExecutionStatus.RISK_REJECTED,
+                action=action,
+                error_message=reason,
+            )
+
+        target_qty = attr.closeable_qty
+        outcome = order_service.execute_close_order(
+            db,
+            context=context,
+            adapter=adapter,
+            symbol=norm_sym,
+            side=norm_side,
+            quantity=target_qty,
+            position_batch_id=attr.position_batch_id,
+            signal_candle_ts=signal_candle_ts,
+            pre_live_qty=attr.live_qty,
+            has_external_excess=attr.has_external_excess,
+            qty_epsilon=qty_epsilon,
+        )
 
     log.planned_quantity = float(target_qty) if target_qty > 0 else float(to_decimal(outcome.intent.requested_quantity, default=Decimal("0")))
     log.filled_quantity = float(outcome.filled_quantity)

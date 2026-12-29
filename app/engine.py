@@ -1797,12 +1797,15 @@ def _run_strategy_for_symbol(
                     signal_candle_ts=signal_candle_ts,
                 )
             else:
-                _execute_close(db, strategy, symbol, close_side, all_positions, log)
+                msg = "缺少执行上下文或适配器，已阻断旧路径自动平仓（禁止无归属校验平仓），请人工核对"
+                log.risk_result = "MISSING_EXECUTION_CONTEXT"
+                log.error_message = msg
+                log.execution_status = ExecutionStatus.RISK_REJECTED.value
                 res = SymbolExecutionResult(
                     symbol=symbol,
-                    status=ExecutionStatus.SUCCESS if log.order_placed else ExecutionStatus.HOLD,
+                    status=ExecutionStatus.RISK_REJECTED,
                     action=action,
-                    order_id=log.order_id or "",
+                    error_message=msg,
                 )
     except Exception as e:
         err_text = f"交易执行失败: {redact_sensitive(e)}"

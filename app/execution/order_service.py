@@ -199,10 +199,10 @@ class OrderService:
     """Manages persistent ExecutionIntent lifecycle, idempotency, TP/SL protection, and recovery."""
 
     def __init__(self) -> None:
-        self._close_locks: dict[tuple[str, str, str, int, str, str], threading.Lock] = {}
+        self._close_locks: dict[tuple[str, str, str, int, str, str], threading.RLock] = {}
         self._close_locks_guard = threading.Lock()
 
-    def _get_close_lock(
+    def get_close_lock(
         self,
         *,
         exchange: str,
@@ -211,7 +211,7 @@ class OrderService:
         strategy_id: int | None,
         symbol: str,
         side: str,
-    ) -> threading.Lock:
+    ) -> threading.RLock:
         key = (
             exchange.strip().lower(),
             environment.strip().lower(),
@@ -223,9 +223,11 @@ class OrderService:
         with self._close_locks_guard:
             lk = self._close_locks.get(key)
             if lk is None:
-                lk = threading.Lock()
+                lk = threading.RLock()
                 self._close_locks[key] = lk
             return lk
+
+    _get_close_lock = get_close_lock
 
     def get_or_create_intent(
         self,
@@ -1003,7 +1005,7 @@ class OrderService:
                 intent.exchange_order_id = str(order["id"])
             dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
             filled_qty = max(parsed_filled, dedup_filled)
-            avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+            avg_price = dedup_avg
             fee_usdt = max(parsed_fee, dedup_fee)
             if new_state == OrderState.UNKNOWN and filled_qty > 0 and req_qty > 0 and filled_qty >= req_qty:
                 new_state = OrderState.FILLED
@@ -1249,7 +1251,7 @@ class OrderService:
                 intent.exchange_order_id = str(order["id"])
             dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
             filled_qty = max(parsed_filled, dedup_filled)
-            avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+            avg_price = dedup_avg
             fee_usdt = max(parsed_fee, dedup_fee)
 
             if req_qty > 0 and filled_qty >= req_qty - qty_epsilon and new_state in (
@@ -1570,7 +1572,7 @@ class OrderService:
             intent.exchange_order_id = str((order or {}).get("id") or "") if isinstance(order, dict) else ""
             dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
             filled_qty = max(parsed_filled, dedup_filled)
-            avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+            avg_price = dedup_avg
             fee_usdt = max(parsed_fee, dedup_fee)
 
             # If exchange returned SUBMITTED or UNKNOWN with an order_id, query fetch_order once to resolve fill
@@ -1586,11 +1588,10 @@ class OrderService:
                     if c_state != OrderState.UNKNOWN or new_state == OrderState.UNKNOWN:
                         new_state = c_state
                         rem_cancelled = c_rem_can
+                    prev_filled = filled_qty
                     filled_qty = max(filled_qty, c_parsed_filled, c_dedup_filled)
-                    if c_dedup_avg is not None:
+                    if c_dedup_avg is not None and (filled_qty > prev_filled or avg_price is None):
                         avg_price = c_dedup_avg
-                    elif c_avg is not None:
-                        avg_price = c_avg
                     fee_usdt = max(fee_usdt, c_fee, c_dedup_fee)
                 except Exception as fetch_exc:
                     logger.warning("Close order fill verification query failed: %s", redact_sensitive(fetch_exc))
