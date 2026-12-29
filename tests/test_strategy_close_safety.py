@@ -1415,6 +1415,80 @@ class StrategyCloseSafetyTests(unittest.TestCase):
     def test_scheduled_okx_real_failure_trips_breaker(self):
         self._scheduled_okx_exit(broken=True)
 
+    def _aged_okx_exit(self, proof):
+        from app.adapters.okx import OKXAdapter
+        from app.fill_ledger import store_fills
+
+        class OfflineOKX(_MockCloseExchangeAdapter, OKXAdapter):
+            pass
+
+        symbol = "BTC-USDT-SWAP"
+        ctx = self._ctx(self.s1_id)
+        now = utc_now_naive().replace(microsecond=0)
+        old = now - timedelta(days=92)
+        closed = now - timedelta(days=91)
+        new = now - timedelta(minutes=10)
+
+        def fill(n, oid, at, side):
+            return dict(instId=symbol, ordId=oid, tradeId=str(n), billId=str(n), side=side,
+                        posSide="long", subType="3" if side == "buy" else "5", fillPx="100",
+                        fillSz="2", ts=str(int(at.replace(tzinfo=timezone.utc).timestamp()*1000)))
+
+        rows = [fill(2, "external", closed, "sell"), fill(1, "ex-old", old, "buy")]
+
+        def close(db, adapter):
+            adapter._client.request = lambda *args: {"code": "0", "data": rows}
+            return execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=db.get(Strategy, self.s1_id),
+                symbol=symbol, side="long", live_positions=adapter.positions,
+                log=StrategyLog(strategy_id=self.s1_id, symbol=symbol), signal_candle_ts=5011,
+            )
+
+        with self.Session() as db:
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, intent_id="old")
+            it.created_at = old
+            db.commit()
+            if proof == "cache":
+                store_fills(db, rows, ctx.account_id)
+                db.commit()
+            else:
+                flat = OfflineOKX(ctx, self._creds(), positions=[])
+                with patch("app.execution.position_ledger.utc_now_naive", return_value=closed + timedelta(hours=1)):
+                    self.assertEqual(close(db, flat).status, ExecutionStatus.HOLD)
+                self.assertEqual(flat.close_calls, [])
+        self.engine.dispose()
+        run_sqlite_migrations(self.db_path)
+        with self.Session() as db:
+            if proof == "changed":
+                db.query(ExecutionFill).filter_by(order_id="external").one().contracts = "1"
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, intent_id="new")
+            it.created_at = new
+            db.commit()
+            rows[:] = [fill(3, "ex-new", new, "buy")]
+            pos = dict(symbol=symbol, side="long", contracts=2)
+            if proof != "no_start":
+                pos["info"] = dict(instId=symbol, posSide="long", pos="2", cTime=rows[0]["ts"])
+            adapter = OfflineOKX(ctx, self._creds(), positions=[pos])
+            result = close(db, adapter)
+            if proof == "verified":
+                self.assertEqual(result.status, ExecutionStatus.SUCCESS, result.error_message)
+                self.assertEqual([c["amount"] for c in adapter.close_calls], [Decimal("2")])
+            else:
+                self.assertEqual(adapter.close_calls, [])
+                self.assertEqual(result.status, ExecutionStatus.DATA_ERROR)
+
+    def test_aged_okx_verified_flat_and_new_start(self):
+        self._aged_okx_exit("verified")
+
+    def test_aged_okx_cache_is_not_flat_proof(self):
+        self._aged_okx_exit("cache")
+
+    def test_aged_okx_changed_history_invalidates_proof(self):
+        self._aged_okx_exit("changed")
+
+    def test_aged_okx_missing_new_start_fails_closed(self):
+        self._aged_okx_exit("no_start")
+
     def test_okx_legacy_history_resumes_and_refreshes_before_legal_exit(self):
         from app.adapters.okx import OKXAdapter
         from app.models import CloseFillCheckpoint
