@@ -498,6 +498,36 @@ class ProtectionOrder(Base):
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
 
+class VerifiedFlatHistory(Base):
+    """只在实际回查成交并核对空仓后生成，旧库不得推导填充。"""
+    __tablename__ = "verified_flat_history"
+    exchange = Column(String(20), primary_key=True)
+    environment = Column(String(10), primary_key=True)
+    account_id = Column(String(80), primary_key=True)
+    symbol = Column(String(50), primary_key=True)
+    side = Column(String(10), primary_key=True)
+    cutoff = Column(DateTime, nullable=False)
+    digest = Column(String(64), nullable=False)
+
+
+class CloseFillCheckpoint(Base):
+    """OKX 合约成交连续覆盖区间及尚未完成的向前翻页进度。"""
+    __tablename__ = "close_fill_checkpoints"
+
+    exchange = Column(String(20), primary_key=True)
+    environment = Column(String(10), primary_key=True)
+    account_id = Column(String(80), primary_key=True)
+    symbol = Column(String(50), primary_key=True)
+    origin_ms = Column(Integer, nullable=False)
+    begin_ms = Column(Integer, nullable=False)
+    pending_ms = Column(Integer, nullable=True)
+    pending_head = Column(String(80), nullable=True)
+    verified_head = Column(String(80), nullable=True)
+    after = Column(String(80), nullable=True)
+    version = Column(Integer, nullable=False)
+    __mapper_args__ = {"version_id_col": version}
+
+
 class LedgerSyncState(Base):
     """Persistent scoped ledger sync state per (exchange, environment, account_id) (v2.1.2 P0-01)."""
     __tablename__ = "ledger_sync_states"

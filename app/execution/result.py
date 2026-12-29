@@ -43,6 +43,7 @@ class SymbolExecutionResult:
     order_id: str = ""
     client_order_id: str = ""
     error_message: str = ""
+    fill_sync_pending: bool = False
 
     @property
     def is_system_error(self) -> bool:

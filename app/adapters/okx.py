@@ -160,6 +160,42 @@ class OKXAdapter(ExchangeAdapter):
         except Exception as exc:
             raise classify_ccxt_error(exc, operation="fetch_order") from None
 
+    def fetch_close_fill_pages(
+        self, symbol: str, *, begin_ms: int, after: str | None, through_bill: str | None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """每批最多十页。重查前段时必须找到本轮续查的接缝。"""
+        from app.fill_ledger import parse_fill
+        from app.reconciliation import read
+
+        target = to_canonical_swap_symbol(symbol)
+        params = {"instType": "SWAP", "instId": target, "begin": str(begin_ms), "limit": "100"}
+        rows = []
+        for _ in range(10):
+            if after:
+                params["after"] = after
+            page = read(self._client, "trade/fills-history", params.copy())
+            if len(page) > 100:
+                raise ExchangeConnectionError("OKX 成交分页长度异常")
+            for row in page:
+                bill = str(row.get("billId") or "")
+                if not bill.isdecimal() or (after and int(bill) >= int(after)):
+                    raise ExchangeConnectionError("OKX 成交分页游标缺失或未递减")
+                if row.get("instId") != target or int(row.get("ts")) < begin_ms:
+                    raise ExchangeConnectionError("OKX 成交超出查询范围")
+                rows.append(parse_fill(
+                    row, self.context.account_id, exchange=self.context.exchange,
+                    environment=self.context.environment, source="okx_fills_history",
+                ))
+                after = bill
+            if through_bill is not None:
+                if any(str(row["billId"]) == through_bill for row in page):
+                    return rows, None
+                if len(page) < 100 or int(after) < int(through_bill):
+                    raise ExchangeConnectionError("OKX 历史成交缺少续查边界记录")
+            elif len(page) < 100:
+                return rows, None
+        return rows, after
+
     def fetch_recent_fills(
         self,
         symbol: str,

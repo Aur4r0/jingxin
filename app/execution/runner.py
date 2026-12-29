@@ -434,8 +434,18 @@ def execute_open_with_adapter(
                     )
 
                 sync_ok, sync_kind, sync_msg = sync_symbol_fills_before_close(
-                    db, context=context, adapter=adapter, symbol=norm_sym, side=opposite_side
+                    db, context=context, adapter=adapter, symbol=norm_sym, side=opposite_side,
+                    fresh_positions=fresh_opp_positions,
                 )
+                if not sync_ok and sync_kind == "sync_pending":
+                    log.risk_result = "FILL_SYNC_PENDING"
+                    log.execution_status = ExecutionStatus.PENDING.value
+                    log.order_placed = False
+                    log.filled_quantity = 0.0
+                    log.error_message = sync_msg
+                    return SymbolExecutionResult(
+                        symbol=norm_sym, status=ExecutionStatus.PENDING, action=side, fill_sync_pending=True,
+                    )
                 if not sync_ok:
                     evt_type = "close_fill_sync_unsupported" if sync_kind == "unsupported" else "close_fill_sync_failed"
                     exec_st = ExecutionStatus.RISK_REJECTED if sync_kind == "unsupported" else ExecutionStatus.DATA_ERROR
@@ -886,8 +896,18 @@ def execute_close_with_adapter(
             )
 
         sync_ok, sync_kind, sync_msg = sync_symbol_fills_before_close(
-            db, context=context, adapter=adapter, symbol=norm_sym, side=norm_side
+            db, context=context, adapter=adapter, symbol=norm_sym, side=norm_side,
+            fresh_positions=fresh_positions,
         )
+        if not sync_ok and sync_kind == "sync_pending":
+            log.risk_result = "FILL_SYNC_PENDING"
+            log.execution_status = ExecutionStatus.PENDING.value
+            log.order_placed = False
+            log.filled_quantity = 0.0
+            log.error_message = sync_msg
+            return SymbolExecutionResult(
+                symbol=norm_sym, status=ExecutionStatus.PENDING, action=action, fill_sync_pending=True,
+            )
         if not sync_ok:
             evt_type = "close_fill_sync_unsupported" if sync_kind == "unsupported" else "close_fill_sync_failed"
             exec_st = ExecutionStatus.RISK_REJECTED if sync_kind == "unsupported" else ExecutionStatus.DATA_ERROR

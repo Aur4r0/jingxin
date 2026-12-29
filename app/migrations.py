@@ -202,6 +202,27 @@ def run_sqlite_migrations(db_path: str | Path) -> dict[str, object]:
                     cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
                     added_columns.append(f"{table}.{col_name}")
 
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS verified_flat_history (
+                exchange VARCHAR(20) NOT NULL, environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL, symbol VARCHAR(50) NOT NULL,
+                side VARCHAR(10) NOT NULL, cutoff DATETIME NOT NULL, digest VARCHAR(64) NOT NULL,
+                PRIMARY KEY (exchange, environment, account_id, symbol, side)
+            )
+        """)
+
+        # 旧账本没有逐合约连续覆盖证明，不从已有成交推断初始游标。
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS close_fill_checkpoints (
+                exchange VARCHAR(20) NOT NULL, environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL, symbol VARCHAR(50) NOT NULL,
+                origin_ms INTEGER NOT NULL, begin_ms INTEGER NOT NULL,
+                pending_ms INTEGER, after VARCHAR(80), version INTEGER NOT NULL,
+                pending_head VARCHAR(80), verified_head VARCHAR(80),
+                PRIMARY KEY (exchange, environment, account_id, symbol)
+            )
+        """)
+
         # Ensure v2.1.2 tables exist on upgraded legacy SQLite databases
         cursor.execute(
             """
