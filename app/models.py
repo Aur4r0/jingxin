@@ -183,6 +183,7 @@ class StrategyLog(Base):
     execution_status = Column(String(30), default="")
     candle_ts = Column(Integer, nullable=True)
     indicators_summary_json = Column(Text, default="")
+    market_snapshot = Column(Text, nullable=True)
     risk_result = Column(String(30), default="")
     planned_price = Column(Float, nullable=True)
     fill_price = Column(Float, nullable=True)

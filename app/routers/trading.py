@@ -1,8 +1,11 @@
 """Trading, positions, and logs API routes"""
 
+import json
+import math
+
 from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.models import StrategyLog, Trade, Position, EquitySnapshot, get_db
 from app.schemas import (
@@ -31,6 +34,28 @@ def _fee_cost(order: dict) -> float:
     return _to_float(fee.get("cost"), 0.0)
 
 
+def _safe_optional_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_market_snapshot(raw: str | None) -> dict | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        def _reject_non_finite(token: str):
+            raise ValueError(f"Non-finite JSON token: {token}")
+        parsed = json.loads(raw, parse_constant=_reject_non_finite)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 # ──────────── Strategy Logs ────────────
 
 @router.get("/logs", response_model=list[StrategyLogOut])
@@ -40,7 +65,11 @@ def list_logs(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    q = db.query(StrategyLog).order_by(StrategyLog.id.desc())
+    q = (
+        db.query(StrategyLog)
+        .options(defer(StrategyLog.market_snapshot))
+        .order_by(StrategyLog.id.desc())
+    )
     if strategy_id:
         q = q.filter(StrategyLog.strategy_id == strategy_id)
     total = q.count()
@@ -54,6 +83,36 @@ def logs_count(strategy_id: int | None = None, db: Session = Depends(get_db)):
     if strategy_id:
         q = q.filter(StrategyLog.strategy_id == strategy_id)
     return {"count": q.count()}
+
+
+@router.get("/logs/{log_id}/snapshot")
+def get_log_market_snapshot(log_id: int, db: Session = Depends(get_db)):
+    """Read-only decision market snapshot replay endpoint (empty-safe for legacy logs)."""
+    log = db.query(StrategyLog).filter(StrategyLog.id == log_id).first()
+    if log is None:
+        raise HTTPException(404, "未找到指定的策略日志")
+
+    snapshot = _parse_market_snapshot(getattr(log, "market_snapshot", None))
+    return {
+        "log_id": log.id,
+        "strategy_id": log.strategy_id,
+        "symbol": log.symbol,
+        "exchange": getattr(log, "exchange", "LEGACY") or "LEGACY",
+        "environment": getattr(log, "environment", "LEGACY") or "LEGACY",
+        "execution_id": getattr(log, "execution_id", "") or "",
+        "execution_status": getattr(log, "execution_status", "") or "",
+        "parsed_action": log.parsed_action or "",
+        "parsed_confidence": int(log.parsed_confidence or 0),
+        "parsed_reasoning": log.parsed_reasoning or "",
+        "order_placed": bool(log.order_placed),
+        "order_id": log.order_id or "",
+        "candle_ts": getattr(log, "candle_ts", None),
+        "planned_price": _safe_optional_float(getattr(log, "planned_price", None)),
+        "fill_price": _safe_optional_float(getattr(log, "fill_price", None)),
+        "created_at": log.created_at.isoformat() if log.created_at else None,
+        "has_snapshot": snapshot is not None,
+        "snapshot": snapshot,
+    }
 
 
 # ──────────── Trades ────────────

@@ -54,6 +54,169 @@ AI_TPSL_APPENDIX = """
 - 仅输出 JSON，不要输出其他文本。
 """
 
+MARKET_SNAPSHOT_SCHEMA_VERSION = 1
+MARKET_SNAPSHOT_MAX_CANDLES = 120
+MARKET_SNAPSHOT_MAX_BYTES = 16384
+
+_SNAPSHOT_CORE_INDICATOR_KEYS = (
+    "rsi",
+    "bb_upper",
+    "bb_middle",
+    "bb_lower",
+    "bb_position",
+    "bb_width_pct",
+    "macd",
+    "macd_signal",
+    "macd_histogram",
+    "macd_cross",
+    "avg_volume",
+    "last_volume",
+    "volume_change",
+    "volume_ratio",
+    "volume_trend",
+    "upper_shadow_ratio",
+    "lower_shadow_ratio",
+    "upper_shadow_body_ratio",
+    "change_20_pct",
+    "trend_20",
+)
+
+
+def _sanitize_finite_number(value):
+    """Return finite float, or None for NaN/Inf/booleans/invalid values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _sanitize_snapshot_indicator(value):
+    """Sanitize an indicator value for strict JSON serialization."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(float(value)) else None
+    if isinstance(value, str):
+        return value[:64]
+    return _sanitize_finite_number(value)
+
+
+def _compact_closed_candles(candles, max_candles: int = MARKET_SNAPSHOT_MAX_CANDLES) -> list[list]:
+    """Convert closed OHLCV candles to compact finite [ts, o, h, l, c, v] rows (up to max_candles)."""
+    if not candles or max_candles <= 0:
+        return []
+    tail = list(candles)[-max_candles:]
+    compact: list[list] = []
+    for row in tail:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        ts_num = _sanitize_finite_number(row[0])
+        o_num = _sanitize_finite_number(row[1])
+        h_num = _sanitize_finite_number(row[2])
+        l_num = _sanitize_finite_number(row[3])
+        c_num = _sanitize_finite_number(row[4])
+        if None in (ts_num, o_num, h_num, l_num, c_num):
+            continue
+        v_num = _sanitize_finite_number(row[5])
+        compact.append([
+            int(ts_num),
+            o_num,
+            h_num,
+            l_num,
+            c_num,
+            0.0 if v_num is None else v_num,
+        ])
+    return compact
+
+
+def build_market_snapshot(
+    *,
+    symbol: str,
+    timeframe: str,
+    exchange: str,
+    environment: str,
+    current_price,
+    indicators: dict | None,
+    candles: list | None,
+    candle_ts=None,
+    max_candles: int = MARKET_SNAPSHOT_MAX_CANDLES,
+    max_bytes: int = MARKET_SNAPSHOT_MAX_BYTES,
+) -> str | None:
+    """Safely build compact, strict-JSON market snapshot for StrategyLog replay.
+
+    - Cleans NaN/Inf non-finite numbers (serializes with allow_nan=False).
+    - Keeps at most max_candles (default 120) closed [ts, o, h, l, c, v] rows.
+    - Strictly enforces max_bytes UTF-8 cap by trimming oldest candles if needed.
+    - Never raises: degrades to None on any construction error.
+    """
+    try:
+        if max_bytes <= 0:
+            return None
+
+        clean_price = _sanitize_finite_number(current_price)
+        clean_candle_ts_num = _sanitize_finite_number(candle_ts)
+        clean_candle_ts = int(clean_candle_ts_num) if clean_candle_ts_num is not None else None
+
+        clean_indicators: dict = {}
+        if isinstance(indicators, dict):
+            for key in _SNAPSHOT_CORE_INDICATOR_KEYS:
+                if key in indicators:
+                    clean_indicators[key] = _sanitize_snapshot_indicator(indicators.get(key))
+
+        compact_candles = _compact_closed_candles(candles, max_candles=max_candles)
+
+        payload = {
+            "version": MARKET_SNAPSHOT_SCHEMA_VERSION,
+            "symbol": str(symbol or ""),
+            "timeframe": str(timeframe or ""),
+            "exchange": str(exchange or ""),
+            "environment": str(environment or ""),
+            "candle_ts": clean_candle_ts,
+            "current_price": clean_price,
+            "indicators": clean_indicators,
+            "candles": compact_candles,
+        }
+
+        def _dump(obj: dict) -> str:
+            return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+        raw = _dump(payload)
+        if len(raw.encode("utf-8")) <= max_bytes:
+            return raw
+
+        # Trim oldest candles (keep most recent) via binary search for exact max fit
+        if compact_candles:
+            lo, hi = 0, len(compact_candles) - 1
+            best_raw = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                payload["candles"] = compact_candles[-mid:] if mid > 0 else []
+                candidate = _dump(payload)
+                if len(candidate.encode("utf-8")) <= max_bytes:
+                    best_raw = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best_raw is not None:
+                return best_raw
+
+        # Still over budget even with empty candles: drop indicators as last resort
+        payload["candles"] = []
+        payload["indicators"] = {}
+        raw = _dump(payload)
+        if len(raw.encode("utf-8")) <= max_bytes:
+            return raw
+
+        return None
+    except Exception as exc:
+        logger.warning("Failed to build market_snapshot: %s", redact_sensitive(exc))
+        return None
+
 
 def _to_float(value, default: float = 0.0) -> float:
     try:
@@ -1142,6 +1305,16 @@ def _run_strategy_for_symbol(
         "bb_lower": indicators.get("bb_lower"),
         "current_price": current_price,
     }
+    market_snapshot_json = build_market_snapshot(
+        symbol=symbol,
+        timeframe=timeframe,
+        exchange=venue,
+        environment=context.environment if context else "LEGACY",
+        current_price=current_price,
+        indicators=indicators,
+        candles=candles,
+        candle_ts=signal_candle_ts,
+    )
     log = StrategyLog(
         strategy_id=strategy.id,
         symbol=symbol,
@@ -1152,6 +1325,7 @@ def _run_strategy_for_symbol(
         execution_id=context.execution_id if context else "",
         candle_ts=signal_candle_ts,
         indicators_summary_json=json.dumps(indicators_summary, ensure_ascii=False),
+        market_snapshot=market_snapshot_json,
     )
 
     if ai_result is None:
