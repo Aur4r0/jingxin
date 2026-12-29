@@ -23,6 +23,7 @@ from app.exceptions import (
 from app.execution.context import ExecutionContext
 from app.execution.order_service import build_idempotency_key, order_service
 from app.execution.order_state import OrderState, ProtectionState
+from app.execution.position_ledger import compute_strategy_position_attribution
 from app.execution.result import ExecutionStatus, SymbolExecutionResult
 from app.models import ExecutionIntent, RiskEvent, Strategy, StrategyLog, Trade
 from app.risk.account_limits import account_risk_coordinator
@@ -408,107 +409,96 @@ def execute_open_with_adapter(
                 return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=side, error_message=msg)
 
         if opposite_contracts > qty_epsilon:
-            close_cid = f"jxC{context.execution_id[:10]}{strategy.id}"[:32]
-            try:
-                close_ord = adapter.close_position(norm_sym, opposite_side, opposite_contracts, client_order_id=close_cid)
-            except OrderUnknownError as exc:
-                msg = f"反向平仓超时状态未知（保留原保护单，禁止继续开仓）: {redact_sensitive(exc)}"
-                log.error_message = msg
-                log.execution_status = ExecutionStatus.UNKNOWN.value
-                return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=side, error_message=msg)
-            except Exception as exc:
-                msg = f"反向平仓失败 ({context.exchange} {norm_sym} {opposite_side}): {redact_sensitive(exc)}"
-                log.error_message = msg
-                log.execution_status = ExecutionStatus.ORDER_FAILED.value
-                return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.ORDER_FAILED, action=side, error_message=msg)
-
-            close_dict = close_ord if isinstance(close_ord, dict) else {}
-            close_oid = str(close_dict.get("id") or "")
-            close_status = str(close_dict.get("status") or "").lower()
-            close_filled_raw = close_dict.get("filled")
-            close_filled = to_decimal(close_filled_raw, default=Decimal("0")) if close_filled_raw not in (None, "") else Decimal("0")
-
-            # If fill info is incomplete or still open, query exchange order details
-            if close_oid and (close_filled_raw in (None, "") or close_status in ("open", "submitted", "")):
-                try:
-                    fetched_close = adapter.fetch_order(close_oid, norm_sym, client_order_id=close_cid)
-                    if isinstance(fetched_close, dict):
-                        close_dict = fetched_close
-                        close_status = str(close_dict.get("status") or close_status).lower()
-                        if close_dict.get("filled") not in (None, ""):
-                            close_filled = to_decimal(close_dict.get("filled"), default=Decimal("0"))
-                except Exception as exc:
-                    msg = f"反向平仓成交确认超时（保留原保护单，禁止继续开仓）: {redact_sensitive(exc)}"
-                    log.error_message = msg
-                    log.execution_status = ExecutionStatus.UNKNOWN.value
-                    return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=side, error_message=msg)
-
-            fee_dict = close_dict.get("fee") if isinstance(close_dict.get("fee"), dict) else {}
-            db.add(Trade(
-                strategy_id=strategy.id,
-                symbol=norm_sym,
-                side=opposite_side,
-                action="close",
-                price=float(to_decimal(close_dict.get("average") or close_dict.get("price"), default=px_dec)),
-                quantity=float(close_filled if close_filled > 0 else opposite_contracts),
-                order_id=close_oid,
-                client_order_id=close_cid,
-                pnl=None,
-                status=close_status or "submitted",
-                fee=float(to_decimal((fee_dict or {}).get("cost"), default=Decimal("0"))),
+            opp_attr = compute_strategy_position_attribution(
+                db,
                 exchange=context.exchange,
                 environment=context.environment,
                 account_id=context.account_id,
-                execution_id=context.execution_id,
-            ))
-            db.commit()
-
-            # Verify live remaining opposite position BEFORE cancelling TP/SL or opening new direction!
-            try:
-                post_pos = adapter.fetch_positions(norm_sym)
-            except Exception as exc:
-                msg = f"反向平仓后无法确认剩余仓位（保留原保护单，禁止继续开仓）: {redact_sensitive(exc)}"
-                log.error_message = msg
-                log.execution_status = ExecutionStatus.UNKNOWN.value
-                return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=side, error_message=msg)
-
-            rem = sum(
-                (
-                    abs(to_decimal(pp.get("contracts"), default=Decimal("0")))
-                    for pp in post_pos
-                    if to_canonical_swap_symbol(pp.get("symbol", "")) == norm_sym
-                    and _norm_side(pp.get("side", "")) == opposite_side
-                ),
-                Decimal("0"),
+                strategy_id=strategy.id,
+                symbol=norm_sym,
+                side=opposite_side,
+                live_positions=live_positions,
             )
+            if opp_attr.closeable_qty < opposite_contracts - qty_epsilon:
+                msg = opp_attr.reason or (
+                    f"反向持仓 {norm_sym} {opposite_side}（{opposite_contracts}）含非本策略可证明份额"
+                    f"（本策略可平 {opp_attr.closeable_qty}），已禁止自动反手平仓，请人工核对"
+                )
+                log.error_message = msg
+                log.risk_result = "ATTRIBUTION_UNPROVEN"
+                log.execution_status = ExecutionStatus.RISK_REJECTED.value
+                db.add(RiskEvent(
+                    exchange=context.exchange,
+                    environment=context.environment,
+                    account_id=context.account_id,
+                    strategy_id=strategy.id,
+                    execution_id=context.execution_id,
+                    event_type="close_attribution_blocked",
+                    severity="critical" if opp_attr.status == "ambiguous" else "warning",
+                    symbol=norm_sym,
+                    message=msg,
+                ))
+                db.commit()
+                return SymbolExecutionResult(
+                    symbol=norm_sym,
+                    status=ExecutionStatus.RISK_REJECTED,
+                    action=side,
+                    error_message=msg,
+                )
 
-            if rem > qty_epsilon:
-                # NEVER delete protection orders and NEVER open opposite side while original side remains!
-                if close_status in ("canceled", "cancelled", "expired") and close_filled <= qty_epsilon:
-                    msg = f"反向平仓订单已取消且零成交（剩余 {opposite_side} 仓位 {rem}，已保留保护单并中止反向开仓）"
-                    log.error_message = msg
-                    log.execution_status = ExecutionStatus.CANCELLED.value
-                    return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.CANCELLED, action=side, order_id=close_oid, error_message=msg)
-                if close_filled >= opposite_contracts - qty_epsilon:
-                    msg = f"反向平仓回报全部成交但持仓快照仍有剩余 {rem}（可能存在持仓延迟，已保留保护单并中止反向开仓）"
-                    log.error_message = msg
-                    log.execution_status = ExecutionStatus.UNKNOWN.value
-                    return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=side, order_id=close_oid, error_message=msg)
-                if close_filled > qty_epsilon or rem < opposite_contracts - qty_epsilon:
-                    msg = f"反向平仓仅部分成交（已平 {close_filled}，剩余 {opposite_side} 仓位 {rem}，已保留保护单并禁止继续开仓）"
-                    log.error_message = msg
-                    log.execution_status = ExecutionStatus.PARTIAL_SUCCESS.value
-                    return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.PARTIAL_SUCCESS, action=side, order_id=close_oid, error_message=msg)
-                msg = f"反向平仓零成交（剩余 {opposite_side} 仓位 {rem}，已保留保护单并禁止继续开仓）"
+            close_outcome = order_service.execute_close_order(
+                db,
+                context=context,
+                adapter=adapter,
+                symbol=norm_sym,
+                side=opposite_side,
+                quantity=opp_attr.closeable_qty,
+                position_batch_id=opp_attr.position_batch_id,
+                signal_candle_ts=signal_candle_ts,
+                pre_live_qty=opp_attr.live_qty,
+                has_external_excess=opp_attr.has_external_excess,
+                qty_epsilon=qty_epsilon,
+            )
+            if close_outcome.order_state == OrderState.CANCELLED:
+                msg = close_outcome.error_message or "反向平仓订单已取消且零成交（已保留保护单并中止反向开仓）"
+                log.error_message = msg
+                log.execution_status = ExecutionStatus.CANCELLED.value
+                return SymbolExecutionResult(
+                    symbol=norm_sym, status=ExecutionStatus.CANCELLED, action=side,
+                    order_id=close_outcome.order_id, client_order_id=close_outcome.client_order_id, error_message=msg,
+                )
+            if close_outcome.order_state == OrderState.REJECTED:
+                msg = close_outcome.error_message or f"反向平仓失败 ({context.exchange} {norm_sym} {opposite_side})"
                 log.error_message = msg
                 log.execution_status = ExecutionStatus.ORDER_FAILED.value
-                return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.ORDER_FAILED, action=side, order_id=close_oid, error_message=msg)
-
-            # Confirmed flat (rem <= qty_epsilon): safely cancel old TP/SL and refresh balance/positions/open_orders
-            try:
-                adapter.cancel_position_tpsl(norm_sym, opposite_side)
-            except Exception as tpsl_exc:
-                logger.warning("Failed to cancel old TP/SL after confirmed flat reverse close: %s", redact_sensitive(tpsl_exc))
+                return SymbolExecutionResult(
+                    symbol=norm_sym, status=ExecutionStatus.ORDER_FAILED, action=side,
+                    order_id=close_outcome.order_id, client_order_id=close_outcome.client_order_id, error_message=msg,
+                )
+            if close_outcome.order_state == OrderState.UNKNOWN or not close_outcome.post_verify_ok:
+                msg = close_outcome.error_message or "反向平仓状态未知或持仓未归零（保留原保护单，禁止继续开仓）"
+                log.error_message = msg
+                log.execution_status = ExecutionStatus.UNKNOWN.value
+                return SymbolExecutionResult(
+                    symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=side,
+                    order_id=close_outcome.order_id, client_order_id=close_outcome.client_order_id, error_message=msg,
+                )
+            if close_outcome.order_state == OrderState.PARTIALLY_FILLED:
+                msg = close_outcome.error_message or f"反向平仓仅部分成交（已平 {close_outcome.filled_quantity}，已保留保护单并禁止继续开仓）"
+                log.error_message = msg
+                log.execution_status = ExecutionStatus.PARTIAL_SUCCESS.value
+                return SymbolExecutionResult(
+                    symbol=norm_sym, status=ExecutionStatus.PARTIAL_SUCCESS, action=side,
+                    order_id=close_outcome.order_id, client_order_id=close_outcome.client_order_id, error_message=msg,
+                )
+            if close_outcome.order_state != OrderState.FILLED:
+                msg = close_outcome.error_message or f"反向平仓未确认成交（状态 {close_outcome.order_state.value}，已保留保护单并禁止继续开仓）"
+                log.error_message = msg
+                log.execution_status = ExecutionStatus.ORDER_FAILED.value
+                return SymbolExecutionResult(
+                    symbol=norm_sym, status=ExecutionStatus.ORDER_FAILED, action=side,
+                    order_id=close_outcome.order_id, client_order_id=close_outcome.client_order_id, error_message=msg,
+                )
 
             try:
                 from app.engine import _extract_usdt_balance
@@ -832,86 +822,197 @@ def execute_close_with_adapter(
     side: str,
     live_positions: list[dict],
     log: StrategyLog,
+    signal_candle_ts: int | None = None,
 ) -> SymbolExecutionResult:
-    """Close an open position strictly through `adapter`, verifying flat before canceling TP/SL."""
+    """Close ONLY this strategy's provable remaining quantity via persistent idempotent close intents."""
     norm_sym = to_canonical_swap_symbol(symbol)
-    target_qty = Decimal("0")
-    for p in live_positions:
-        if to_canonical_swap_symbol(p.get("symbol", "")) == norm_sym and _norm_side(p.get("side", "")) == side:
-            target_qty += abs(to_decimal(p.get("contracts"), default=Decimal("0")))
+    norm_side = _norm_side(side)
+    action = f"close_{norm_side}"
+    t0 = time.monotonic()
 
-    if target_qty <= 0:
-        log.parsed_action = "hold"
-        extra = f"当前无{side}方向持仓，已忽略平仓指令"
-        log.parsed_reasoning = f"{log.parsed_reasoning}；{extra}" if log.parsed_reasoning else extra
-        log.error_message = ""
-        log.execution_status = ExecutionStatus.HOLD.value
-        return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.HOLD, action="hold")
-
-    close_cid = f"jxC{context.execution_id[:10]}{strategy.id}"[:32]
+    qty_epsilon = Decimal("1e-8")
     try:
-        order = adapter.close_position(norm_sym, side, target_qty, client_order_id=close_cid)
-    except OrderUnknownError as exc:
-        msg = f"平仓超时状态未知（保留保护单）: {redact_sensitive(exc)}"
-        log.error_message = msg
-        log.execution_status = ExecutionStatus.UNKNOWN.value
-        return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.UNKNOWN, action=f"close_{side}", error_message=msg)
-    except Exception as exc:
-        msg = f"平仓失败: {redact_sensitive(exc)}"
-        log.error_message = msg
-        log.execution_status = ExecutionStatus.ORDER_FAILED.value
-        return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.ORDER_FAILED, action=f"close_{side}", error_message=msg)
+        specs = adapter.get_market_specs(norm_sym)
+        if specs is not None and specs.step_size > 0:
+            qty_epsilon = min(specs.step_size * Decimal("0.01"), Decimal("1e-8"))
+    except Exception:
+        pass
 
-    order_dict = order if isinstance(order, dict) else {}
-    oid = str(order_dict.get("id") or "")
-    close_price = float(to_decimal(order_dict.get("average") or order_dict.get("price"), default=Decimal("0")))
-    fee_dict = order_dict.get("fee") if isinstance(order_dict.get("fee"), dict) else {}
-    fee_cost = float(to_decimal((fee_dict or {}).get("cost"), default=Decimal("0")))
-
-    # Verify flat before canceling protection orders!
-    try:
-        post_pos = adapter.fetch_positions(norm_sym)
-        rem = sum(
-            (abs(to_decimal(pp.get("contracts"), default=Decimal("0")))
-             for pp in post_pos
-             if to_canonical_swap_symbol(pp.get("symbol", "")) == norm_sym and _norm_side(pp.get("side", "")) == side),
-            Decimal("0"),
+    # Check if there is an unresolved close intent for this (scope, strategy, symbol, side) even if exchange is now flat
+    unresolved_close = (
+        db.query(ExecutionIntent)
+        .filter(
+            ExecutionIntent.exchange == context.exchange,
+            ExecutionIntent.environment == context.environment,
+            ExecutionIntent.account_id == context.account_id,
+            ExecutionIntent.strategy_id == strategy.id,
+            ExecutionIntent.symbol == norm_sym,
+            ExecutionIntent.side == norm_side,
+            ExecutionIntent.action == action,
+            ExecutionIntent.order_state.in_([
+                OrderState.RISK_APPROVED.value,
+                OrderState.SUBMITTING.value,
+                OrderState.SUBMITTED.value,
+                OrderState.PARTIALLY_FILLED.value,
+                OrderState.UNKNOWN.value,
+            ]),
         )
-        if rem <= 0:
-            adapter.cancel_position_tpsl(norm_sym, side)
-    except Exception as exc:
-        logger.warning("Post-close verification/TPSL cleanup warning on %s %s: %s", context.exchange, norm_sym, redact_sensitive(exc))
+        .order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc())
+        .first()
+    )
 
-    log.order_placed = True
-    log.order_id = oid
-    log.fill_price = close_price if close_price > 0 else None
-    log.filled_quantity = float(target_qty)
-    log.fee_usdt = fee_cost
-    log.execution_status = ExecutionStatus.SUCCESS.value
-
-    db.add(Trade(
-        strategy_id=strategy.id,
-        symbol=norm_sym,
-        side=side,
-        action="close",
-        price=close_price,
-        quantity=float(target_qty),
-        order_id=oid,
-        client_order_id=close_cid,
-        pnl=None,
-        status="submitted",
-        fee=fee_cost,
+    attr = compute_strategy_position_attribution(
+        db,
         exchange=context.exchange,
         environment=context.environment,
         account_id=context.account_id,
-        execution_id=context.execution_id,
-    ))
-    db.commit()
+        strategy_id=strategy.id,
+        symbol=norm_sym,
+        side=norm_side,
+        live_positions=live_positions,
+    )
 
+    if attr.status == "flat" and unresolved_close is None:
+        log.parsed_action = "hold"
+        extra = f"当前无{norm_side}方向持仓，已忽略平仓指令"
+        log.parsed_reasoning = f"{log.parsed_reasoning}；{extra}" if log.parsed_reasoning else extra
+        log.error_message = ""
+        log.execution_status = ExecutionStatus.HOLD.value
+        log.duration_ms = int((time.monotonic() - t0) * 1000)
+        return SymbolExecutionResult(symbol=norm_sym, status=ExecutionStatus.HOLD, action="hold")
+
+    if unresolved_close is None and (attr.status in ("unattributed", "ambiguous", "invalid_scope") or attr.closeable_qty <= qty_epsilon):
+        reason = attr.reason or f"无法证明 {norm_sym} {norm_side} 持仓归属本策略，已暂停策略自动平仓"
+        log.risk_result = "ATTRIBUTION_UNPROVEN"
+        log.error_message = reason
+        log.execution_status = ExecutionStatus.RISK_REJECTED.value
+        log.order_placed = False
+        log.filled_quantity = 0.0
+        log.duration_ms = int((time.monotonic() - t0) * 1000)
+        db.add(RiskEvent(
+            exchange=context.exchange,
+            environment=context.environment,
+            account_id=context.account_id,
+            strategy_id=strategy.id,
+            execution_id=context.execution_id,
+            event_type="close_attribution_blocked",
+            severity="critical" if attr.status == "ambiguous" else "warning",
+            symbol=norm_sym,
+            message=reason,
+        ))
+        db.commit()
+        return SymbolExecutionResult(
+            symbol=norm_sym,
+            status=ExecutionStatus.RISK_REJECTED,
+            action=action,
+            error_message=reason,
+        )
+
+    target_qty = attr.closeable_qty
+    outcome = order_service.execute_close_order(
+        db,
+        context=context,
+        adapter=adapter,
+        symbol=norm_sym,
+        side=norm_side,
+        quantity=target_qty,
+        position_batch_id=attr.position_batch_id,
+        signal_candle_ts=signal_candle_ts,
+        pre_live_qty=attr.live_qty,
+        has_external_excess=attr.has_external_excess,
+        qty_epsilon=qty_epsilon,
+    )
+
+    log.planned_quantity = float(target_qty) if target_qty > 0 else float(to_decimal(outcome.intent.requested_quantity, default=Decimal("0")))
+    log.filled_quantity = float(outcome.filled_quantity)
+    log.order_id = outcome.order_id
+    log.order_lifecycle = outcome.order_state.value
+    log.fill_price = float(outcome.average_price) if outcome.average_price is not None and outcome.average_price > 0 else None
+    log.fee_usdt = float(outcome.fee_usdt)
+    log.order_placed = outcome.order_state in (
+        OrderState.SUBMITTED,
+        OrderState.PARTIALLY_FILLED,
+        OrderState.FILLED,
+    )
+    log.duration_ms = int((time.monotonic() - t0) * 1000)
+
+    if outcome.order_state == OrderState.FILLED:
+        if outcome.post_verify_ok:
+            log.error_message = ""
+            log.execution_status = ExecutionStatus.SUCCESS.value
+            return SymbolExecutionResult(
+                symbol=norm_sym,
+                status=ExecutionStatus.SUCCESS,
+                action=action,
+                order_id=outcome.order_id,
+                client_order_id=outcome.client_order_id,
+            )
+        log.error_message = outcome.error_message or "平仓回报已成交但持仓核实未通过（已保留保护单）"
+        log.execution_status = ExecutionStatus.UNKNOWN.value
+        return SymbolExecutionResult(
+            symbol=norm_sym,
+            status=ExecutionStatus.UNKNOWN,
+            action=action,
+            order_id=outcome.order_id,
+            client_order_id=outcome.client_order_id,
+            error_message=log.error_message,
+        )
+
+    if outcome.order_state in (OrderState.SUBMITTED, OrderState.SUBMITTING):
+        log.error_message = outcome.error_message or "平仓订单已提交，等待成交确认（已保留保护单）"
+        log.execution_status = ExecutionStatus.PENDING.value
+        return SymbolExecutionResult(
+            symbol=norm_sym,
+            status=ExecutionStatus.PENDING,
+            action=action,
+            order_id=outcome.order_id,
+            client_order_id=outcome.client_order_id,
+            error_message=log.error_message,
+        )
+
+    if outcome.order_state == OrderState.PARTIALLY_FILLED:
+        log.error_message = outcome.error_message or f"平仓部分成交（已平 {outcome.filled_quantity}，已保留保护单）"
+        log.execution_status = ExecutionStatus.PARTIAL_SUCCESS.value
+        return SymbolExecutionResult(
+            symbol=norm_sym,
+            status=ExecutionStatus.PARTIAL_SUCCESS,
+            action=action,
+            order_id=outcome.order_id,
+            client_order_id=outcome.client_order_id,
+            error_message=log.error_message,
+        )
+
+    if outcome.order_state == OrderState.REJECTED:
+        log.error_message = outcome.error_message or "平仓订单被交易所拒绝"
+        log.execution_status = ExecutionStatus.ORDER_FAILED.value
+        return SymbolExecutionResult(
+            symbol=norm_sym,
+            status=ExecutionStatus.ORDER_FAILED,
+            action=action,
+            order_id=outcome.order_id,
+            client_order_id=outcome.client_order_id,
+            error_message=log.error_message,
+        )
+
+    if outcome.order_state == OrderState.CANCELLED:
+        log.error_message = outcome.error_message or "平仓订单已取消且未成交（已保留保护单）"
+        log.execution_status = ExecutionStatus.CANCELLED.value
+        return SymbolExecutionResult(
+            symbol=norm_sym,
+            status=ExecutionStatus.CANCELLED,
+            action=action,
+            order_id=outcome.order_id,
+            client_order_id=outcome.client_order_id,
+            error_message=log.error_message,
+        )
+
+    log.error_message = outcome.error_message or f"平仓状态未知（{outcome.order_state.value}），已保留保护单等待对账"
+    log.execution_status = ExecutionStatus.UNKNOWN.value
     return SymbolExecutionResult(
         symbol=norm_sym,
-        status=ExecutionStatus.SUCCESS,
-        action=f"close_{side}",
-        order_id=oid,
-        client_order_id=close_cid,
+        status=ExecutionStatus.UNKNOWN,
+        action=action,
+        order_id=outcome.order_id,
+        client_order_id=outcome.client_order_id,
+        error_message=log.error_message,
     )

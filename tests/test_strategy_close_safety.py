@@ -1,0 +1,905 @@
+"""Comprehensive tests for P0 strategy close safety fixes:
+1. Provable strategy attribution & close quantity capping (no auto-close of manual/other/legacy/ambiguous positions).
+2. Strict close state separation (SUBMITTED/PARTIALLY_FILLED/FILLED/REJECTED/UNKNOWN), deduplicated fill ledger, no fabricated fills or premature TP/SL cancel.
+3. Persistent, symbol-distinct close intents with cross-round, restart, and concurrency reconciliation.
+4. Demo/live isolation, legacy DB migration, and preservation of manual/emergency disposal.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.adapters.base import ExchangeAdapter, MarketSpecs, to_canonical_swap_symbol
+from app.exceptions import ExchangeConnectionError, OrderSubmissionError, OrderUnknownError
+from app.execution.context import ExecutionContext, VenueCredentials
+from app.execution.order_service import OrderService, build_close_idempotency_key
+from app.execution.order_state import OrderState
+from app.execution.position_ledger import (
+    build_strategy_scoped_positions,
+    compute_strategy_position_attribution,
+    resolve_synced_position_strategy_id,
+)
+from app.execution.result import ExecutionStatus
+from app.execution.runner import execute_close_with_adapter, execute_open_with_adapter
+from app.migrations import SCHEMA_VERSION, run_sqlite_migrations
+from app.models import (
+    Base,
+    ExecutionIntent,
+    IntentFill,
+    Position,
+    ProtectionOrder,
+    RiskEvent,
+    Strategy,
+    StrategyLog,
+    SystemConfig,
+    Trade,
+)
+from app.risk.account_limits import account_risk_coordinator
+from app.risk.emergency_service import EmergencyScope, EmergencyService
+from app.time_utils import utc_now
+
+
+class _MockCloseExchangeAdapter(ExchangeAdapter):
+    exchange_name = "okx"
+    supports_protection_cancel_by_id = True
+
+    def __init__(
+        self,
+        ctx: ExecutionContext,
+        creds: VenueCredentials,
+        *,
+        positions: list[dict] | None = None,
+        close_handler=None,
+        fetch_order_handler=None,
+        post_fetch_positions_error: Exception | None = None,
+    ):
+        super().__init__(ctx, creds)
+        self._lock = threading.Lock()
+        self.positions: list[dict] = [dict(p) for p in (positions or [])]
+        self.close_handler = close_handler
+        self.fetch_order_handler = fetch_order_handler
+        self.post_fetch_positions_error = post_fetch_positions_error
+        self.close_calls: list[dict] = []
+        self.fetch_order_calls: list[dict] = []
+        self.cancel_tpsl_calls: list[tuple[str, str]] = []
+        self.cancel_prot_by_id_calls: list[tuple[str, list[str]]] = []
+        self.orders_by_cid: dict[str, dict] = {}
+        self.orders_by_oid: dict[str, dict] = {}
+
+    def _reduce_position(self, symbol: str, side: str, qty: Decimal) -> None:
+        norm = to_canonical_swap_symbol(symbol)
+        new_pos: list[dict] = []
+        rem_to_sub = qty
+        for p in self.positions:
+            if to_canonical_swap_symbol(p.get("symbol", "")) == norm and p.get("side") == side and rem_to_sub > 0:
+                cur = Decimal(str(p.get("contracts", 0)))
+                left = max(Decimal("0"), cur - rem_to_sub)
+                rem_to_sub = max(Decimal("0"), rem_to_sub - cur)
+                if left > 0:
+                    updated = dict(p)
+                    updated["contracts"] = float(left)
+                    new_pos.append(updated)
+            else:
+                new_pos.append(p)
+        self.positions = new_pos
+
+    def fetch_balance(self):
+        return {"total": {"USDT": 10000.0}, "free": {"USDT": 10000.0}}
+
+    def fetch_positions(self, symbol=None):
+        with self._lock:
+            if self.post_fetch_positions_error is not None and self.close_calls:
+                raise self.post_fetch_positions_error
+            if symbol is None:
+                return [dict(p) for p in self.positions]
+            norm = to_canonical_swap_symbol(symbol)
+            return [dict(p) for p in self.positions if to_canonical_swap_symbol(p.get("symbol", "")) == norm]
+
+    def fetch_open_orders(self, symbol=None):
+        return []
+
+    def fetch_order(self, order_id, symbol, *, client_order_id=""):
+        with self._lock:
+            self.fetch_order_calls.append({"order_id": order_id, "symbol": symbol, "client_order_id": client_order_id})
+            if self.fetch_order_handler is not None:
+                return self.fetch_order_handler(order_id, symbol, client_order_id)
+            if client_order_id and client_order_id in self.orders_by_cid:
+                return dict(self.orders_by_cid[client_order_id])
+            if order_id and order_id in self.orders_by_oid:
+                return dict(self.orders_by_oid[order_id])
+            return {"id": order_id or "ord-unknown", "status": "open", "filled": 0.0, "amount": 0.0}
+
+    def fetch_ticker(self, symbol):
+        return {"last": 100.0}
+
+    def fetch_ohlcv(self, symbol, timeframe="15m", limit=200, since=None):
+        return []
+
+    def get_market_specs(self, symbol):
+        norm = to_canonical_swap_symbol(symbol)
+        return MarketSpecs(
+            exchange="okx",
+            symbol=norm,
+            ccxt_symbol=norm,
+            base_currency=norm.split("-")[0],
+            quote_currency="USDT",
+            settle_currency="USDT",
+            contract_type="linear",
+            contract_size=Decimal("1"),
+            tick_size=Decimal("0.01"),
+            step_size=Decimal("0.01"),
+            min_amount=Decimal("0.01"),
+        )
+
+    def set_leverage(self, symbol, leverage, side="long"):
+        return None
+
+    def place_order(self, symbol, side, amount, leverage, *, client_order_id="", reduce_only=False):
+        return {
+            "id": f"open-{client_order_id or '1'}",
+            "status": "closed",
+            "filled": float(amount),
+            "amount": float(amount),
+            "average": 100.0,
+            "fee": {"cost": 0.05},
+        }
+
+    def close_position(self, symbol, side, amount, *, client_order_id=""):
+        with self._lock:
+            call = {"symbol": symbol, "side": side, "amount": amount, "client_order_id": client_order_id}
+            self.close_calls.append(call)
+            if self.close_handler is not None:
+                return self.close_handler(self, symbol, side, amount, client_order_id)
+            oid = f"close-{len(self.close_calls)}"
+            self._reduce_position(symbol, side, amount)
+            resp = {
+                "id": oid,
+                "clientOrderId": client_order_id,
+                "status": "closed",
+                "filled": float(amount),
+                "amount": float(amount),
+                "average": 105.0,
+                "fee": {"cost": 0.02},
+                "trades": [{"id": f"fill-{oid}-1", "amount": float(amount), "price": 105.0, "fee": {"cost": 0.02}}],
+            }
+            self.orders_by_cid[client_order_id] = resp
+            self.orders_by_oid[oid] = resp
+            return dict(resp)
+
+    def place_tp_sl(self, symbol, side, size, tp_price, sl_price):
+        return {"tp_order_id": "tp-1", "sl_order_id": "sl-1", "errors": []}
+
+    def cancel_position_tpsl(self, symbol, side):
+        with self._lock:
+            self.cancel_tpsl_calls.append((symbol, side))
+            return 1
+
+    def cancel_protection_orders(self, symbol, order_ids):
+        with self._lock:
+            self.cancel_prot_by_id_calls.append((symbol, list(order_ids)))
+            return set(order_ids)
+
+    def cancel_open_orders(self, symbol=None, *, entry_only=False):
+        return 0
+
+
+class StrategyCloseSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "close_safety.db")
+        self.engine = create_engine(f"sqlite:///{self.db_path}", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=self.engine)
+        self.Session = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
+        account_risk_coordinator.clear_all()
+
+        db = self.Session()
+        db.add(SystemConfig(id=1, emergency_stop_active=False))
+        s1 = Strategy(name="StratA", enabled=True, exchange="okx", execution_environment="demo", prompt_template="t", symbols_json='["BTC-USDT-SWAP"]')
+        s2 = Strategy(name="StratB", enabled=True, exchange="okx", execution_environment="demo", prompt_template="t", symbols_json='["BTC-USDT-SWAP"]')
+        db.add_all([s1, s2])
+        db.commit()
+        self.s1_id = s1.id
+        self.s2_id = s2.id
+        db.close()
+
+    def tearDown(self):
+        account_risk_coordinator.clear_all()
+        self.engine.dispose()
+        self._tmp.cleanup()
+
+    def _ctx(self, strategy_id: int, *, env: str = "demo", account_id: str = "acct-demo-1", execution_id: str = "exec-1") -> ExecutionContext:
+        return ExecutionContext(
+            exchange="okx",
+            environment=env,
+            account_id=account_id,
+            strategy_id=strategy_id,
+            execution_id=execution_id,
+            config_version="v1",
+            started_at=utc_now(),
+        )
+
+    def _creds(self, *, env: str = "demo", account_id: str = "acct-demo-1") -> VenueCredentials:
+        return VenueCredentials(
+            exchange="okx",
+            environment=env,
+            api_key="k",
+            secret="s",
+            passphrase="p",
+            proxy="",
+            account_id=account_id,
+            config_version="v1",
+        )
+
+    def _seed_open_intent(
+        self,
+        db,
+        *,
+        strategy_id: int,
+        symbol: str = "BTC-USDT-SWAP",
+        side: str = "long",
+        qty: str = "2",
+        env: str = "demo",
+        account_id: str = "acct-demo-1",
+        intent_id: str | None = None,
+        order_state: str = "FILLED",
+        tp_oid: str = "",
+        sl_oid: str = "",
+    ) -> ExecutionIntent:
+        iid = intent_id or f"open-{strategy_id}-{symbol}-{side}-{qty}-{time.time_ns()}"
+        it = ExecutionIntent(
+            intent_id=iid,
+            idempotency_key=f"idem-{iid}",
+            client_order_id=f"jxO{iid[:20]}",
+            exchange="okx",
+            environment=env,
+            account_id=account_id,
+            strategy_id=strategy_id,
+            symbol=symbol,
+            action=f"open_{side}",
+            side=side,
+            order_state=order_state,
+            protection_state="PROTECTED" if (tp_oid or sl_oid) else "NONE",
+            requested_quantity=qty,
+            filled_quantity=qty if order_state in ("FILLED", "PARTIALLY_FILLED") else "0",
+            exchange_order_id=f"ex-{iid}",
+            tp_order_id=tp_oid,
+            sl_order_id=sl_oid,
+        )
+        db.add(it)
+        if tp_oid:
+            db.add(ProtectionOrder(
+                intent_id=iid, exchange="okx", environment=env, account_id=account_id,
+                symbol=symbol, side=side, leg="tp", exchange_order_id=tp_oid, quantity=qty, status="ACTIVE",
+            ))
+        if sl_oid:
+            db.add(ProtectionOrder(
+                intent_id=iid, exchange="okx", environment=env, account_id=account_id,
+                symbol=symbol, side=side, leg="sl", exchange_order_id=sl_oid, quantity=qty, status="ACTIVE",
+            ))
+        db.commit()
+        return it
+
+    # ──────────────── 1. Mixed positions & Attribution ────────────────
+
+    def test_01_mixed_strategy_and_manual_position_closes_only_strategy_share(self):
+        """Strategy A holds 2.0 + Manual holds 3.0 = 5.0 live.
+        Strategy A must only see 2.0, close ONLY 2.0, preserve 3.0 manual + manual TP/SL,
+        cancel only its own protection IDs, and refuse any further auto-close on the remaining 3.0.
+        """
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2", tp_oid="tp-a1", sl_oid="sl-a1")
+            ctx = self._ctx(self.s1_id)
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 5.0, "entryPrice": 100.0}],
+            )
+
+            # Scoped decision view only exposes 2.0 to Strategy A, NOT 5.0
+            scoped = build_strategy_scoped_positions(
+                db, exchange="okx", environment="demo", account_id="acct-demo-1",
+                strategy_id=self.s1_id, live_positions=adapter.positions, symbol="BTC-USDT-SWAP",
+            )
+            self.assertEqual(len(scoped), 1)
+            self.assertEqual(scoped[0]["contracts"], 2.0)
+
+            strat = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+            log1 = StrategyLog(strategy_id=self.s1_id, symbol="BTC-USDT-SWAP")
+            res1 = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=strat,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=log1, signal_candle_ts=1700001000,
+            )
+            self.assertEqual(res1.status, ExecutionStatus.SUCCESS)
+            self.assertEqual(len(adapter.close_calls), 1)
+            self.assertEqual(adapter.close_calls[0]["amount"], Decimal("2"))
+            # Remaining 3.0 manual position MUST stay untouched on exchange
+            self.assertEqual(adapter.positions[0]["contracts"], 3.0)
+            # Position-wide cancel_position_tpsl MUST NOT be called while manual 3.0 remains!
+            self.assertEqual(adapter.cancel_tpsl_calls, [])
+            # Only Strategy A's own protection IDs were cancelled by ID
+            self.assertEqual(adapter.cancel_prot_by_id_calls, [("BTC-USDT-SWAP", ["sl-a1", "tp-a1"])])
+
+            # Next round: Strategy A tries to close again -> MUST BE BLOCKED (3.0 is manual)!
+            log2 = StrategyLog(strategy_id=self.s1_id, symbol="BTC-USDT-SWAP")
+            res2 = execute_close_with_adapter(
+                db, context=self._ctx(self.s1_id, execution_id="exec-2"), adapter=adapter, strategy=strat,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=log2, signal_candle_ts=1700002000,
+            )
+            self.assertEqual(res2.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(log2.risk_result, "ATTRIBUTION_UNPROVEN")
+            self.assertEqual(len(adapter.close_calls), 1)
+            self.assertEqual(adapter.positions[0]["contracts"], 3.0)
+            self.assertGreaterEqual(db.query(RiskEvent).filter(RiskEvent.event_type == "close_attribution_blocked").count(), 1)
+        finally:
+            db.close()
+
+    def test_02_two_strategies_same_symbol_close_independently_and_ambiguous_reduction_blocks(self):
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            self._seed_open_intent(db, strategy_id=self.s2_id, qty="3")
+            ctx1 = self._ctx(self.s1_id, execution_id="e1")
+            ctx2 = self._ctx(self.s2_id, execution_id="e2")
+
+            # Case A: live=5.0 covers both (2+3) -> StratA closes 2, StratB closes 3, then flat cancels TP/SL
+            adapter = _MockCloseExchangeAdapter(
+                ctx1, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 5.0}],
+            )
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+            s2 = db.query(Strategy).filter(Strategy.id == self.s2_id).one()
+
+            res1 = execute_close_with_adapter(
+                db, context=ctx1, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=100,
+            )
+            self.assertEqual(res1.status, ExecutionStatus.SUCCESS)
+            self.assertEqual(adapter.close_calls[-1]["amount"], Decimal("2"))
+            self.assertEqual(adapter.positions[0]["contracts"], 3.0)
+            self.assertEqual(adapter.cancel_tpsl_calls, [])
+
+            res2 = execute_close_with_adapter(
+                db, context=ctx2, adapter=adapter, strategy=s2,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s2.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=100,
+            )
+            self.assertEqual(res2.status, ExecutionStatus.SUCCESS)
+            self.assertEqual(adapter.close_calls[-1]["amount"], Decimal("3"))
+            self.assertEqual(adapter.positions, [])
+            self.assertEqual(adapter.cancel_tpsl_calls, [("BTC-USDT-SWAP", "long")])
+
+            # Case B: Ambiguous external reduction (both open again: 2 + 3 = 5, but exchange only has 1.0)
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            self._seed_open_intent(db, strategy_id=self.s2_id, qty="3")
+            adapter_amb = _MockCloseExchangeAdapter(
+                ctx1, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1.0}],
+            )
+            res_amb = execute_close_with_adapter(
+                db, context=ctx1, adapter=adapter_amb, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter_amb.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=200,
+            )
+            self.assertEqual(res_amb.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(adapter_amb.close_calls), 0)
+            self.assertEqual(
+                db.query(RiskEvent).filter(RiskEvent.event_type == "close_attribution_blocked", RiskEvent.severity == "critical").count(),
+                1,
+            )
+        finally:
+            db.close()
+
+    def test_03_pure_manual_position_and_closed_old_position_never_misattributed(self):
+        db = self.Session()
+        try:
+            # Strategy A opened 2.0 and already closed 2.0
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            db.add(ExecutionIntent(
+                intent_id="close-old-1", idempotency_key="idem-close-old-1", client_order_id="jxCold1",
+                exchange="okx", environment="demo", account_id="acct-demo-1", strategy_id=self.s1_id,
+                symbol="BTC-USDT-SWAP", action="close_long", side="long",
+                order_state="FILLED", protection_state="NONE", requested_quantity="2", filled_quantity="2",
+            ))
+            db.commit()
+
+            # Now user manually opens 2.0 long on exchange
+            live = [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}]
+            # sync_positions resolver MUST NOT misattribute manual position to StratA
+            resolved_sid = resolve_synced_position_strategy_id(
+                db, exchange="okx", environment="demo", account_id="acct-demo-1",
+                symbol="BTC-USDT-SWAP", side="long", live_size=Decimal("2"),
+            )
+            self.assertIsNone(resolved_sid)
+
+            # Decision view sees empty positions for StratA
+            self.assertEqual(
+                build_strategy_scoped_positions(
+                    db, exchange="okx", environment="demo", account_id="acct-demo-1",
+                    strategy_id=self.s1_id, live_positions=live, symbol="BTC-USDT-SWAP",
+                ),
+                [],
+            )
+
+            # Reverse open (opening short when manual long exists) MUST also be blocked!
+            ctx = self._ctx(self.s1_id)
+            adapter = _MockCloseExchangeAdapter(ctx, self._creds(), positions=live)
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+            res_rev = execute_open_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="short", current_price=100.0, equity=10000.0,
+                live_positions=live, log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"),
+                ai_tp_price=90.0, ai_sl_price=105.0, confidence=90, signal_candle_ts=300,
+            )
+            self.assertEqual(res_rev.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(adapter.close_calls), 0)
+        finally:
+            db.close()
+
+    # ──────────────── 2. Partial fills & Duplicate receipts ────────────────
+
+    def test_04_partial_fill_and_duplicate_receipts_deduplicate_without_cancelling_tpsl(self):
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            ctx = self._ctx(self.s1_id)
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            # Exchange returns partial fill 0.8 with duplicate trade ID in the same receipt!
+            partial_receipt = {
+                "id": "ex-part-1",
+                "status": "open",
+                "filled": 0.8,
+                "amount": 2.0,
+                "average": 102.0,
+                "fee": {"cost": 0.01},
+                "trades": [
+                    {"id": "t-dup-1", "amount": 0.8, "price": 102.0, "fee": {"cost": 0.01}},
+                    {"id": "t-dup-1", "amount": 0.8, "price": 102.0, "fee": {"cost": 0.01}},
+                ],
+            }
+
+            def _partial_close(ad, sym, side, amt, cid):
+                ad._reduce_position(sym, side, Decimal("0.8"))
+                resp = dict(partial_receipt, clientOrderId=cid)
+                ad.orders_by_cid[cid] = resp
+                ad.orders_by_oid["ex-part-1"] = resp
+                return resp
+
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                close_handler=_partial_close,
+            )
+            log1 = StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP")
+            res1 = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=log1, signal_candle_ts=400,
+            )
+            self.assertEqual(res1.status, ExecutionStatus.PARTIAL_SUCCESS)
+            self.assertEqual(log1.order_lifecycle, OrderState.PARTIALLY_FILLED.value)
+            self.assertAlmostEqual(log1.filled_quantity, 0.8)
+            self.assertEqual(adapter.cancel_tpsl_calls, [], "MUST NOT cancel TP/SL on partial fill!")
+
+            # IntentFill deduplicated to 1 row = 0.8 (never 1.6!)
+            fills = db.query(IntentFill).all()
+            self.assertEqual(len(fills), 1)
+            self.assertEqual(Decimal(fills[0].quantity), Decimal("0.8"))
+            trades = db.query(Trade).filter(Trade.action == "close").all()
+            self.assertEqual(len(trades), 1)
+            self.assertEqual(trades[0].status, "partially_filled")
+            self.assertAlmostEqual(trades[0].quantity, 0.8)
+
+            # Replay same partial receipt on next round -> STILL 0.8, NO new close_position call, NO duplicate Trade!
+            res2 = execute_close_with_adapter(
+                db, context=self._ctx(self.s1_id, execution_id="exec-next"), adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=500,
+            )
+            self.assertEqual(res2.status, ExecutionStatus.PARTIAL_SUCCESS)
+            self.assertEqual(len(adapter.close_calls), 1, "MUST reconcile in-flight partial close, not resend!")
+            self.assertEqual(db.query(IntentFill).count(), 1)
+            self.assertEqual(db.query(Trade).filter(Trade.action == "close").count(), 1)
+
+            # Now remaining 1.2 fills with fill_id t-dup-2 (while t-dup-1 is still in trades list)
+            adapter._reduce_position("BTC-USDT-SWAP", "long", Decimal("1.2"))
+            full_receipt = {
+                "id": "ex-part-1",
+                "status": "closed",
+                "filled": 2.0,
+                "amount": 2.0,
+                "average": 103.0,
+                "fee": {"cost": 0.025},
+                "trades": [
+                    {"id": "t-dup-1", "amount": 0.8, "price": 102.0, "fee": {"cost": 0.01}},
+                    {"id": "t-dup-2", "amount": 1.2, "price": 103.6667, "fee": {"cost": 0.015}},
+                ],
+            }
+            adapter.orders_by_oid["ex-part-1"] = full_receipt
+            adapter.orders_by_cid[res1.client_order_id] = full_receipt
+
+            res3 = execute_close_with_adapter(
+                db, context=self._ctx(self.s1_id, execution_id="exec-3"), adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=600,
+            )
+            self.assertEqual(res3.status, ExecutionStatus.SUCCESS)
+            self.assertEqual(len(adapter.close_calls), 1)
+            self.assertEqual(db.query(IntentFill).count(), 2)
+            # Single Trade row updated in-place to filled 2.0!
+            trades = db.query(Trade).filter(Trade.action == "close").all()
+            self.assertEqual(len(trades), 1)
+            self.assertEqual(trades[0].status, "filled")
+            self.assertAlmostEqual(trades[0].quantity, 2.0)
+            self.assertEqual(adapter.cancel_tpsl_calls, [("BTC-USDT-SWAP", "long")])
+        finally:
+            db.close()
+
+    # ──────────────── 3. Disconnect after submit + Restart reconciliation ────────────────
+
+    def test_05_post_submit_disconnect_and_restart_reconciles_without_resending(self):
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            ctx1 = self._ctx(self.s1_id, execution_id="round-1")
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            # Exchange actually accepts & fills the close order, but network disconnects before response arrives!
+            def _disconnect_after_fill(ad, sym, side, amt, cid):
+                ad._reduce_position(sym, side, amt)
+                resp = {
+                    "id": "ex-ghost-1",
+                    "clientOrderId": cid,
+                    "status": "closed",
+                    "filled": float(amt),
+                    "amount": float(amt),
+                    "average": 104.0,
+                    "fee": {"cost": 0.02},
+                    "trades": [{"id": "fill-ghost-1", "amount": float(amt), "price": 104.0, "fee": {"cost": 0.02}}],
+                }
+                ad.orders_by_cid[cid] = resp
+                ad.orders_by_oid["ex-ghost-1"] = resp
+                raise OrderUnknownError("connection reset after submit")
+
+            adapter = _MockCloseExchangeAdapter(
+                ctx1, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                close_handler=_disconnect_after_fill,
+            )
+
+            log1 = StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP")
+            res1 = execute_close_with_adapter(
+                db, context=ctx1, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=log1, signal_candle_ts=700,
+            )
+            self.assertEqual(res1.status, ExecutionStatus.UNKNOWN)
+            self.assertEqual(log1.order_lifecycle, OrderState.UNKNOWN.value)
+            self.assertEqual(log1.filled_quantity, 0.0)
+            self.assertFalse(log1.order_placed)
+            self.assertEqual(adapter.cancel_tpsl_calls, [], "MUST NOT cancel TP/SL when outcome is UNKNOWN!")
+            self.assertEqual(db.query(Trade).filter(Trade.action == "close").count(), 0, "MUST NOT fabricate Trade on UNKNOWN!")
+
+            # Simulate restart: fresh OrderService instance reconciles unfinished intents via client_order_id!
+            restarted_svc = OrderService()
+            reports = restarted_svc.recover_unfinished_intents(db, lambda ex, env, acct: adapter)
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["order_state"], OrderState.FILLED.value)
+            self.assertEqual(Decimal(reports[0]["filled_quantity"]), Decimal("2"))
+            # Confirmed flat during recovery -> TP/SL cleaned up, NO duplicate close_position sent!
+            self.assertEqual(len(adapter.close_calls), 1)
+            self.assertEqual(adapter.cancel_tpsl_calls, [("BTC-USDT-SWAP", "long")])
+            trades = db.query(Trade).filter(Trade.action == "close").all()
+            self.assertEqual(len(trades), 1)
+            self.assertEqual(trades[0].status, "filled")
+            self.assertAlmostEqual(trades[0].quantity, 2.0)
+        finally:
+            db.close()
+
+    def test_06_unknown_receipt_missing_filled_or_post_verify_error_never_fakes_success(self):
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="1")
+            ctx = self._ctx(self.s1_id)
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            # Case A: Exchange returns status="closed" but filled=None (unconfirmed!)
+            def _missing_filled(ad, sym, side, amt, cid):
+                resp = {"id": "ex-nf-1", "clientOrderId": cid, "status": "closed", "filled": None, "amount": float(amt)}
+                ad.orders_by_cid[cid] = resp
+                ad.orders_by_oid["ex-nf-1"] = resp
+                return resp
+
+            adapter_nf = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1.0}],
+                close_handler=_missing_filled,
+            )
+            log_nf = StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP")
+            res_nf = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter_nf, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter_nf.positions),
+                log=log_nf, signal_candle_ts=800,
+            )
+            self.assertEqual(res_nf.status, ExecutionStatus.UNKNOWN)
+            self.assertEqual(log_nf.filled_quantity, 0.0)
+            self.assertEqual(adapter_nf.cancel_tpsl_calls, [])
+
+            # Next round while still UNKNOWN -> MUST reconcile, NEVER blindly send a second close!
+            res_nf2 = execute_close_with_adapter(
+                db, context=self._ctx(self.s1_id, execution_id="exec-next-unk"), adapter=adapter_nf, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter_nf.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=900,
+            )
+            self.assertEqual(res_nf2.status, ExecutionStatus.UNKNOWN)
+            self.assertEqual(len(adapter_nf.close_calls), 1)
+
+            # Case B: Post-close fetch_positions fails -> MUST NOT report SUCCESS or cancel TP/SL!
+            self._seed_open_intent(db, strategy_id=self.s2_id, symbol="ETH-USDT-SWAP", qty="1")
+            s2 = db.query(Strategy).filter(Strategy.id == self.s2_id).one()
+            ctx2 = self._ctx(self.s2_id, execution_id="exec-pv")
+            adapter_pv = _MockCloseExchangeAdapter(
+                ctx2, self._creds(),
+                positions=[{"symbol": "ETH-USDT-SWAP", "side": "long", "contracts": 1.0}],
+                post_fetch_positions_error=ExchangeConnectionError("post-close positions timeout"),
+            )
+            res_pv = execute_close_with_adapter(
+                db, context=ctx2, adapter=adapter_pv, strategy=s2,
+                symbol="ETH-USDT-SWAP", side="long", live_positions=list(adapter_pv.positions),
+                log=StrategyLog(strategy_id=s2.id, symbol="ETH-USDT-SWAP"), signal_candle_ts=950,
+            )
+            self.assertEqual(res_pv.status, ExecutionStatus.UNKNOWN)
+            self.assertEqual(adapter_pv.cancel_tpsl_calls, [])
+        finally:
+            db.close()
+
+    # ──────────────── 4. Multi-symbol & Same-symbol Concurrency ────────────────
+
+    def test_07_multi_symbol_concurrent_closes_have_distinct_cids_and_same_symbol_serializes(self):
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, symbol="BTC-USDT-SWAP", qty="1")
+            self._seed_open_intent(db, strategy_id=self.s1_id, symbol="ETH-USDT-SWAP", qty="2")
+            self._seed_open_intent(db, strategy_id=self.s1_id, symbol="SOL-USDT-SWAP", qty="3")
+        finally:
+            db.close()
+
+        ctx_shared = self._ctx(self.s1_id, execution_id="same-round-exec")
+        adapter = _MockCloseExchangeAdapter(
+            ctx_shared, self._creds(),
+            positions=[
+                {"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1.0},
+                {"symbol": "ETH-USDT-SWAP", "side": "long", "contracts": 2.0},
+                {"symbol": "SOL-USDT-SWAP", "side": "long", "contracts": 3.0},
+            ],
+        )
+
+        # (a) Multi-symbol concurrent close in the SAME round -> distinct client_order_ids!
+        results: dict[str, object] = {}
+        errors: list[Exception] = []
+
+        def _worker(sym: str):
+            s = self.Session()
+            try:
+                strat = s.query(Strategy).filter(Strategy.id == self.s1_id).one()
+                log = StrategyLog(strategy_id=strat.id, symbol=sym)
+                results[sym] = execute_close_with_adapter(
+                    s, context=ctx_shared, adapter=adapter, strategy=strat,
+                    symbol=sym, side="long", live_positions=adapter.fetch_positions(),
+                    log=log, signal_candle_ts=1000,
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                s.close()
+
+        threads = [threading.Thread(target=_worker, args=(sym,)) for sym in ("BTC-USDT-SWAP", "ETH-USDT-SWAP")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results["BTC-USDT-SWAP"].status, ExecutionStatus.SUCCESS)
+        self.assertEqual(results["ETH-USDT-SWAP"].status, ExecutionStatus.SUCCESS)
+        self.assertNotEqual(results["BTC-USDT-SWAP"].client_order_id, results["ETH-USDT-SWAP"].client_order_id)
+
+        # (b) Same-symbol concurrent close -> serialized, ONLY ONE close_position sent!
+        sol_results: list[object] = []
+
+        def _sol_worker():
+            s = self.Session()
+            try:
+                strat = s.query(Strategy).filter(Strategy.id == self.s1_id).one()
+                log = StrategyLog(strategy_id=strat.id, symbol="SOL-USDT-SWAP")
+                sol_results.append(execute_close_with_adapter(
+                    s, context=ctx_shared, adapter=adapter, strategy=strat,
+                    symbol="SOL-USDT-SWAP", side="long", live_positions=[{"symbol": "SOL-USDT-SWAP", "side": "long", "contracts": 3.0}],
+                    log=log, signal_candle_ts=1000,
+                ))
+            finally:
+                s.close()
+
+        t1 = threading.Thread(target=_sol_worker)
+        t2 = threading.Thread(target=_sol_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        sol_calls = [c for c in adapter.close_calls if c["symbol"] == "SOL-USDT-SWAP"]
+        self.assertEqual(len(sol_calls), 1, "Concurrent close on same symbol MUST NOT duplicate exchange order!")
+        self.assertEqual(len(sol_results), 2)
+
+    # ──────────────── 5. Rejected close order ────────────────
+
+    def test_08_rejected_close_persists_rejected_without_fake_trade_or_tpsl_cancel(self):
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            ctx = self._ctx(self.s1_id)
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            def _reject(ad, sym, side, amt, cid):
+                raise OrderSubmissionError("insufficient reduce-only size")
+
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                close_handler=_reject,
+            )
+            log = StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP")
+            res = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=log, signal_candle_ts=1100,
+            )
+            self.assertEqual(res.status, ExecutionStatus.ORDER_FAILED)
+            self.assertEqual(log.order_lifecycle, OrderState.REJECTED.value)
+            self.assertEqual(log.filled_quantity, 0.0)
+            self.assertFalse(log.order_placed)
+            self.assertEqual(adapter.cancel_tpsl_calls, [])
+            self.assertEqual(db.query(Trade).filter(Trade.action == "close").count(), 0)
+            intent = db.query(ExecutionIntent).filter(ExecutionIntent.action == "close_long").one()
+            self.assertEqual(intent.order_state, OrderState.REJECTED.value)
+            self.assertEqual(intent.filled_quantity, "0")
+        finally:
+            db.close()
+
+    # ──────────────── 6. Demo/Live isolation & Emergency disposal ────────────────
+
+    def test_09_demo_live_isolation_and_emergency_close_preserved(self):
+        db = self.Session()
+        try:
+            # Open in DEMO only
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2", env="demo", account_id="acct-demo-1")
+
+            # Live strategy trying to close live position -> MUST BE BLOCKED (demo open never authorizes live close!)
+            live_ctx = self._ctx(self.s1_id, env="live", account_id="acct-live-1", execution_id="exec-live")
+            live_adapter = _MockCloseExchangeAdapter(
+                live_ctx, self._creds(env="live", account_id="acct-live-1"),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+            )
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+            res_live = execute_close_with_adapter(
+                db, context=live_ctx, adapter=live_adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(live_adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=1200,
+            )
+            self.assertEqual(res_live.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(live_adapter.close_calls), 0)
+
+            # Emergency disposal STILL works on unattributed/manual positions!
+            with patch("app.risk.emergency_service.get_adapter", return_value=live_adapter), \
+                 patch("app.risk.emergency_service.build_execution_context", return_value=(live_ctx, self._creds(env="live", account_id="acct-live-1"))):
+                em_res = EmergencyService().close_all_positions(
+                    db,
+                    scope=EmergencyScope(exchanges=("okx",), environment="live", all_configured_accounts=False),
+                    reason="紧急人工处置",
+                    idempotency_key="em-close-manual-1",
+                )
+            self.assertEqual(em_res["status"], "CONFIRMED_FLAT")
+            self.assertEqual(len(live_adapter.close_calls), 1)
+            self.assertEqual(live_adapter.positions, [])
+        finally:
+            db.close()
+
+    # ──────────────── 7. Legacy DB migration & LEGACY safety ────────────────
+
+    def test_10_legacy_db_migration_idempotent_and_legacy_positions_never_auto_closed(self):
+        legacy_db_path = Path(self._tmp.name) / "legacy_v213.db"
+        conn = sqlite3.connect(legacy_db_path)
+        conn.executescript(
+            """
+            CREATE TABLE execution_intents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                intent_id VARCHAR(64) UNIQUE NOT NULL,
+                idempotency_key VARCHAR(128) NOT NULL,
+                client_order_id VARCHAR(64) NOT NULL,
+                exchange VARCHAR(20) NOT NULL,
+                environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL,
+                strategy_id INTEGER,
+                execution_id VARCHAR(64) DEFAULT '',
+                symbol VARCHAR(50) NOT NULL,
+                action VARCHAR(20) NOT NULL,
+                side VARCHAR(10) NOT NULL,
+                signal_candle_ts INTEGER,
+                order_state VARCHAR(30) NOT NULL DEFAULT 'CREATED',
+                protection_state VARCHAR(30) NOT NULL DEFAULT 'NONE',
+                requested_quantity VARCHAR(80) DEFAULT '0',
+                filled_quantity VARCHAR(80) DEFAULT '0',
+                protected_quantity VARCHAR(80) DEFAULT '0',
+                tp_protected_quantity VARCHAR(80) DEFAULT '0',
+                sl_protected_quantity VARCHAR(80) DEFAULT '0',
+                planned_price VARCHAR(80) DEFAULT '0',
+                average_fill_price VARCHAR(80) DEFAULT '',
+                tp_price VARCHAR(80) DEFAULT '',
+                sl_price VARCHAR(80) DEFAULT '',
+                exchange_order_id VARCHAR(100) DEFAULT '',
+                tp_order_id VARCHAR(100) DEFAULT '',
+                sl_order_id VARCHAR(100) DEFAULT '',
+                fee_usdt VARCHAR(80) DEFAULT '0',
+                error_message TEXT DEFAULT '',
+                created_at DATETIME,
+                updated_at DATETIME
+            );
+            INSERT INTO execution_intents (
+                intent_id, idempotency_key, client_order_id, exchange, environment, account_id,
+                strategy_id, symbol, action, side, order_state, requested_quantity, filled_quantity
+            ) VALUES (
+                'legacy-open-1', 'idem-legacy-1', 'jxOleg1', 'okx', 'demo', 'LEGACY',
+                1, 'BTC-USDT-SWAP', 'open_long', 'long', 'FILLED', '2', '2'
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        r1 = run_sqlite_migrations(legacy_db_path)
+        r2 = run_sqlite_migrations(legacy_db_path)
+        self.assertEqual(r1["version"], SCHEMA_VERSION)
+        self.assertIn("execution_intents.position_batch_id", r1["added_columns"])
+        self.assertEqual(r2["added_columns"], [])
+
+        conn = sqlite3.connect(legacy_db_path)
+        try:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            self.assertIn("intent_fills", tables)
+            old_row = conn.execute(
+                "SELECT intent_id, account_id, position_batch_id FROM execution_intents WHERE intent_id='legacy-open-1'"
+            ).fetchone()
+            self.assertEqual(old_row, ("legacy-open-1", "LEGACY", ""))
+        finally:
+            conn.close()
+
+        # LEGACY scope NEVER authorizes strategy auto-close!
+        db = self.Session()
+        try:
+            attr = compute_strategy_position_attribution(
+                db, exchange="okx", environment="demo", account_id="LEGACY",
+                strategy_id=self.s1_id, symbol="BTC-USDT-SWAP", side="long",
+                live_positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+            )
+            self.assertEqual(attr.status, "invalid_scope")
+            self.assertEqual(attr.closeable_qty, Decimal("0"))
+        finally:
+            db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

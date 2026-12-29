@@ -486,6 +486,23 @@ class EmergencyStopRaceTests(unittest.TestCase):
                 reason="紧急停止",
             )
             strat = db.query(Strategy).filter(Strategy.id == self.strategy_id).one()
+            db.add(ExecutionIntent(
+                intent_id="open-em-long-1",
+                idempotency_key="idem-em-long-1",
+                client_order_id="jxOemlong1",
+                exchange=self.ctx.exchange,
+                environment=self.ctx.environment,
+                account_id=self.ctx.account_id,
+                strategy_id=strat.id,
+                symbol="BTC-USDT-SWAP",
+                action="open_long",
+                side="long",
+                order_state="FILLED",
+                protection_state="PROTECTED",
+                requested_quantity="1.0",
+                filled_quantity="1.0",
+            ))
+            db.commit()
             adapter = _RaceFakeAdapter(self.ctx, self.creds)
             adapter.positions = [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 1.0}]
             log = StrategyLog(strategy_id=strat.id, symbol="BTC-USDT-SWAP")

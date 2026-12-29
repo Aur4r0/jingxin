@@ -158,8 +158,29 @@ class LiveEnforcementIntegrationTests(unittest.TestCase):
 
     def test_02_live_strategy_with_live_enabled_false_still_allows_reduce_only_close(self):
         from app.engine import run_strategy
+        from app.execution.context import compute_account_id
 
         sid = self._create_strategy(env="live", live_enabled=False, enabled=True)
+        acct_id = compute_account_id("okx", "live", "live-k")
+        db = self.Session()
+        db.add(ExecutionIntent(
+            intent_id="open-live-long-1",
+            idempotency_key="idem-live-long-1",
+            client_order_id="jxOlivelong1",
+            exchange="okx",
+            environment="live",
+            account_id=acct_id,
+            strategy_id=sid,
+            symbol="BTC-USDT-SWAP",
+            action="open_long",
+            side="long",
+            order_state="FILLED",
+            protection_state="PROTECTED",
+            requested_quantity="0.5",
+            filled_quantity="0.5",
+        ))
+        db.commit()
+        db.close()
         created_adapters: list[_LiveFakeAdapter] = []
 
         def fake_get_adapter(ctx, creds, public_only=False):

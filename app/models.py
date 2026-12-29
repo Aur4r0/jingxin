@@ -414,6 +414,7 @@ class ExecutionIntent(Base):
     action = Column(String(20), nullable=False)  # open_long / open_short / close_long / close_short
     side = Column(String(10), nullable=False)    # long / short
     signal_candle_ts = Column(Integer, nullable=True)
+    position_batch_id = Column(String(64), default="", nullable=False)
 
     order_state = Column(String(30), nullable=False, default="CREATED")
     protection_state = Column(String(30), nullable=False, default="NONE")
@@ -436,6 +437,34 @@ class ExecutionIntent(Base):
 
     created_at = Column(DateTime, default=utc_now_naive)
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
+
+
+class IntentFill(Base):
+    """Deduplicated fill ledger correlated to ExecutionIntent for provable fill accumulation."""
+    __tablename__ = "intent_fills"
+    __table_args__ = (
+        UniqueConstraint(
+            "exchange", "environment", "account_id", "symbol", "exchange_order_id", "fill_id",
+            name="uq_intent_fill_dedup",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    intent_id = Column(String(64), ForeignKey("execution_intents.intent_id"), nullable=False, index=True)
+    exchange = Column(String(20), nullable=False)
+    environment = Column(String(10), nullable=False)
+    account_id = Column(String(80), nullable=False)
+    strategy_id = Column(Integer, ForeignKey("strategies.id"), nullable=True)
+    symbol = Column(String(50), nullable=False)
+    side = Column(String(10), nullable=False)       # long / short
+    action = Column(String(20), nullable=False)     # open_long / open_short / close_long / close_short
+    exchange_order_id = Column(String(100), nullable=False)
+    fill_id = Column(String(100), nullable=False)
+    quantity = Column(String(80), nullable=False)
+    price = Column(String(80), default="0", nullable=False)
+    fee_usdt = Column(String(80), default="0", nullable=False)
+    filled_at = Column(DateTime, default=utc_now_naive)
+    created_at = Column(DateTime, default=utc_now_naive)
 
 
 class ProtectionOrder(Base):

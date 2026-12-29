@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -26,6 +27,11 @@ from app.execution.order_state import (
     OrderState,
     ProtectionState,
     assert_order_transition,
+)
+from app.execution.position_ledger import (
+    compute_strategy_position_attribution,
+    norm_pos_side,
+    record_intent_fills,
 )
 from app.models import ExecutionIntent, ProtectionOrder, RiskEvent, Trade
 from app.risk.account_limits import account_risk_coordinator
@@ -63,6 +69,41 @@ def build_idempotency_key(
     raw = "|".join(parts)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
     return f"idem:{digest}"
+
+
+def build_close_idempotency_key(
+    *,
+    exchange: str,
+    environment: str,
+    account_id: str,
+    strategy_id: int | None,
+    symbol: str,
+    side: str,
+    position_batch_id: str,
+    signal_candle_ts: int | None,
+    action: str,
+    manual_nonce: str = "",
+) -> str:
+    """Build deterministic, symbol-distinct close idempotency key independent of execution_id."""
+    norm_sym = to_canonical_swap_symbol(symbol)
+    norm_side = norm_pos_side(side)
+    parts = [
+        "close",
+        exchange.strip().lower(),
+        environment.strip().lower(),
+        account_id.strip(),
+        str(strategy_id if strategy_id is not None else 0),
+        norm_sym,
+        norm_side,
+        (position_batch_id or "no_batch").strip(),
+        str(signal_candle_ts if signal_candle_ts is not None else "no_ts"),
+        action.strip().lower(),
+    ]
+    if manual_nonce:
+        parts.append(f"m:{manual_nonce.strip()}")
+    raw = "|".join(parts)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return f"idemc:{digest}"
 
 
 def make_exchange_client_order_id(exchange: str, idempotency_key: str, *, prefix: str = "jx") -> str:
@@ -150,10 +191,41 @@ class OrderExecutionOutcome:
     sl_order_id: str = ""
     error_message: str = ""
     emergency_blocked: bool = False
+    post_verify_ok: bool = True
+    remaining_cancelled: bool = False
 
 
 class OrderService:
     """Manages persistent ExecutionIntent lifecycle, idempotency, TP/SL protection, and recovery."""
+
+    def __init__(self) -> None:
+        self._close_locks: dict[tuple[str, str, str, int, str, str], threading.Lock] = {}
+        self._close_locks_guard = threading.Lock()
+
+    def _get_close_lock(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        strategy_id: int | None,
+        symbol: str,
+        side: str,
+    ) -> threading.Lock:
+        key = (
+            exchange.strip().lower(),
+            environment.strip().lower(),
+            account_id.strip(),
+            int(strategy_id or 0),
+            to_canonical_swap_symbol(symbol),
+            norm_pos_side(side),
+        )
+        with self._close_locks_guard:
+            lk = self._close_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._close_locks[key] = lk
+            return lk
 
     def get_or_create_intent(
         self,
@@ -905,6 +977,19 @@ class OrderService:
 
     def reconcile_intent(self, db, intent: ExecutionIntent, adapter: ExchangeAdapter) -> ExecutionIntent:
         """Query exchange as source of truth to reconcile an existing/unknown/partial intent."""
+        if intent.action.startswith("close"):
+            reconciled, _ = self.reconcile_close_intent(db, intent, adapter)
+            if reconciled.order_state == OrderState.FILLED.value:
+                self._finalize_close_protection_cleanup(
+                    db,
+                    reconciled,
+                    adapter,
+                    pre_live_qty=None,
+                    has_external_excess=False,
+                    qty_epsilon=Decimal("1e-8"),
+                )
+            return reconciled
+
         req_qty = to_decimal(intent.requested_quantity, default=Decimal("0"))
         remaining_cancelled = False
         try:
@@ -913,9 +998,15 @@ class OrderService:
                 intent.symbol,
                 client_order_id=intent.client_order_id,
             )
-            new_state, filled_qty, avg_price, fee_usdt, remaining_cancelled = _parse_order_fill_info(order, req_qty)
+            new_state, parsed_filled, parsed_avg, parsed_fee, remaining_cancelled = _parse_order_fill_info(order, req_qty)
             if isinstance(order, dict) and order.get("id") and not intent.exchange_order_id:
                 intent.exchange_order_id = str(order["id"])
+            dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
+            filled_qty = max(parsed_filled, dedup_filled)
+            avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+            fee_usdt = max(parsed_fee, dedup_fee)
+            if new_state == OrderState.UNKNOWN and filled_qty > 0 and req_qty > 0 and filled_qty >= req_qty:
+                new_state = OrderState.FILLED
             current = OrderState(intent.order_state)
             if new_state != current:
                 try:
@@ -950,6 +1041,620 @@ class OrderService:
             if filled_qty > 0 and intent.tp_price and intent.sl_price:
                 self.reconcile_protection(db, intent, adapter)
         return intent
+
+    def _upsert_close_trade(
+        self,
+        db,
+        intent: ExecutionIntent,
+        *,
+        order_state: OrderState,
+        filled_qty: Decimal,
+        avg_price: Decimal | None,
+        fee_usdt: Decimal,
+    ) -> None:
+        """Persist or update a close Trade row without fabricating filled quantities or duplicating rows."""
+        if intent.strategy_id is None:
+            return
+        if order_state in (OrderState.REJECTED, OrderState.UNKNOWN) and filled_qty <= 0:
+            return
+        if order_state == OrderState.CANCELLED and filled_qty <= 0:
+            return
+
+        existing = (
+            db.query(Trade)
+            .filter(
+                Trade.exchange == intent.exchange,
+                Trade.environment == intent.environment,
+                Trade.account_id == intent.account_id,
+                Trade.client_order_id == intent.client_order_id,
+                Trade.action == "close",
+            )
+            .first()
+        )
+        px_val = float(avg_price) if avg_price is not None and avg_price > 0 else 0.0
+        qty_val = float(filled_qty) if filled_qty > 0 else 0.0
+        status_val = order_state.value.lower()
+        if existing is not None:
+            existing.status = status_val
+            existing.quantity = qty_val
+            if px_val > 0:
+                existing.price = px_val
+            if intent.exchange_order_id:
+                existing.order_id = intent.exchange_order_id
+            existing.fee = float(fee_usdt)
+        else:
+            db.add(Trade(
+                strategy_id=intent.strategy_id,
+                symbol=intent.symbol,
+                side=intent.side,
+                action="close",
+                price=px_val,
+                quantity=qty_val,
+                order_id=intent.exchange_order_id or "",
+                client_order_id=intent.client_order_id,
+                pnl=None,
+                status=status_val,
+                fee=float(fee_usdt),
+                exchange=intent.exchange,
+                environment=intent.environment,
+                account_id=intent.account_id,
+                execution_id=intent.execution_id,
+            ))
+
+    def _cancel_strategy_protection_by_id(
+        self,
+        db,
+        intent: ExecutionIntent,
+        adapter: ExchangeAdapter,
+    ) -> None:
+        """Cancel ONLY this strategy's registered ProtectionOrder IDs when manual/other positions remain."""
+        if getattr(adapter, "supports_protection_cancel_by_id", False) is not True:
+            return
+        if intent.strategy_id is None:
+            return
+        strat_intent_ids = [
+            row[0]
+            for row in db.query(ExecutionIntent.intent_id)
+            .filter(
+                ExecutionIntent.exchange == intent.exchange,
+                ExecutionIntent.environment == intent.environment,
+                ExecutionIntent.account_id == intent.account_id,
+                ExecutionIntent.strategy_id == intent.strategy_id,
+                ExecutionIntent.symbol == intent.symbol,
+                ExecutionIntent.side == intent.side,
+                ExecutionIntent.action.in_(["open_long", "open_short"]),
+            )
+            .all()
+        ]
+        if not strat_intent_ids:
+            return
+        prot_rows = (
+            db.query(ProtectionOrder)
+            .filter(
+                ProtectionOrder.intent_id.in_(strat_intent_ids),
+                ProtectionOrder.status.in_(["ACTIVE", "UNKNOWN"]),
+            )
+            .all()
+        )
+        oids = sorted({r.exchange_order_id for r in prot_rows if r.exchange_order_id})
+        if not oids:
+            return
+        try:
+            cancelled = adapter.cancel_protection_orders(intent.symbol, oids)
+            for r in prot_rows:
+                if r.exchange_order_id in cancelled:
+                    r.status = "CANCELLED"
+                    r.updated_at = utc_now_naive()
+            db.commit()
+        except Exception as exc:
+            logger.warning(
+                "Strategy-scoped TP/SL cancel-by-id warning on %s %s: %s",
+                intent.exchange, intent.symbol, redact_sensitive(exc),
+            )
+
+    def _finalize_close_protection_cleanup(
+        self,
+        db,
+        intent: ExecutionIntent,
+        adapter: ExchangeAdapter,
+        *,
+        pre_live_qty: Decimal | None,
+        has_external_excess: bool,
+        qty_epsilon: Decimal,
+    ) -> tuple[bool, str]:
+        """Verify post-close remaining position BEFORE cancelling TP/SL protection orders.
+
+        - NEVER cancels position-wide TP/SL while live position > 0 (protects manual/other strategies).
+        - Returns (True, '') when confirmed flat or when strategy share closed cleanly with external excess.
+        - Returns (False, reason) when post-close check fails or unexpected contracts remain.
+        """
+        norm_sym = to_canonical_swap_symbol(intent.symbol)
+        norm_side = norm_pos_side(intent.side)
+        filled_qty = to_decimal(intent.filled_quantity, default=Decimal("0"))
+
+        try:
+            post_pos = adapter.fetch_positions(norm_sym)
+        except Exception as exc:
+            msg = f"平仓后无法确认剩余仓位（已保留保护单待核对）: {redact_sensitive(exc)}"
+            logger.warning("Post-close position verification failed on %s %s: %s", intent.exchange, norm_sym, msg)
+            return False, msg
+
+        rem_live = sum(
+            (
+                abs(to_decimal(pp.get("contracts"), default=Decimal("0")))
+                for pp in (post_pos or [])
+                if to_canonical_swap_symbol(pp.get("symbol", "")) == norm_sym
+                and norm_pos_side(pp.get("side", "")) == norm_side
+            ),
+            Decimal("0"),
+        )
+
+        if rem_live <= qty_epsilon:
+            try:
+                adapter.cancel_position_tpsl(norm_sym, norm_side)
+            except Exception as exc:
+                logger.warning(
+                    "Post-close TPSL cleanup warning on %s %s: %s",
+                    intent.exchange, norm_sym, redact_sensitive(exc),
+                )
+            for po in (
+                db.query(ProtectionOrder)
+                .filter(
+                    ProtectionOrder.exchange == intent.exchange,
+                    ProtectionOrder.environment == intent.environment,
+                    ProtectionOrder.account_id == intent.account_id,
+                    ProtectionOrder.symbol == norm_sym,
+                    ProtectionOrder.side == norm_side,
+                    ProtectionOrder.status.in_(["ACTIVE", "UNKNOWN"]),
+                )
+                .all()
+            ):
+                po.status = "CANCELLED"
+                po.updated_at = utc_now_naive()
+            db.commit()
+            return True, ""
+
+        # Live position still > 0: NEVER call position-wide cancel_position_tpsl!
+        if (
+            has_external_excess
+            and pre_live_qty is not None
+            and rem_live <= max(Decimal("0"), pre_live_qty - filled_qty) + qty_epsilon
+        ):
+            self._cancel_strategy_protection_by_id(db, intent, adapter)
+            return True, ""
+
+        return False, (
+            f"平仓回报已成交（{filled_qty}）但交易所仍有未预期剩余仓位 {rem_live}，已保留保护单待核对"
+        )
+
+    def reconcile_close_intent(
+        self,
+        db,
+        intent: ExecutionIntent,
+        adapter: ExchangeAdapter,
+        *,
+        qty_epsilon: Decimal = Decimal("1e-8"),
+    ) -> tuple[ExecutionIntent, bool]:
+        """Reconcile an existing close ExecutionIntent against exchange truth with fill deduplication."""
+        req_qty = to_decimal(intent.requested_quantity, default=Decimal("0"))
+        remaining_cancelled = False
+        try:
+            order = adapter.fetch_order(
+                intent.exchange_order_id or "",
+                intent.symbol,
+                client_order_id=intent.client_order_id,
+            )
+            new_state, parsed_filled, parsed_avg, parsed_fee, remaining_cancelled = _parse_order_fill_info(order, req_qty)
+            if isinstance(order, dict) and order.get("id") and not intent.exchange_order_id:
+                intent.exchange_order_id = str(order["id"])
+            dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
+            filled_qty = max(parsed_filled, dedup_filled)
+            avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+            fee_usdt = max(parsed_fee, dedup_fee)
+
+            if req_qty > 0 and filled_qty >= req_qty - qty_epsilon and new_state in (
+                OrderState.PARTIALLY_FILLED,
+                OrderState.SUBMITTED,
+                OrderState.UNKNOWN,
+            ):
+                new_state = OrderState.FILLED
+            elif new_state == OrderState.UNKNOWN and filled_qty > qty_epsilon and (req_qty <= 0 or filled_qty < req_qty - qty_epsilon):
+                new_state = OrderState.PARTIALLY_FILLED
+
+            current = OrderState(intent.order_state)
+            if new_state != current:
+                try:
+                    assert_order_transition(current, new_state)
+                    intent.order_state = new_state.value
+                except ValueError:
+                    intent.order_state = new_state.value
+
+            intent.filled_quantity = decimal_str(filled_qty)
+            if avg_price is not None:
+                intent.average_fill_price = decimal_str(avg_price)
+            intent.fee_usdt = decimal_str(fee_usdt)
+            if new_state != OrderState.UNKNOWN:
+                intent.error_message = ""
+            intent.updated_at = utc_now_naive()
+            self._upsert_close_trade(
+                db,
+                intent,
+                order_state=new_state,
+                filled_qty=filled_qty,
+                avg_price=avg_price,
+                fee_usdt=fee_usdt,
+            )
+            db.commit()
+            return intent, remaining_cancelled
+        except Exception as exc:
+            intent.error_message = f"平仓对账查询失败: {redact_sensitive(exc)}"
+            intent.updated_at = utc_now_naive()
+            db.commit()
+            return intent, False
+
+    def execute_close_order(
+        self,
+        db,
+        *,
+        context: ExecutionContext,
+        adapter: ExchangeAdapter,
+        symbol: str,
+        side: str,
+        quantity: Decimal,
+        position_batch_id: str,
+        signal_candle_ts: int | None,
+        pre_live_qty: Decimal | None = None,
+        has_external_excess: bool = False,
+        qty_epsilon: Decimal = Decimal("1e-8"),
+        manual_nonce: str = "",
+    ) -> OrderExecutionOutcome:
+        """Persistent, symbol-distinct, idempotent close-order lifecycle with pre-submit reconciliation."""
+        norm_sym = to_canonical_swap_symbol(symbol)
+        norm_side = norm_pos_side(side)
+        action = "close_long" if norm_side == "long" else "close_short"
+        close_lock = self._get_close_lock(
+            exchange=context.exchange,
+            environment=context.environment,
+            account_id=context.account_id,
+            strategy_id=context.strategy_id,
+            symbol=norm_sym,
+            side=norm_side,
+        )
+
+        with close_lock:
+            idem_key = build_close_idempotency_key(
+                exchange=context.exchange,
+                environment=context.environment,
+                account_id=context.account_id,
+                strategy_id=context.strategy_id,
+                symbol=norm_sym,
+                side=norm_side,
+                position_batch_id=position_batch_id,
+                signal_candle_ts=signal_candle_ts,
+                action=action,
+                manual_nonce=manual_nonce,
+            )
+
+            # 1. Cross-round / restart / concurrency guard: reconcile ANY unresolved close intent first!
+            unresolved = (
+                db.query(ExecutionIntent)
+                .filter(
+                    ExecutionIntent.exchange == context.exchange,
+                    ExecutionIntent.environment == context.environment,
+                    ExecutionIntent.account_id == context.account_id,
+                    ExecutionIntent.strategy_id == context.strategy_id,
+                    ExecutionIntent.symbol == norm_sym,
+                    ExecutionIntent.side == norm_side,
+                    ExecutionIntent.action == action,
+                    ExecutionIntent.order_state.in_([
+                        OrderState.RISK_APPROVED.value,
+                        OrderState.SUBMITTING.value,
+                        OrderState.SUBMITTED.value,
+                        OrderState.PARTIALLY_FILLED.value,
+                        OrderState.UNKNOWN.value,
+                    ]),
+                )
+                .order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc())
+                .first()
+            )
+            if unresolved is not None:
+                prior_filled = to_decimal(unresolved.filled_quantity, default=Decimal("0"))
+                unresolved, rem_cancelled = self.reconcile_close_intent(
+                    db, unresolved, adapter, qty_epsilon=qty_epsilon
+                )
+                u_state = OrderState(unresolved.order_state)
+                u_filled = to_decimal(unresolved.filled_quantity, default=Decimal("0"))
+                u_avg = to_decimal(unresolved.average_fill_price, default=None) if unresolved.average_fill_price else None
+                u_fee = to_decimal(unresolved.fee_usdt, default=Decimal("0"))
+
+                if u_state == OrderState.FILLED:
+                    post_ok, post_msg = self._finalize_close_protection_cleanup(
+                        db,
+                        unresolved,
+                        adapter,
+                        pre_live_qty=pre_live_qty,
+                        has_external_excess=has_external_excess,
+                        qty_epsilon=qty_epsilon,
+                    )
+                    if not post_ok:
+                        unresolved.error_message = post_msg
+                        db.commit()
+                    return OrderExecutionOutcome(
+                        intent=unresolved,
+                        order_state=u_state,
+                        protection_state=ProtectionState(unresolved.protection_state),
+                        reused_existing=True,
+                        order_id=unresolved.exchange_order_id or "",
+                        client_order_id=unresolved.client_order_id,
+                        filled_quantity=u_filled,
+                        average_price=u_avg,
+                        fee_usdt=u_fee,
+                        error_message=post_msg or unresolved.error_message or "",
+                        post_verify_ok=post_ok,
+                    )
+
+                still_in_flight = u_state in (
+                    OrderState.RISK_APPROVED,
+                    OrderState.SUBMITTING,
+                    OrderState.SUBMITTED,
+                    OrderState.UNKNOWN,
+                ) or (u_state == OrderState.PARTIALLY_FILLED and not rem_cancelled)
+
+                if still_in_flight or (unresolved.idempotency_key == idem_key and not (u_state == OrderState.PARTIALLY_FILLED and rem_cancelled)):
+                    return OrderExecutionOutcome(
+                        intent=unresolved,
+                        order_state=u_state,
+                        protection_state=ProtectionState(unresolved.protection_state),
+                        reused_existing=True,
+                        order_id=unresolved.exchange_order_id or "",
+                        client_order_id=unresolved.client_order_id,
+                        filled_quantity=u_filled,
+                        average_price=u_avg,
+                        fee_usdt=u_fee,
+                        error_message=unresolved.error_message or f"复用未完成平仓意图 {unresolved.intent_id}（状态 {u_state.value}）",
+                        remaining_cancelled=rem_cancelled,
+                    )
+
+                # Previous close intent is confirmed terminal (PARTIALLY_FILLED with remainder cancelled,
+                # or REJECTED/CANCELLED on a prior candle): archive the dead partial-fill intent as CLOSED
+                # (preserving its exact filled_quantity) and derive a deterministic remainder key!
+                if u_state == OrderState.PARTIALLY_FILLED and rem_cancelled:
+                    unresolved.order_state = OrderState.CLOSED.value
+                    unresolved.updated_at = utc_now_naive()
+                    db.commit()
+                    rem_nonce = f"rem:{unresolved.intent_id}:{decimal_str(u_filled)}"
+                    idem_key = build_close_idempotency_key(
+                        exchange=context.exchange,
+                        environment=context.environment,
+                        account_id=context.account_id,
+                        strategy_id=context.strategy_id,
+                        symbol=norm_sym,
+                        side=norm_side,
+                        position_batch_id=position_batch_id,
+                        signal_candle_ts=signal_candle_ts,
+                        action=action,
+                        manual_nonce=manual_nonce or rem_nonce,
+                    )
+
+                delta_filled = max(Decimal("0"), u_filled - prior_filled)
+                if delta_filled > 0:
+                    quantity = max(Decimal("0"), quantity - delta_filled)
+                if quantity <= qty_epsilon:
+                    return OrderExecutionOutcome(
+                        intent=unresolved,
+                        order_state=u_state,
+                        protection_state=ProtectionState(unresolved.protection_state),
+                        reused_existing=True,
+                        order_id=unresolved.exchange_order_id or "",
+                        client_order_id=unresolved.client_order_id,
+                        filled_quantity=u_filled,
+                        average_price=u_avg,
+                        fee_usdt=u_fee,
+                        error_message=unresolved.error_message or "",
+                        remaining_cancelled=rem_cancelled,
+                    )
+
+            # 2. Check exact idempotency_key (same signal candle + batch already persisted)
+            existing = (
+                db.query(ExecutionIntent)
+                .filter(ExecutionIntent.idempotency_key == idem_key)
+                .first()
+            )
+            if existing is not None:
+                e_state = OrderState(existing.order_state)
+                e_filled = to_decimal(existing.filled_quantity, default=Decimal("0"))
+                e_avg = to_decimal(existing.average_fill_price, default=None) if existing.average_fill_price else None
+                e_fee = to_decimal(existing.fee_usdt, default=Decimal("0"))
+                return OrderExecutionOutcome(
+                    intent=existing,
+                    order_state=e_state,
+                    protection_state=ProtectionState(existing.protection_state),
+                    reused_existing=True,
+                    order_id=existing.exchange_order_id or "",
+                    client_order_id=existing.client_order_id,
+                    filled_quantity=e_filled,
+                    average_price=e_avg,
+                    fee_usdt=e_fee,
+                    error_message=existing.error_message or f"复用已有平仓意图 {existing.intent_id}（状态 {e_state.value}）",
+                )
+
+            # 3. Persist new close ExecutionIntent BEFORE submitting to exchange
+            cid = make_exchange_client_order_id(context.exchange, idem_key, prefix="jxC")
+            intent = ExecutionIntent(
+                intent_id=uuid.uuid4().hex[:16],
+                idempotency_key=idem_key,
+                client_order_id=cid,
+                exchange=context.exchange,
+                environment=context.environment,
+                account_id=context.account_id,
+                strategy_id=context.strategy_id,
+                execution_id=context.execution_id,
+                symbol=norm_sym,
+                action=action,
+                side=norm_side,
+                signal_candle_ts=signal_candle_ts,
+                position_batch_id=position_batch_id or "",
+                order_state=OrderState.SUBMITTING.value,
+                protection_state=ProtectionState.NONE.value,
+                requested_quantity=decimal_str(quantity),
+                filled_quantity="0",
+                protected_quantity="0",
+                tp_protected_quantity="0",
+                sl_protected_quantity="0",
+                planned_price="0",
+            )
+            db.add(intent)
+            try:
+                db.commit()
+                db.refresh(intent)
+            except IntegrityError:
+                db.rollback()
+                existing = db.query(ExecutionIntent).filter(ExecutionIntent.idempotency_key == idem_key).one()
+                existing, rem_can = self.reconcile_close_intent(db, existing, adapter, qty_epsilon=qty_epsilon)
+                return OrderExecutionOutcome(
+                    intent=existing,
+                    order_state=OrderState(existing.order_state),
+                    protection_state=ProtectionState(existing.protection_state),
+                    reused_existing=True,
+                    order_id=existing.exchange_order_id or "",
+                    client_order_id=existing.client_order_id,
+                    filled_quantity=to_decimal(existing.filled_quantity, default=Decimal("0")),
+                    average_price=to_decimal(existing.average_fill_price, default=None) if existing.average_fill_price else None,
+                    fee_usdt=to_decimal(existing.fee_usdt, default=Decimal("0")),
+                    error_message=existing.error_message or "",
+                    remaining_cancelled=rem_can,
+                )
+
+            # 4. Submit reduce-only close order to exchange
+            try:
+                order = adapter.close_position(
+                    norm_sym,
+                    norm_side,
+                    quantity,
+                    client_order_id=intent.client_order_id,
+                )
+            except OrderUnknownError as exc:
+                err_s = redact_sensitive(exc)
+                intent.order_state = OrderState.UNKNOWN.value
+                intent.error_message = f"平仓超时状态未知（保留保护单，下次先对账）: {err_s}"
+                intent.updated_at = utc_now_naive()
+                self._record_risk_event(db, intent, "close_order_unknown", "critical", intent.error_message)
+                db.commit()
+                return OrderExecutionOutcome(
+                    intent=intent,
+                    order_state=OrderState.UNKNOWN,
+                    protection_state=ProtectionState.NONE,
+                    order_id=intent.exchange_order_id or "",
+                    client_order_id=intent.client_order_id,
+                    filled_quantity=Decimal("0"),
+                    error_message=intent.error_message,
+                )
+            except Exception as exc:
+                err_s = redact_sensitive(exc)
+                intent.order_state = OrderState.REJECTED.value
+                intent.error_message = f"平仓被拒绝或失败: {err_s}"
+                intent.updated_at = utc_now_naive()
+                db.commit()
+                return OrderExecutionOutcome(
+                    intent=intent,
+                    order_state=OrderState.REJECTED,
+                    protection_state=ProtectionState.NONE,
+                    order_id=intent.exchange_order_id or "",
+                    client_order_id=intent.client_order_id,
+                    filled_quantity=Decimal("0"),
+                    error_message=intent.error_message,
+                )
+
+            # 5. Parse response + deduplicate fills (NEVER fabricate filled_qty = requested_qty!)
+            new_state, parsed_filled, parsed_avg, parsed_fee, rem_cancelled = _parse_order_fill_info(order, quantity)
+            intent.exchange_order_id = str((order or {}).get("id") or "") if isinstance(order, dict) else ""
+            dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
+            filled_qty = max(parsed_filled, dedup_filled)
+            avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+            fee_usdt = max(parsed_fee, dedup_fee)
+
+            # If exchange returned SUBMITTED or UNKNOWN with an order_id, query fetch_order once to resolve fill
+            if new_state in (OrderState.SUBMITTED, OrderState.UNKNOWN) and intent.exchange_order_id:
+                try:
+                    checked = adapter.fetch_order(
+                        intent.exchange_order_id,
+                        norm_sym,
+                        client_order_id=intent.client_order_id,
+                    )
+                    c_state, c_parsed_filled, c_avg, c_fee, c_rem_can = _parse_order_fill_info(checked, quantity)
+                    c_dedup_filled, c_dedup_avg, c_dedup_fee = record_intent_fills(db, intent, checked)
+                    if c_state != OrderState.UNKNOWN or new_state == OrderState.UNKNOWN:
+                        new_state = c_state
+                        rem_cancelled = c_rem_can
+                    filled_qty = max(filled_qty, c_parsed_filled, c_dedup_filled)
+                    if c_dedup_avg is not None:
+                        avg_price = c_dedup_avg
+                    elif c_avg is not None:
+                        avg_price = c_avg
+                    fee_usdt = max(fee_usdt, c_fee, c_dedup_fee)
+                except Exception as fetch_exc:
+                    logger.warning("Close order fill verification query failed: %s", redact_sensitive(fetch_exc))
+
+            if quantity > 0 and filled_qty >= quantity - qty_epsilon and new_state in (
+                OrderState.PARTIALLY_FILLED,
+                OrderState.SUBMITTED,
+                OrderState.UNKNOWN,
+            ):
+                new_state = OrderState.FILLED
+            elif new_state == OrderState.UNKNOWN and filled_qty > qty_epsilon and filled_qty < quantity - qty_epsilon:
+                new_state = OrderState.PARTIALLY_FILLED
+
+            intent.order_state = new_state.value
+            intent.filled_quantity = decimal_str(filled_qty)
+            if avg_price is not None:
+                intent.average_fill_price = decimal_str(avg_price)
+            intent.fee_usdt = decimal_str(fee_usdt)
+            if new_state == OrderState.UNKNOWN and not intent.error_message:
+                intent.error_message = "平仓回执未确认有效成交数量，已进入 UNKNOWN 待对账状态（保留保护单）"
+                self._record_risk_event(db, intent, "close_fill_unconfirmed", "critical", intent.error_message)
+            intent.updated_at = utc_now_naive()
+            self._upsert_close_trade(
+                db,
+                intent,
+                order_state=new_state,
+                filled_qty=filled_qty,
+                avg_price=avg_price,
+                fee_usdt=fee_usdt,
+            )
+            db.commit()
+
+            # 6. Post-close verification & protection cleanup ONLY when confirmed FILLED!
+            post_ok = True
+            post_msg = ""
+            if new_state == OrderState.FILLED:
+                post_ok, post_msg = self._finalize_close_protection_cleanup(
+                    db,
+                    intent,
+                    adapter,
+                    pre_live_qty=pre_live_qty,
+                    has_external_excess=has_external_excess,
+                    qty_epsilon=qty_epsilon,
+                )
+                if not post_ok:
+                    intent.error_message = post_msg
+                    intent.updated_at = utc_now_naive()
+                    self._record_risk_event(db, intent, "close_post_verify_mismatch", "critical", post_msg)
+                    db.commit()
+
+            return OrderExecutionOutcome(
+                intent=intent,
+                order_state=new_state,
+                protection_state=ProtectionState.NONE,
+                reused_existing=False,
+                order_id=intent.exchange_order_id or "",
+                client_order_id=intent.client_order_id,
+                filled_quantity=filled_qty,
+                average_price=avg_price,
+                fee_usdt=fee_usdt,
+                error_message=post_msg or intent.error_message or "",
+                post_verify_ok=post_ok,
+                remaining_cancelled=rem_cancelled,
+            )
 
     def attach_protection(
         self,
@@ -1189,8 +1894,12 @@ class OrderService:
             account_risk_coordinator.finish_risk_submission(intent.intent_id)
 
         # Parse exchange response (STRICT P1-03: never infer requested_qty when filled is missing!)
-        new_state, filled_qty, avg_price, fee_usdt, remaining_cancelled = _parse_order_fill_info(order, quantity)
+        new_state, parsed_filled, parsed_avg, parsed_fee, remaining_cancelled = _parse_order_fill_info(order, quantity)
         intent.exchange_order_id = str((order or {}).get("id") or "")
+        dedup_filled, dedup_avg, dedup_fee = record_intent_fills(db, intent, order)
+        filled_qty = max(parsed_filled, dedup_filled)
+        avg_price = dedup_avg if dedup_avg is not None else parsed_avg
+        fee_usdt = max(parsed_fee, dedup_fee)
         intent.order_state = new_state.value
         intent.filled_quantity = decimal_str(filled_qty)
         if avg_price is not None:
@@ -1557,7 +2266,7 @@ class OrderService:
                     and filled_dec > 0
                     and reconciled.protection_state in blocking_prot_states
                 )
-                if err_text.startswith("对账查询失败") or reconciled.order_state == OrderState.UNKNOWN.value or prot_failed:
+                if err_text.startswith(("对账查询失败", "平仓对账查询失败")) or reconciled.order_state == OrderState.UNKNOWN.value or prot_failed:
                     failed_scopes[scope] = err_text or (
                         f"意图 {reconciled.intent_id} 保护单状态异常 ({reconciled.protection_state})"
                         if prot_failed

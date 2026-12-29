@@ -17,7 +17,7 @@ from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "2.1.3"
+SCHEMA_VERSION = "2.1.4"
 
 _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "system_config": [
@@ -121,6 +121,7 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "execution_intents": [
         ("tp_protected_quantity", "VARCHAR(80) DEFAULT '0'"),
         ("sl_protected_quantity", "VARCHAR(80) DEFAULT '0'"),
+        ("position_batch_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
     ],
     "ledger_sync_states": [
         ("status", "VARCHAR(20) NOT NULL DEFAULT 'NEVER_SYNCED'"),
@@ -160,6 +161,8 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_positions_scope_batch ON positions (exchange, environment, account_id, sync_batch_id)",
     "CREATE INDEX IF NOT EXISTS ix_pos_sync_scopes_scope ON position_sync_scopes (exchange, environment, account_id)",
     "CREATE INDEX IF NOT EXISTS ix_pos_sync_batches_scope_gen ON position_sync_batches (exchange, environment, account_id, generation)",
+    "CREATE INDEX IF NOT EXISTS ix_intent_fills_intent ON intent_fills (intent_id)",
+    "CREATE INDEX IF NOT EXISTS ix_intent_fills_scope_strat ON intent_fills (exchange, environment, account_id, strategy_id, symbol, side)",
 )
 
 
@@ -281,6 +284,31 @@ def run_sqlite_migrations(db_path: str | Path) -> dict[str, object]:
                 writer_pid INTEGER NOT NULL DEFAULT 0,
                 error_message TEXT NOT NULL DEFAULT '',
                 CONSTRAINT uq_position_sync_batch_scope_gen UNIQUE (exchange, environment, account_id, generation)
+            )
+            """
+        )
+
+        # Ensure v2.1.4 deduplicated intent fill ledger exists
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS intent_fills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                intent_id VARCHAR(64) NOT NULL,
+                exchange VARCHAR(20) NOT NULL,
+                environment VARCHAR(10) NOT NULL,
+                account_id VARCHAR(80) NOT NULL,
+                strategy_id INTEGER,
+                symbol VARCHAR(50) NOT NULL,
+                side VARCHAR(10) NOT NULL,
+                action VARCHAR(20) NOT NULL,
+                exchange_order_id VARCHAR(100) NOT NULL,
+                fill_id VARCHAR(100) NOT NULL,
+                quantity VARCHAR(80) NOT NULL,
+                price VARCHAR(80) NOT NULL DEFAULT '0',
+                fee_usdt VARCHAR(80) NOT NULL DEFAULT '0',
+                filled_at DATETIME,
+                created_at DATETIME,
+                CONSTRAINT uq_intent_fill_dedup UNIQUE (exchange, environment, account_id, symbol, exchange_order_id, fill_id)
             )
             """
         )

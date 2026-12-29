@@ -1219,6 +1219,23 @@ def _merge_held_position_symbols(
         merged.append(norm)
         added_symbols.append(norm)
 
+    # Also merge symbols where this strategy has provable remaining contracts in the same scope
+    # (covers shared/mixed positions where Position.strategy_id is intentionally None).
+    from app.execution.position_ledger import get_strategy_provable_symbols
+    for prov_sym in get_strategy_provable_symbols(
+        db,
+        exchange=exchange,
+        environment=environment,
+        account_id=account_id,
+        strategy_id=strategy_id,
+    ):
+        norm = _normalize_symbol(prov_sym)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        merged.append(norm)
+        added_symbols.append(norm)
+
     if added_symbols:
         logger.info(
             "Strategy %s merged %d same-scope held position symbol(s) into evaluation: %s",
@@ -1585,9 +1602,23 @@ def _run_strategy_for_symbol(
         db.commit()
         return SymbolExecutionResult(symbol=symbol, status=ExecutionStatus.DATA_ERROR, error_message=err_msg)
 
-    # 2. Get position info for this symbol
+    # 2. Get strategy-scoped provable position info for this symbol (never expose manual/other-strategy holdings as own!)
+    if context is not None:
+        from app.execution.position_ledger import build_strategy_scoped_positions
+        decision_positions = build_strategy_scoped_positions(
+            db,
+            exchange=context.exchange,
+            environment=context.environment,
+            account_id=context.account_id,
+            strategy_id=strategy.id,
+            live_positions=all_positions,
+            symbol=symbol,
+        )
+    else:
+        decision_positions = all_positions
+
     pos_info = "无持仓"
-    for p in all_positions:
+    for p in decision_positions:
         if _normalize_symbol(p.get("symbol", "")) == _normalize_symbol(symbol):
             side = p.get("side", "")
             contracts = p.get("contracts", 0)
@@ -1656,9 +1687,9 @@ def _run_strategy_for_symbol(
 
     prompt = _with_tpsl_instruction(prompt)
 
-    # 4. Call AI or use rules engine
+    # 4. Call AI or use rules engine (strictly using strategy-scoped provable positions!)
     if not use_ai:
-        ai_result = _rules_engine(symbol, indicators, all_positions, rules=rule_thresholds)
+        ai_result = _rules_engine(symbol, indicators, decision_positions, rules=rule_thresholds)
         prompt = ""  # 纯规则模式不发送 Prompt
     else:
         ai_result = call_ai(strategy, prompt)
@@ -1763,6 +1794,7 @@ def _run_strategy_for_symbol(
                     side=close_side,
                     live_positions=all_positions,
                     log=log,
+                    signal_candle_ts=signal_candle_ts,
                 )
             else:
                 _execute_close(db, strategy, symbol, close_side, all_positions, log)
@@ -2481,45 +2513,21 @@ def sync_positions(*, exchange: str = "okx", environment: str | None = None) -> 
                 Position.account_id == acct,
             ).delete(synchronize_session=False)
 
+            from app.decimal_utils import to_decimal as _to_dec
+            from app.execution.position_ledger import resolve_synced_position_strategy_id
             new_positions: list[Position] = []
             for item in normalized_items:
                 sym = item["symbol"]
                 side = item["side"]
-                strategy_id = None
-
-                # Prefer same-scope filled ExecutionIntent; fall back to same-scope open Trade (excluding LEGACY)
-                matched_intent = (
-                    db.query(ExecutionIntent)
-                    .filter(
-                        ExecutionIntent.exchange == ex,
-                        ExecutionIntent.environment == env,
-                        ExecutionIntent.account_id == acct,
-                        ExecutionIntent.symbol == sym,
-                        ExecutionIntent.side == side,
-                        ExecutionIntent.order_state.in_(("FILLED", "PARTIALLY_FILLED")),
-                    )
-                    .order_by(ExecutionIntent.created_at.desc())
-                    .first()
+                strategy_id = resolve_synced_position_strategy_id(
+                    db,
+                    exchange=ex,
+                    environment=env,
+                    account_id=acct,
+                    symbol=sym,
+                    side=side,
+                    live_size=_to_dec(item["size"], default=Decimal("0")),
                 )
-                if matched_intent is not None and matched_intent.strategy_id is not None:
-                    strategy_id = matched_intent.strategy_id
-                else:
-                    matched_trade = (
-                        db.query(Trade)
-                        .filter(
-                            Trade.exchange == ex,
-                            Trade.environment == env,
-                            Trade.account_id == acct,
-                            Trade.account_id != "LEGACY",
-                            Trade.action == "open",
-                            Trade.symbol == sym,
-                            Trade.side == side,
-                        )
-                        .order_by(Trade.created_at.desc())
-                        .first()
-                    )
-                    if matched_trade is not None:
-                        strategy_id = matched_trade.strategy_id
 
                 pos = Position(
                     strategy_id=strategy_id,
