@@ -55,7 +55,7 @@ body {
   --bs-secondary-color: var(--text-2);
   --bs-border-color: var(--border);
   font-family: Inter, "Segoe UI", Arial, sans-serif;
-  font-size: 0.92rem;
+  font-size: var(--fs-body);
   color: var(--text-1);
   background:
     radial-gradient(circle at 10% 10%, rgba(0, 212, 255, 0.13), transparent 34%),
@@ -152,7 +152,7 @@ h1, h2, h3, h4, h5, h6 {
   --bs-table-bg: transparent;
   --bs-table-border-color: var(--border);
   --bs-table-hover-color: var(--text-0);
-  --bs-table-hover-bg: rgba(0, 212, 255, 0.08);
+  --bs-table-hover-bg: var(--surface-2);
   color: var(--text-1);
   margin-bottom: 0;
 }
@@ -181,7 +181,7 @@ html[data-theme="light"] .table > thead.table-dark > tr > th {
 }
 
 .table-hover > tbody > tr:hover > * {
-  background-color: rgba(0, 212, 255, 0.08);
+  background-color: var(--surface-2);
   color: var(--text-0);
 }
 
@@ -202,12 +202,21 @@ a:hover,
   color: var(--text-0);
 }
 
-html[data-theme="light"] .text-success {
-  color: #0f7a55 !important;
+.text-success {
+  color: var(--success) !important;
 }
 
-html[data-theme="light"] .text-danger {
-  color: #b4233a !important;
+.text-danger {
+  color: var(--danger) !important;
+}
+
+.text-warning {
+  color: var(--warning) !important;
+}
+
+.text-info,
+.text-primary {
+  color: var(--accent) !important;
 }
 
 .form-control,
@@ -249,15 +258,13 @@ html[data-theme="light"] .input-group-text {
 
 .btn-primary:hover,
 .btn-primary:focus {
-  color: #00131b;
-  filter: brightness(1.04);
-  box-shadow: 0 10px 24px rgba(0, 212, 255, 0.34);
+  color: var(--on-accent);
+  box-shadow: none;
 }
 
 .btn-outline-primary,
 .btn-outline-info,
 .btn-outline-light,
-.btn-outline-danger,
 .btn-outline-secondary {
   border-color: var(--border);
   color: var(--text-0);
@@ -266,12 +273,11 @@ html[data-theme="light"] .input-group-text {
 .btn-outline-primary:hover,
 .btn-outline-info:hover,
 .btn-outline-light:hover,
-.btn-outline-danger:hover,
 .btn-outline-secondary:hover {
-  background: linear-gradient(120deg, rgba(0, 212, 255, 0.22), rgba(180, 0, 255, 0.18));
-  border-color: rgba(0, 212, 255, 0.52);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   color: var(--text-0);
-  box-shadow: 0 0 18px rgba(0, 212, 255, 0.18);
+  box-shadow: none;
 }
 
 .badge {
@@ -352,7 +358,7 @@ html[data-theme="light"] code {
 .log-pre {
   max-height: 300px;
   overflow: auto;
-  font-size: 0.82rem;
+  font-size: var(--fs-control);
   white-space: pre-wrap;
   background: rgba(16, 27, 49, 0.88);
   border: 1px solid var(--border);
@@ -402,16 +408,11 @@ canvas {
 
 @media (max-width: 768px) {
   body {
-    font-size: 0.88rem;
+    font-size: var(--fs-body);
   }
 
   h4 {
-    font-size: 1.1rem;
+    font-size: var(--fs-section);
   }
 
-  .btn,
-  .form-control,
-  .form-select {
-    font-size: 0.85rem;
-  }
 }

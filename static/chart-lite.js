@@ -135,9 +135,10 @@
     // ── plot box ────────────────────────────────────────────────
     var legendOn = !(plugins.legend && plugins.legend.display === false);
     var padTop = legendOn ? 26 : 10;
-    var padLeft = 62;
+    ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
+    var padLeft = Math.max(62, Math.ceil(Math.max.apply(null, scale.ticks.map(function (t) { return ctx.measureText(fmtY(t)).width; }))) + 12);
     var padRight = 12;
-    var padBottom = 24;
+    var padBottom = 28;
     var plotW = cssW - padLeft - padRight;
     var plotH = cssH - padTop - padBottom;
     if (plotW <= 10 || plotH <= 10) return;
@@ -153,7 +154,7 @@
     };
 
     // ── horizontal grid + y labels ──────────────────────────────
-    ctx.font = '11px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+    ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'right';
     scale.ticks.forEach(function (t) {
@@ -179,7 +180,7 @@
     var sameDay = labelStrs.every(function (s) {
       return (s.match(dateRe) || [null, ''])[1] === firstDate;
     });
-    var perTick = firstDate && !sameDay ? 92 : 72;
+    var perTick = firstDate && !sameDay ? 110 : 86;
     var fitTicks = Math.max(2, Math.floor(plotW / perTick));
     maxTicks = Math.min(maxTicks, fitTicks);
     var stride = Math.max(1, Math.ceil(labels.length / maxTicks));
@@ -193,7 +194,8 @@
         // Same day: only the time matters. Multi-day: keep MM-DD HH:MM.
         tickText = sameDay ? rawLabel.replace(/^.*\s/, '') : rawLabel.replace(/^\d{4}-/, '');
       }
-      ctx.fillText(tickText, xAt(i), padTop + plotH + 8);
+      var halfW = ctx.measureText(tickText).width / 2;
+      ctx.fillText(tickText, Math.min(Math.max(xAt(i), halfW), cssW - halfW), padTop + plotH + 8);
     }
 
     // ── series ──────────────────────────────────────────────────
@@ -250,7 +252,7 @@
     if (legendOn && datasets[0].label) {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.font = '12px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+      ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
       var legendColor = (plugins.legend && plugins.legend.labels && plugins.legend.labels.color) || textColor;
       ctx.fillStyle = datasets[0].borderColor || '#00ff88';
       ctx.fillRect(padLeft, padTop - 16, 14, 3);

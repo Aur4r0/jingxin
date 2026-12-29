@@ -105,12 +105,12 @@ async function loadDocs() {
           <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
             <div>
               <h3 class="h6 mb-1">${escapeHtml(d.name)}</h3>
-              <span class="jx-muted" style="font-size:12px;">${escapeHtml(d.slug)}.md · ${escapeHtml(d.exchange.toUpperCase())} · ${escapeHtml(d.schedule.timeframe)} / ${escapeHtml(d.schedule.interval_minutes)}m</span>
+              <span class="jx-muted" style="font-size:var(--fs-caption);">${escapeHtml(d.slug)}.md · ${escapeHtml(d.exchange.toUpperCase())} · ${escapeHtml(d.schedule.timeframe)} / ${escapeHtml(d.schedule.interval_minutes)}m</span>
             </div>
             <span class="jx-status">${escapeHtml(d.engine.mode === 'rules' ? '纯规则' : 'AI 决策')}</span>
           </div>
           <p class="jx-caption mt-0 mb-3">${escapeHtml(d.description || '无描述')}</p>
-          <div class="d-flex flex-wrap gap-2 mb-3" style="font-size:12px;">
+          <div class="d-flex flex-wrap gap-2 mb-3" style="font-size:var(--fs-caption);">
             <span class="jx-status">仓位 ${escapeHtml(d.risk.position_usdt)}U · ${escapeHtml(d.risk.leverage)}x</span>
             ${d.risk.min_confidence ? `<span class="jx-status">置信度 ≥ ${escapeHtml(d.risk.min_confidence)}</span>` : ''}
             ${d.risk.min_rr_ratio ? `<span class="jx-status">盈亏比 ≥ ${escapeHtml(d.risk.min_rr_ratio)}</span>` : ''}
