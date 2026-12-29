@@ -13,6 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.ai_client as ai_client
+import app.engine as engine_mod
 from app.models import Base, Strategy
 from app.risk_guard import MAX_HARD_LEVERAGE
 from app.strategy_docs import (
@@ -50,10 +51,11 @@ SINGLE_COIN_SPECS = {
 }
 
 
-def _sample_engine_template_vars(symbol: str) -> dict:
+def _sample_engine_template_vars(symbol: str, timeframe: str = "4h") -> dict:
     """Mirror the exact template_vars keys built in app/engine.py."""
     return {
         "symbol": symbol,
+        "timeframe": timeframe,
         "klines": "01-01 00:00 | 100.00 | 102.00 | 99.00 | 101.00 | 1234.50",
         "current_time": "2026-12-29 09:00:00",
         "current_price": "101.00",
@@ -122,20 +124,28 @@ class SingleCoinBlueprintsTests(unittest.TestCase):
                 self.assertEqual(doc.ai_model, "")
                 self.assertEqual(doc.ai_base_url, "")
 
-                # Prompt requires tp_price & sl_price and uses Loop 1 indicators cleanly
+                # Prompt requires tp_price & sl_price, uses dynamic {timeframe}, and uses Loop 1 indicators cleanly
                 self.assertIn("tp_price", doc.prompt)
                 self.assertIn("sl_price", doc.prompt)
+                self.assertIn("【周期】{timeframe}", doc.prompt)
+                self.assertNotIn("【周期】5m", doc.prompt)
+                self.assertNotIn("【周期】15m", doc.prompt)
                 self.assertIn("{bb_width_pct}", doc.prompt)
                 self.assertIn("{macd_cross}", doc.prompt)
                 self.assertIn("{trend_20}", doc.prompt)
                 self.assertIn("{change_20_pct}", doc.prompt)
 
-                # Must format cleanly with engine template_vars without KeyError
-                rendered_prompt = doc.prompt.format(**_sample_engine_template_vars(spec["symbol"]))
-                self.assertNotRegex(rendered_prompt, unformatted_placeholder_re)
-                self.assertIn(spec["symbol"], rendered_prompt)
-                self.assertIn("金叉", rendered_prompt)
-                self.assertIn("上涨", rendered_prompt)
+                # Must format cleanly with engine template_vars without KeyError across timeframes
+                for tf in ("4h", "15m"):
+                    rendered_prompt = doc.prompt.format(
+                        **_sample_engine_template_vars(spec["symbol"], timeframe=tf)
+                    )
+                    self.assertNotRegex(rendered_prompt, unformatted_placeholder_re)
+                    self.assertIn(f"【周期】{tf}", rendered_prompt)
+                    self.assertNotIn("【周期】{timeframe}", rendered_prompt)
+                    self.assertIn(spec["symbol"], rendered_prompt)
+                    self.assertIn("金叉", rendered_prompt)
+                    self.assertIn("上涨", rendered_prompt)
 
                 # Round-trip serialization preserves fields and never emits top-level enabled
                 re_rendered = render_doc(doc)
@@ -167,6 +177,70 @@ class SingleCoinBlueprintsTests(unittest.TestCase):
                     self.assertEqual(strategy.interval_minutes, spec["interval_minutes"])
                     self.assertEqual(strategy.leverage, spec["leverage"])
                     self.assertEqual(json.loads(strategy.symbols_json), [spec["symbol"]])
+        finally:
+            db.close()
+            engine.dispose()
+
+    def test_engine_run_symbol_renders_dynamic_timeframe_in_single_coin_prompts(self):
+        """Verify app/engine.py injects timeframe into template_vars and formats without KeyError."""
+        base_ts = 1700000000000
+        candles = [
+            [base_ts + i * 3600_000, 100.0 + i * 0.1, 102.0 + i * 0.1, 99.0 + i * 0.1, 101.0 + i * 0.1, 1000.0 + i]
+            for i in range(60)
+        ]
+
+        class _FakeAdapter:
+            def fetch_ohlcv(self, symbol, timeframe="15m", limit=200):
+                return candles
+
+            def fetch_ticker(self, symbol):
+                return {"last": candles[-1][4]}
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine)
+        db = Session()
+        try:
+            for slug, spec in SINGLE_COIN_SPECS.items():
+                doc = load_doc(slug, docs_dir=DEFAULT_DOCS_DIR)
+                for tf in ("4h", "15m"):
+                    with self.subTest(slug=slug, timeframe=tf):
+                        strategy = import_doc_to_strategy(db, doc)
+                        strategy.timeframe = tf
+                        db.commit()
+
+                        captured: list[str] = []
+
+                        def _fake_call_ai(_strategy, prompt_text):
+                            captured.append(prompt_text)
+                            return {
+                                "action": "hold",
+                                "symbol": spec["symbol"],
+                                "confidence": 0,
+                                "reasoning": "test",
+                                "tp_price": None,
+                                "sl_price": None,
+                            }
+
+                        with patch.object(engine_mod, "call_ai", side_effect=_fake_call_ai):
+                            engine_mod._run_strategy_for_symbol(
+                                db=db,
+                                strategy=strategy,
+                                symbol=spec["symbol"],
+                                equity=1000.0,
+                                available=900.0,
+                                all_positions=[],
+                                adapter=_FakeAdapter(),
+                            )
+
+                        self.assertEqual(len(captured), 1)
+                        rendered = captured[0]
+                        self.assertIn(f"【周期】{tf}", rendered)
+                        self.assertNotIn("【周期】{timeframe}", rendered)
+                        self.assertNotIn("{timeframe}", rendered)
+                        # Escaped JSON braces {{ / }} only resolve when str.format() succeeds without KeyError
+                        self.assertNotIn("{{", rendered)
+                        self.assertNotIn("}}", rendered)
         finally:
             db.close()
             engine.dispose()
