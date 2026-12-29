@@ -662,7 +662,8 @@ def sync_symbol_fills_before_close(
 
     Returns (ok, error_kind, message):
     - (True, '', '') when no active open intent exists, on-demand sync succeeds, or fresh LedgerSyncState covers it.
-    - (False, 'sync_failed', msg) on network / incomplete pagination / fill conflict (Fail-Closed -> DATA_ERROR).
+    - (False, 'sync_pending', msg) on a committed, advancing page cursor (no order).
+    - (False, 'sync_failed', msg) on network / malformed pagination / fill conflict (Fail-Closed -> DATA_ERROR).
     - (False, 'unsupported', msg) when adapter lacks fetch_recent_fills and LedgerSyncState is not fresh/complete (Fail-Closed -> RISK_REJECTED).
     """
     norm_sym = to_canonical_swap_symbol(symbol)
@@ -690,7 +691,7 @@ def sync_symbol_fills_before_close(
         try:
             fresh = _sync_okx_close_pages(db, adapter, env, acct, norm_sym, since_ms)
             if fresh is None:
-                return False, "sync_failed", "OKX 成交分页尚未完成，已保存进度，禁止自动平仓"
+                return False, "sync_pending", "OKX 成交分页尚未完成，已保存进度，禁止自动平仓"
             intents, _, local, fills = _scope_evidence(db, ex, env, acct, norm_sym, norm_side)
             for it in intents:
                 if it.action not in ("open_long", "open_short"):

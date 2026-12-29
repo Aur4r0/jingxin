@@ -1002,6 +1002,9 @@ def _run_strategy_impl(strategy_id: int) -> StrategyExecutionResult | None:
             account_id=ctx.account_id,
             symbol_results=symbol_results,
         )
+        # 续页不增加也不清零错误计数；同轮其他标的的真实错误仍按聚合结果处理。
+        if not agg.is_system_error and any(r.fill_sync_pending for r in symbol_results):
+            return agg
         _record_strategy_outcome(
             db, strategy, agg.is_system_error, agg.error_message,
             execution_status=agg.status,

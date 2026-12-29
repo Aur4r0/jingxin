@@ -1460,7 +1460,7 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                 and int(row["ts"]) >= int(params["begin"])
             ][:100]}
 
-        for attempt, expected in enumerate([ExecutionStatus.DATA_ERROR] * 3 + [ExecutionStatus.SUCCESS]):
+        for attempt, expected in enumerate([ExecutionStatus.PENDING] + [ExecutionStatus.DATA_ERROR] * 2 + [ExecutionStatus.SUCCESS]):
             adapter = OfflineOKX(ctx, self._creds(), positions=[dict(symbol=symbol, side="long", contracts=2)])
             adapter._client.request = request
             with self.Session() as db:
@@ -1472,7 +1472,7 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                 )
                 self.assertEqual(result.status, expected, result.error_message)
                 state = db.query(CloseFillCheckpoint).one()
-                if expected == ExecutionStatus.DATA_ERROR:
+                if expected != ExecutionStatus.SUCCESS:
                     # 请求失败或前段重查缺页时不推进断点。
                     self.assertEqual(state.after, "4")
                     self.assertEqual(adapter.close_calls, [])
