@@ -1409,6 +1409,7 @@ def _run_strategy_for_symbol(
     from datetime import datetime as _dt
     template_vars = {
         "symbol": symbol,
+        "timeframe": timeframe,
         "klines": klines_str,
         "current_time": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
         "current_price": _price_fmt(current_price),

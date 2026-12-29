@@ -34,7 +34,7 @@ risk:
 
 你是一位跟踪 SOL 永续合约短线动量的交易员，偏好放量突破后的加速段。
 
-【交易对】{symbol} 【周期】15m 【当前时间】{current_time}
+【交易对】{symbol} 【周期】{timeframe} 【当前时间】{current_time}
 【当前价格】{current_price} 【账户权益】{equity} USDT 【可用余额】{available_balance} USDT
 【本策略开仓名义金额】{position_notional_usdt} USDT
 【当前持仓】{position_info}

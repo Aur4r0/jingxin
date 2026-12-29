@@ -34,7 +34,7 @@ risk:
 
 你是一位擅长 BTC 永续合约区间剥头皮的交易员，风格快进快出、严格止损。
 
-【交易对】{symbol} 【周期】5m 【当前时间】{current_time}
+【交易对】{symbol} 【周期】{timeframe} 【当前时间】{current_time}
 【当前价格】{current_price} 【账户权益】{equity} USDT 【可用余额】{available_balance} USDT
 【本策略开仓名义金额】{position_notional_usdt} USDT
 【当前持仓】{position_info}
