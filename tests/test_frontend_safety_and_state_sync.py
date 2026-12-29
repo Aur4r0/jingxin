@@ -1,15 +1,8 @@
 """Regression tests for the 6 frontend safety and state-sync must-fix items."""
 
-import base64
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-
-os.environ.setdefault("ENCRYPTION_KEY", base64.urlsafe_b64encode(b"0" * 32).decode())
-os.environ.setdefault("APP_USERNAME", "test-admin")
-os.environ.setdefault("APP_SESSION_SECRET", "test-session-secret-only")
-os.environ.setdefault("APP_PASSWORD_HASH", "test-hash")
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker

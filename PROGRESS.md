@@ -118,6 +118,15 @@
   - 隔离 Headless Chrome 端到端实测：5/5 场景全部通过（新增 Scenario 5：纯规则策略干净态顶栏软刷新后 `#aiConfigSection`/`#promptSection` 保持隐藏且 `#promptTemplate` 无 `required`，新 DOM 编辑名称与增删交易对后 `dataset.dirty === "true"` 且指纹变化，二次切换顶栏环境完整保留草稿）。
   - 发布路径检查与空白检查：`scripts/release_check.py` 通过，`git diff --check origin/main...HEAD` 通过。
 
+## CI 跨测试污染修复（2026-12-30）
+
+- **根因**：`tests/test_frontend_safety_and_state_sync.py` 顶层在模块导入期写入了 `os.environ.setdefault("ENCRYPTION_KEY", ...)`。GitHub Actions（`.github/workflows/tests.yml`）将随机 `ENCRYPTION_KEY` 写入 `.env` 而非环境变量：父进程在导入更早测试时已从 `.env` 读取随机密钥 A，随后导入 `test_frontend_safety_and_state_sync.py` 将全零占位密钥 B 写入 `os.environ`；后续 `test_t07` / `test_t08` 的多进程子进程继承 `os.environ["ENCRYPTION_KEY"]`（密钥 B 覆盖 `.env` 密钥 A），导致解密 SQLite 中用密钥 A 加密的凭据失败（`sync_positions` 返回 `False`）。
+- **修复**：移除 `tests/test_frontend_safety_and_state_sync.py` 模块顶层对 `os.environ` 的写入（与 `test_workspace_views.py` 一致，零业务代码改动）。
+- **双模式验证**（复刻 CI `.env` 初始化，执行完毕自动清理临时 `.env` 与 `trading.db`）：
+  - `fork` 模式全量 Python 单测：`Ran 421 tests`，`OK`。
+  - `spawn` 模式全量 Python 单测：`Ran 421 tests in 29.392s`，`OK`。
+  - Node 全量单测：`tests 6, pass 6, fail 0`；`scripts/release_check.py` 与 `git diff --check origin/main...HEAD` 通过。
+
 ## 下一步
 
-- 交由协调器复核后创建 GitHub PR（未创建/合并 PR，未触碰 preview/生产目录）。
+- 推送至 `origin/fix/frontend-safety-and-state-sync`，等待 PR #16 GitHub Actions CI 全绿。
