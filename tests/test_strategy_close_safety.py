@@ -1264,6 +1264,70 @@ class StrategyCloseSafetyTests(unittest.TestCase):
             self.assertEqual(len(adapter.fetch_recent_fills_calls), 2)
             self.assertEqual([c["amount"] for c in adapter.close_calls], [Decimal("1")])
 
+    def _okx_coverage_case(self, case):
+        from app.adapters.okx import OKXAdapter
+        from app.execution.position_ledger import sync_symbol_fills_before_close
+        from app.fill_ledger import store_fills
+
+        class OfflineOKX(_MockCloseExchangeAdapter, OKXAdapter):
+            pass
+
+        symbol = "BTC-USDT-SWAP"
+        ctx = self._ctx(self.s1_id)
+        adapter = OfflineOKX(ctx, self._creds(), positions=[dict(symbol=symbol, side="long", contracts=2)])
+        start = utc_now_naive() - timedelta(minutes=20)
+        start_ms = int(start.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+        def fill(n, minute, oid, side="buy", pos="long"):
+            return dict(instId=symbol, ordId=oid, tradeId=str(n), billId=str(n), side=side,
+                        posSide=pos, fillPx="100", fillSz="2", ts=str(start_ms + minute * 60000))
+
+        history = []
+        def request(path, api, method, params):
+            return {"code": "0", "data": [r for r in history if int(r["ts"]) >= int(params["begin"])]}
+
+        adapter._client.request = request
+        with self.Session() as db:
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, order_state="UNKNOWN")
+            it.created_at = start
+            opening = fill(1, 0, it.exchange_order_id)
+            store_fills(db, [opening], ctx.account_id)
+            db.commit()
+            if case == "late":
+                history.extend([fill(4, 15, "other", "sell", "short"), opening])
+                ok, _, reason = sync_symbol_fills_before_close(
+                    db, context=ctx, adapter=adapter, symbol=symbol, side="long",
+                )
+                self.assertTrue(ok, reason)
+                history[1:1] = [fill(3, 5, "reopen"), fill(2, 3, "external", "sell")]
+                db.expire_all()
+            elif case == "complete":
+                history.append(opening)
+            elif case == "unrelated":
+                history.append(fill(4, 15, "other", "sell", "short"))
+
+            result = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=db.get(Strategy, self.s1_id),
+                symbol=symbol, side="long", live_positions=adapter.positions,
+                log=StrategyLog(strategy_id=self.s1_id, symbol=symbol), signal_candle_ts=4013,
+            )
+            amounts = [c["amount"] for c in adapter.close_calls]
+            self.assertEqual(amounts, [Decimal("2")] if case == "complete" else [])
+            expected = {"complete": ExecutionStatus.SUCCESS, "late": ExecutionStatus.RISK_REJECTED}
+            self.assertEqual(result.status, expected.get(case, ExecutionStatus.DATA_ERROR), result.error_message)
+
+    def test_okx_coverage_empty_first_page_cannot_reuse_cache(self):
+        self._okx_coverage_case("empty")
+
+    def test_okx_coverage_unrelated_page_cannot_reuse_cache(self):
+        self._okx_coverage_case("unrelated")
+
+    def test_okx_coverage_late_external_close_below_previous_head(self):
+        self._okx_coverage_case("late")
+
+    def test_okx_coverage_complete_history_allows_exit(self):
+        self._okx_coverage_case("complete")
+
     def test_okx_legacy_history_resumes_and_refreshes_before_legal_exit(self):
         from app.adapters.okx import OKXAdapter
         from app.models import CloseFillCheckpoint
