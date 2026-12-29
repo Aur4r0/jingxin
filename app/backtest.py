@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from app.engine import _rules_engine
+from app.execution.runner import compute_risk_based_notional
 from app.indicators import calc_indicators
 from app.risk_guard import MAX_HARD_LEVERAGE, calc_risk_reward_ratio
 
@@ -161,6 +162,8 @@ def simulate_candles(
     symbol: str = "BTC-USDT-SWAP",
     timeframe: str = "15m",
     position_usdt: float = 100.0,
+    risk_per_trade_pct: float = 0.0,
+    max_position_pct: float = 10.0,
     leverage: int = 3,
     initial_equity: float = 1000.0,
     fee_rate: float = 0.0005,
@@ -185,6 +188,11 @@ def simulate_candles(
         raise BacktestError(f"杠杆需在 1–{MAX_HARD_LEVERAGE} 之间")
     if position_usdt < 1 or initial_equity <= 0:
         raise BacktestError("初始权益与单笔仓位必须为正数")
+    if isinstance(risk_per_trade_pct, bool) or not isinstance(risk_per_trade_pct, (int, float)):
+        raise BacktestError("risk_per_trade_pct 必须为 [0.0, 5.0] 之间的有限数值")
+    risk_pct_val = float(risk_per_trade_pct)
+    if not math.isfinite(risk_pct_val) or not (0.0 <= risk_pct_val <= 5.0):
+        raise BacktestError("risk_per_trade_pct 需在 0.0–5.0 之间")
 
     from app.strategy_docs import (
         DEFAULT_TREND_EMA_PERIOD,
@@ -279,7 +287,23 @@ def simulate_candles(
         if min_rr_ratio > 0 and rr < min_rr_ratio:
             _reject("low_rr_ratio")
             return
-        notional = min(float(position_usdt), max(0.0, balance) * leverage)
+        if risk_pct_val > 0:
+            try:
+                notional = float(
+                    compute_risk_based_notional(
+                        equity=balance,
+                        entry_price=fill_entry,
+                        sl_price=sl,
+                        risk_per_trade_pct=risk_pct_val,
+                        leverage=leverage,
+                        max_position_pct=max_position_pct,
+                    )
+                )
+            except ValueError:
+                _reject("invalid_risk_sizing")
+                return
+        else:
+            notional = min(float(position_usdt), max(0.0, balance) * leverage)
         if notional <= 0:
             _reject("insufficient_equity")
             return
@@ -679,6 +703,8 @@ def run_symbol_backtest(
     db=None,
     doc_slug: str = "",
     position_usdt: float = 100.0,
+    risk_per_trade_pct: float | None = None,
+    max_position_pct: float = 10.0,
     leverage: int = 3,
     initial_equity: float = 1000.0,
     fee_rate: float = 0.0005,
@@ -696,11 +722,13 @@ def run_symbol_backtest(
     ex = normalize_exchange(exchange)
     doc_meta: dict[str, Any] = {}
     doc_rules: dict[str, Any] | None = None
+    doc_risk_pct: float = 0.0
     if doc_slug:
         try:
             from app.strategy_docs import load_doc
             doc = load_doc(doc_slug)
             doc_rules = dict(doc.rules)
+            doc_risk_pct = float(getattr(doc, "risk_per_trade_pct", 0.0) or 0.0)
             doc_meta = {
                 "slug": doc.slug,
                 "name": doc.name,
@@ -713,6 +741,7 @@ def run_symbol_backtest(
             doc_meta = {"slug": doc_slug}
 
     effective_rules = rules if rules is not None else doc_rules
+    effective_risk_pct = doc_risk_pct if risk_per_trade_pct is None else risk_per_trade_pct
 
     if start_date and end_date and db is not None:
         candles = ensure_cached_candles(
@@ -736,6 +765,8 @@ def run_symbol_backtest(
         symbol=symbol,
         timeframe=timeframe,
         position_usdt=position_usdt,
+        risk_per_trade_pct=effective_risk_pct,
+        max_position_pct=max_position_pct,
         leverage=leverage,
         initial_equity=initial_equity,
         fee_rate=fee_rate,

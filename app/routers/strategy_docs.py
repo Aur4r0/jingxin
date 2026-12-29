@@ -40,6 +40,7 @@ class StrategyDocSaveRequest(BaseModel):
     ai_model: str = ""
     ai_base_url: str = ""
     position_usdt: float = Field(100.0, ge=1.0)
+    risk_per_trade_pct: float = Field(0.0, ge=0.0, le=5.0)
     leverage: int = Field(3, ge=1, le=20)
     min_confidence: int = Field(0, ge=0, le=100)
     max_open_positions: int = Field(0, ge=0, le=50)
@@ -90,6 +91,7 @@ def api_save_doc(slug: str, data: StrategyDocSaveRequest):
             ai_model=data.ai_model,
             ai_base_url=data.ai_base_url,
             position_usdt=data.position_usdt,
+            risk_per_trade_pct=data.risk_per_trade_pct,
             leverage=data.leverage,
             min_confidence=data.min_confidence,
             max_open_positions=data.max_open_positions,

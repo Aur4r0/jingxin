@@ -51,6 +51,7 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("scan_min_volume_usdt", "REAL DEFAULT 500000"),
         ("scan_exclude_symbols", "TEXT DEFAULT '[]'"),
         ("position_usdt", "REAL DEFAULT 100.0"),
+        ("risk_per_trade_pct", "REAL DEFAULT 0.0"),
         ("use_ai", "INTEGER DEFAULT 1"),
         ("timeframe", "VARCHAR(20) DEFAULT '15m'"),
         ("min_confidence", "INTEGER DEFAULT 0"),

@@ -175,6 +175,7 @@ def strategy_edit_page(strategy_id: int, request: Request, db: Session = Depends
     sv.symbols = s.symbols
     sv.interval_minutes = s.interval_minutes
     sv.max_position_pct = s.max_position_pct
+    sv.risk_per_trade_pct = getattr(s, "risk_per_trade_pct", 0.0) or 0.0
     sv.leverage = s.leverage
     sv.take_profit_pct = s.take_profit_pct
     sv.stop_loss_pct = s.stop_loss_pct

@@ -115,6 +115,7 @@ class Strategy(Base):
     # Risk parameters
     max_position_pct = Column(Float, default=10.0)  # % of equity per trade (legacy)
     position_usdt = Column(Float, default=100.0)    # Fixed USDT notional amount per trade
+    risk_per_trade_pct = Column(Float, default=0.0) # 0 = off (legacy position_usdt); >0 = % of equity risked per trade
     leverage = Column(Integer, default=3)
     take_profit_pct = Column(Float, default=3.0)    # legacy, TP/SL now AI-determined
     stop_loss_pct = Column(Float, default=2.0)      # legacy
