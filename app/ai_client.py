@@ -3,16 +3,87 @@
 import json
 import logging
 import math
+import os
 import re
 import warnings
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 import httpx
-from app.config import decrypt_value
+from app.config import decrypt_value, settings
 from app.models import SessionLocal, SystemConfig
 
 logger = logging.getLogger(__name__)
 
 VALID_ACTIONS = {"long", "short", "close_long", "close_short", "hold"}
+DEFAULT_AI_MAX_TOKENS = 2048
+MIN_AI_MAX_TOKENS = 256
+MAX_AI_MAX_TOKENS = 16384
+
+
+class AIResponseTruncatedError(RuntimeError):
+    """Raised when AI response content is empty due to reasoning tokens exhausting max_tokens."""
+
+
+def parse_ai_max_tokens(raw) -> int | None:
+    """Parse an AI max_tokens value in [256, 16384], or return None if invalid."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = int(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if MIN_AI_MAX_TOKENS <= val <= MAX_AI_MAX_TOKENS:
+        return val
+    return None
+
+
+def normalize_ai_max_tokens(raw, default: int = DEFAULT_AI_MAX_TOKENS) -> int:
+    """Normalize AI max_tokens into [256, 16384]; invalid values safely fall back to default."""
+    parsed = parse_ai_max_tokens(raw)
+    return parsed if parsed is not None else default
+
+
+def _resolve_max_tokens(max_tokens: int | str | None = None) -> int:
+    """Resolve effective max_tokens: explicit arg > AI_MAX_TOKENS env > settings.ai_max_tokens > 2048.
+
+    Valid range is [256, 16384]. Invalid or out-of-range values safely fall back to 2048.
+    """
+    if max_tokens is not None:
+        parsed = parse_ai_max_tokens(max_tokens)
+        if parsed is not None:
+            return parsed
+        logger.warning(
+            "Invalid max_tokens argument %r (expected integer in [%d, %d]), falling back to %d",
+            max_tokens,
+            MIN_AI_MAX_TOKENS,
+            MAX_AI_MAX_TOKENS,
+            DEFAULT_AI_MAX_TOKENS,
+        )
+        return DEFAULT_AI_MAX_TOKENS
+
+    env_val = os.environ.get("AI_MAX_TOKENS")
+    if env_val is not None and env_val.strip() != "":
+        parsed = parse_ai_max_tokens(env_val)
+        if parsed is not None:
+            return parsed
+        logger.warning(
+            "Invalid AI_MAX_TOKENS env value %r (expected integer in [%d, %d]), falling back to %d",
+            env_val,
+            MIN_AI_MAX_TOKENS,
+            MAX_AI_MAX_TOKENS,
+            DEFAULT_AI_MAX_TOKENS,
+        )
+        return DEFAULT_AI_MAX_TOKENS
+
+    cfg_val = getattr(settings, "ai_max_tokens", DEFAULT_AI_MAX_TOKENS)
+    return normalize_ai_max_tokens(cfg_val, default=DEFAULT_AI_MAX_TOKENS)
 
 
 def _get_ai_config(strategy) -> dict:
@@ -38,11 +109,13 @@ def _get_ai_config(strategy) -> dict:
         db.close()
 
 
-def call_ai(strategy, prompt: str) -> dict | None:
+def call_ai(strategy, prompt: str, max_tokens: int | None = None) -> dict | None:
     """
     Call AI model and parse the JSON response.
     Returns parsed dict with keys: action, symbol, confidence, reasoning.
     Returns None on failure.
+    Raises AIResponseTruncatedError when response content is empty and either
+    finish_reason == "length" or reasoning_content is present.
     """
     ai_cfg = _get_ai_config(strategy)
 
@@ -54,6 +127,7 @@ def call_ai(strategy, prompt: str) -> dict | None:
         logger.error(f"Strategy {strategy.id}: AI API key not configured for provider '{ai_cfg['provider']}'")
         return None
 
+    resolved_max_tokens = _resolve_max_tokens(max_tokens)
     url = f"{ai_cfg['base_url']}/chat/completions"
     headers = {
         "Content-Type": "application/json",
@@ -73,7 +147,7 @@ def call_ai(strategy, prompt: str) -> dict | None:
             }
         ],
         "temperature": 0.3,
-        "max_tokens": 500,
+        "max_tokens": resolved_max_tokens,
     }
 
     try:
@@ -83,11 +157,43 @@ def call_ai(strategy, prompt: str) -> dict | None:
             resp.raise_for_status()
             data = resp.json()
 
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        choices = data.get("choices")
+        choice0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        message = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ("" if raw_content is None else str(raw_content))
+        finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+        reasoning_content = message.get("reasoning_content")
+        has_reasoning = (
+            isinstance(reasoning_content, str) and bool(reasoning_content.strip())
+        ) or (
+            reasoning_content is not None and not isinstance(reasoning_content, str) and bool(reasoning_content)
+        )
+
+        if not content.strip() and (finish_reason == "length" or has_reasoning):
+            detail_parts = [f"max_tokens={resolved_max_tokens}"]
+            if finish_reason:
+                detail_parts.append(f"finish_reason={finish_reason}")
+            if has_reasoning:
+                reasoning_len = (
+                    len(reasoning_content.strip())
+                    if isinstance(reasoning_content, str)
+                    else len(str(reasoning_content))
+                )
+                detail_parts.append(f"reasoning_content_chars={reasoning_len}")
+            msg = (
+                f"AI 响应正文 content 为空（{', '.join(detail_parts)}）："
+                f"推理 token 占满 max_tokens 导致正文为空/截断，请调大 AI_MAX_TOKENS 或切换非推理模型"
+            )
+            logger.error(f"Strategy {strategy.id}: {msg}")
+            raise AIResponseTruncatedError(msg)
+
         logger.info(f"AI raw response for strategy {strategy.id}: {content[:300]}")
 
         return _parse_ai_response(content)
 
+    except AIResponseTruncatedError:
+        raise
     except httpx.TimeoutException:
         logger.error(f"AI call timeout for strategy {strategy.id}")
         return None
