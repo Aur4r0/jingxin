@@ -49,4 +49,17 @@
 
 超龄历史修复：仅在平仓前完整回查全部成交、严格匹配已成交意图、逐笔核对方向和数量归零、实时持仓同时为空时，持久化该作用域的历史摘要。旧库只建空表，不从缓存补证。超窗时重算旧证据，并要求当前只有一笔新开仓，订单、方向、合约、数量和实时原始建仓时间与本轮成交一致。缺少历史证明、旧记录变化、建仓时间缺失或不符均拒绝。未新增下单、后台任务或账户访问路径。
 
-本轮全量首次运行 Ran 412 tests in 29.604s，FAILED (failures=1)：T12 检查 git diff HEAD，发现尚未提交的 runner.py（为传递实时持仓所改）。其余 411 项通过，含原反例、超龄历史、迁移重启及调度对照。Node 4 项、release_check、diff check 通过。下一步提交后在干净工作区重跑全套，不修改 T12；请复审 runner.py 相对 467b331 的实际差异。
+本轮全量首次运行 Ran 412 tests in 29.604s，FAILED (failures=1)：T12 检查 git diff HEAD，发现尚未提交的 runner.py（为传递实时持仓所改）。其余 411 项通过，含原反例、超龄历史、迁移重启及调度对照。Node 4 项、release_check、diff check 通过。
+
+## 复审阻塞修复干净工作区全量验收
+
+- 基线与代码提交：`467b331 -> aead22e -> db0271f -> 73f8e5b -> e985201`，已检出至 `fix/close-fill-boundary`（仅改 OKX 策略平仓成交覆盖与调度/熔断配合，未改 Binance 或 Bybit）。
+- 阻塞 1（正常续页与熔断解耦）：`app/execution/position_ledger.py` 在游标校验通过并提交后返回 `sync_pending`；`app/execution/runner.py`（普通平仓与反手平仓两条路径）记录 `FILL_SYNC_PENDING` / `ExecutionStatus.PENDING`、零下单并标记 `fill_sync_pending=True`；`app/engine.py` 在无系统错误且存在续页状态时跳过 `_record_strategy_outcome`，既不增加也不清零 `consecutive_errors`，同轮其他标的真实错误仍照常聚合；5000 笔完整成交历史分 6 轮（前 5 轮共 50 页、零下单、计数 0，第 6 轮正常平 2 张）及连续 5 次真实请求失败触发熔断均已通过。
+- 阻塞 2（超龄旧仓结清核验）：新增 `verified_flat_history` 表（`app/models.py`、`app/migrations.py`，旧库迁移仅建空表、不从缓存推导）；仅当平仓前完整回查全部成交、逐笔核对显式双向持仓 `subType` 与数量归零且实时持仓为空时写入摘要；超 89 天窗口时重新校验旧仓摘要，并要求仅存在单一新开仓意图且本轮成交与实时仓位 `instId`、`posSide`、`pos`、`cTime` 精确一致；仅有缓存、旧记录被改动、缺失或错配新仓建仓时间均 Fail-Closed 返回 `DATA_ERROR`、零下单。
+- 干净工作区全量离线验收（代码提交 `e985201`，未连接真实或模拟交易所，未合并至 `main`，未部署）：
+  - Python 全量 unittest（临时内存测试环境变量，不写入 `.env`）：`ENCRYPTION_KEY=... APP_USERNAME=test-admin APP_SESSION_SECRET=test-session-secret-only APP_PASSWORD_HASH=test-hash python -m unittest discover -s tests -p "test_*.py"` -> `Ran 412 tests in 29.444s`，`OK`（含 T12 `test_t12_redlines_untouched_and_scoped_alerts_reconcile_positions_api` 及平仓安全全部 35 项）。
+  - Node 全量测试：`node --test tests/*.test.cjs` -> `tests 4, pass 4, fail 0 (98.5ms)`。
+  - 发布路径检查：`python scripts/release_check.py` -> `发布路径检查通过`。
+  - 空白与差异检查：`git diff --check` 与 `git diff --check origin/main` -> 均无输出、退出码 0。
+- 接口边界限制：OKX 历史成交接口仍无原子快照或发布完成标记，无法发现交易所尚未返回且本地无记录的成交或排除查询期间的并发变化；超龄旧仓恢复路径严格限定为单一策略归属、显式双向持仓且新仓为单笔已成交开仓，分批加仓或历史未曾核验空仓的超窗仓位仍保守拒绝，须人工核对处理。
+- 待独立复审重点：`app/execution/runner.py` 相对 `467b331` 的实际差异（向 `sync_symbol_fills_before_close` 传入 `fresh_positions` / `fresh_opp_positions` 与 `sync_pending` 分支）、`app/engine.py` 续页保留熔断计数的多标的聚合边界、`app/execution/position_ledger.py` 中 `_flat_history_digest` 与 `_verify_new_okx_position` 的 Fail-Closed 条件。
