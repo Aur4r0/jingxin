@@ -76,6 +76,7 @@ _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("execution_status", "VARCHAR(30) DEFAULT ''"),
         ("candle_ts", "INTEGER"),
         ("indicators_summary_json", "TEXT DEFAULT ''"),
+        ("market_snapshot", "TEXT"),
         ("risk_result", "VARCHAR(30) DEFAULT ''"),
         ("planned_price", "REAL"),
         ("fill_price", "REAL"),
