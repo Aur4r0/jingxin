@@ -212,6 +212,22 @@ class ExchangeAdapter(ABC):
     def fetch_order(self, order_id: str, symbol: str, *, client_order_id: str = "") -> dict[str, Any]:
         """Fetch order status/fill details from exchange."""
 
+    def fetch_recent_fills(
+        self,
+        symbol: str,
+        *,
+        since_ms: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Fetch recent exchange fills for `symbol` since `since_ms` (UTC ms) for pre-close sync.
+
+        Returns normalized ExecutionFill-compatible dicts. Raises ExchangeUnsupportedCapabilityError
+        when the adapter does not support on-demand fill sync.
+        """
+        raise ExchangeUnsupportedCapabilityError(
+            f"{self.exchange_name.upper()} 适配器暂不支持平仓前增量成交查询"
+        )
+
     @abstractmethod
     def fetch_ticker(self, symbol: str) -> dict[str, Any]:
         """Fetch latest ticker. Must raise on error."""

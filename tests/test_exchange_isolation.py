@@ -18,7 +18,7 @@ from app.adapters.factory import (
 from app.exceptions import ConfigurationError
 from app.execution.context import ExecutionContext, VenueCredentials, build_execution_context
 from app.execution.runner import execute_close_with_adapter, execute_open_with_adapter
-from app.models import Base, Strategy, StrategyLog, SystemConfig
+from app.models import Base, ExecutionIntent, Strategy, StrategyLog, SystemConfig
 from app.risk.account_limits import account_risk_coordinator
 from app.time_utils import utc_now
 
@@ -47,6 +47,9 @@ class FakeVenueAdapter(ExchangeAdapter):
     def fetch_order(self, order_id, symbol, *, client_order_id=""):
         self.calls.append(("fetch_order", (order_id, symbol), {"client_order_id": client_order_id}))
         return {"id": order_id or "ord-1", "status": "closed", "filled": 1, "average": 100.0, "fee": {"cost": 0.05}}
+
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
 
     def fetch_ticker(self, symbol):
         return {"last": 100.0}
@@ -118,6 +121,23 @@ class ExchangeIsolationTests(unittest.TestCase):
         )
         binance_adapter = FakeVenueAdapter("binance", ctx, creds, specs=specs)
         binance_adapter.positions = [{"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 0.5}]
+        db.add(ExecutionIntent(
+            intent_id="open-bin-short-1",
+            idempotency_key="idem-bin-short-1",
+            client_order_id="jxObinshort1",
+            exchange="binance",
+            environment="demo",
+            account_id="bin-acct",
+            strategy_id=strat.id,
+            symbol="BTC-USDT-SWAP",
+            action="open_short",
+            side="short",
+            order_state="FILLED",
+            protection_state="PROTECTED",
+            requested_quantity="0.5",
+            filled_quantity="0.5",
+        ))
+        db.commit()
 
         log = StrategyLog(strategy_id=strat.id, symbol="BTC-USDT-SWAP")
         with patch("app.exchange.get_exchange", side_effect=AssertionError("OKX get_exchange must not be called")), \
@@ -157,6 +177,23 @@ class ExchangeIsolationTests(unittest.TestCase):
         )
         bybit_adapter = FakeVenueAdapter("bybit", ctx, creds, specs=specs)
         bybit_adapter.positions = [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1.0}]
+        db.add(ExecutionIntent(
+            intent_id="open-bybit-long-1",
+            idempotency_key="idem-bybit-long-1",
+            client_order_id="jxObybitlong1",
+            exchange="bybit",
+            environment="demo",
+            account_id="bybit-acct",
+            strategy_id=strat.id,
+            symbol="ETH-USDT-SWAP",
+            action="open_long",
+            side="long",
+            order_state="FILLED",
+            protection_state="PROTECTED",
+            requested_quantity="1.0",
+            filled_quantity="1.0",
+        ))
+        db.commit()
 
         log = StrategyLog(strategy_id=strat.id, symbol="ETH-USDT-SWAP")
         with patch("app.exchange.close_position", side_effect=AssertionError("OKX must not be called")), \

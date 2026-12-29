@@ -160,6 +160,55 @@ class OKXAdapter(ExchangeAdapter):
         except Exception as exc:
             raise classify_ccxt_error(exc, operation="fetch_order") from None
 
+    def fetch_recent_fills(
+        self,
+        symbol: str,
+        *,
+        since_ms: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Fetch recent OKX SWAP fills for `symbol` (supports both demo and live; Fail-Closed on incomplete pagination)."""
+        import time as _time
+        from app.fill_ledger import parse_fill
+        from app.reconciliation import paged
+
+        target = to_canonical_swap_symbol(symbol)
+        now_ms = int(_time.time() * 1000)
+        three_days_ms = 70 * 3600 * 1000  # conservative margin under OKX 3-day trade/fills window
+        use_recent = since_ms is not None and (now_ms - since_ms) <= three_days_ms
+        path = "trade/fills" if use_recent else "trade/fills-history"
+        params: dict[str, Any] = {"instType": "SWAP", "instId": target}
+        if since_ms is not None and since_ms > 0:
+            params["begin"] = str(int(since_ms))
+
+        try:
+            rows, complete = paged(self._client, path, params, "billId", max_pages=10)
+        except Exception as exc:
+            raise classify_ccxt_error(exc, operation="fetch_recent_fills") from None
+
+        if not complete:
+            raise ExchangeConnectionError(
+                f"OKX {target} 增量成交分页不完整（{path}），禁止据此判定平仓归属"
+            )
+
+        source_tag = "okx_fills_recent" if use_recent else "okx_fills_history"
+        parsed: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if to_canonical_swap_symbol(str(row.get("instId") or "")) != target:
+                continue
+            parsed.append(
+                parse_fill(
+                    row,
+                    self.context.account_id,
+                    exchange=self.context.exchange,
+                    environment=self.context.environment,
+                    source=source_tag,
+                )
+            )
+        return parsed
+
     def fetch_ticker(self, symbol: str) -> dict[str, Any]:
         try:
             self._ensure_markets()

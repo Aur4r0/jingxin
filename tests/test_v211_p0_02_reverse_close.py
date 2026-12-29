@@ -15,7 +15,7 @@ from app.exceptions import ExchangeConnectionError, OrderUnknownError
 from app.execution.context import ExecutionContext, VenueCredentials
 from app.execution.result import ExecutionStatus
 from app.execution.runner import execute_open_with_adapter
-from app.models import Base, Strategy, StrategyLog, SystemConfig
+from app.models import Base, ExecutionIntent, Strategy, StrategyLog, SystemConfig
 from app.risk.account_limits import account_risk_coordinator
 from app.time_utils import utc_now
 
@@ -67,6 +67,9 @@ class _ReverseCloseFakeAdapter(ExchangeAdapter):
         if self._last_close_order is not None:
             return dict(self._last_close_order)
         return {"id": order_id, "status": "closed", "filled": 1.0, "amount": 1.0, "average": 100.0}
+
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
 
     def fetch_ticker(self, symbol):
         return {"last": 100.0}
@@ -194,6 +197,23 @@ class ReverseCloseVerificationTests(unittest.TestCase):
         db.add(s)
         db.commit()
         self.strategy_id = s.id
+        db.add(ExecutionIntent(
+            intent_id="open-rev-short-seed",
+            idempotency_key="idem-rev-short-seed",
+            client_order_id="jxOrevshort1",
+            exchange="okx",
+            environment="demo",
+            account_id="acct-rev-1",
+            strategy_id=self.strategy_id,
+            symbol="BTC-USDT-SWAP",
+            action="open_short",
+            side="short",
+            order_state="FILLED",
+            protection_state="PROTECTED",
+            requested_quantity="0.5",
+            filled_quantity="0.5",
+        ))
+        db.commit()
         db.close()
 
         self.ctx = ExecutionContext(
@@ -355,7 +375,29 @@ class ReverseCloseVerificationTests(unittest.TestCase):
         self.assertTrue(adapter.cancel_open_calls[0]["entry_only"])
 
     def test_10_hedge_mode_and_oneway_mode_both_enforce_reverse_close_confirmation(self):
-        for mode in ("net_mode", "long_short_mode"):
+        for idx, mode in enumerate(("net_mode", "long_short_mode")):
+            if idx > 0:
+                # Reset mode-1 intents so each mode sub-scenario runs against a clean 0.5 short lot
+                db = self.Session()
+                db.query(ExecutionIntent).delete()
+                db.add(ExecutionIntent(
+                    intent_id=f"open-rev-short-mode-{idx}",
+                    idempotency_key=f"idem-rev-short-mode-{idx}",
+                    client_order_id=f"jxOrevmode{idx}",
+                    exchange="okx",
+                    environment="demo",
+                    account_id="acct-rev-1",
+                    strategy_id=self.strategy_id,
+                    symbol="BTC-USDT-SWAP",
+                    action="open_short",
+                    side="short",
+                    order_state="FILLED",
+                    protection_state="PROTECTED",
+                    requested_quantity="0.5",
+                    filled_quantity="0.5",
+                ))
+                db.commit()
+                db.close()
             adapter = _ReverseCloseFakeAdapter(
                 self.ctx, self.creds,
                 initial_positions=[{"symbol": "BTC-USDT-SWAP", "side": "short", "contracts": 0.5}],

@@ -883,8 +883,8 @@ class SyncOwnershipAndPersistenceTests(unittest.TestCase):
         r2 = run_sqlite_migrations(legacy_db)
         r3 = run_sqlite_migrations(legacy_db)
 
-        self.assertEqual(r1["version"], "2.1.3")
-        self.assertEqual(SCHEMA_VERSION, "2.1.3")
+        self.assertEqual(r1["version"], "2.1.5")
+        self.assertEqual(SCHEMA_VERSION, "2.1.5")
         self.assertIn("system_config.config_revision", r1["added_columns"])
         self.assertIn("positions.sync_batch_id", r1["added_columns"])
         self.assertIn("positions.sync_generation", r1["added_columns"])
@@ -905,8 +905,8 @@ class SyncOwnershipAndPersistenceTests(unittest.TestCase):
             # Old-style query ignoring new columns still works (code rollback compatibility)
             old_row = conn.execute("SELECT id, symbol, side, size FROM positions WHERE id=1").fetchone()
             self.assertEqual(old_row, (1, "BTC-USDT-SWAP", "long", 2.0))
-            ver = conn.execute("SELECT version FROM schema_migrations WHERE version='2.1.3'").fetchone()
-            self.assertEqual(ver, ("2.1.3",))
+            ver = conn.execute("SELECT version FROM schema_migrations WHERE version='2.1.5'").fetchone()
+            self.assertEqual(ver, ("2.1.5",))
             # Insert a non-legacy synced row to ensure archive CLI does NOT touch it
             conn.execute(
                 "INSERT INTO positions (symbol, side, size, exchange, environment, account_id, sync_batch_id, sync_generation, unrealized_pnl_explicit) "

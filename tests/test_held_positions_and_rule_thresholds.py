@@ -22,7 +22,7 @@ from app.config import encrypt_value
 from app.engine import _merge_held_position_symbols, _rules_engine, run_strategy
 from app.execution.context import build_execution_context
 from app.execution.result import ExecutionStatus
-from app.models import Base, Position, Strategy, StrategyLog, SystemConfig
+from app.models import Base, ExecutionIntent, Position, Strategy, StrategyLog, SystemConfig
 from app.risk.account_limits import account_risk_coordinator
 from app.strategy_docs import (
     DEFAULT_RULE_THRESHOLDS,
@@ -75,6 +75,9 @@ class _FakeAdapter(ExchangeAdapter):
 
     def fetch_order(self, order_id, symbol, *, client_order_id=""):
         return {"id": order_id, "status": "closed", "filled": 1.0, "amount": 1.0, "average": 100.0}
+
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
 
     def fetch_ticker(self, symbol):
         candles = self.candles_by_symbol.get(symbol)
@@ -222,6 +225,25 @@ class TestHeldPositionsMerge(unittest.TestCase):
         self._add_position(strategy_id=sid, symbol="SOL-USDT-SWAP", side="long", size=3.0)
         self._add_position(strategy_id=sid, symbol="PEPE-USDT-SWAP", side="long", size=5.0)
         self._add_position(strategy_id=sid, symbol="WIF-USDT-SWAP", side="short", size=2.0)
+        db_seed = self.Session()
+        db_seed.add(ExecutionIntent(
+            intent_id="open-pepe-long-1",
+            idempotency_key="idem-pepe-long-1",
+            client_order_id="jxOpepe1",
+            exchange="okx",
+            environment="demo",
+            account_id=self.demo_account_id,
+            strategy_id=sid,
+            symbol="PEPE-USDT-SWAP",
+            action="open_long",
+            side="long",
+            order_state="FILLED",
+            protection_state="PROTECTED",
+            requested_quantity="5.0",
+            filled_quantity="5.0",
+        ))
+        db_seed.commit()
+        db_seed.close()
 
         fake_holder: dict[str, _FakeAdapter] = {}
 
