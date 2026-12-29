@@ -74,6 +74,9 @@ class _RaceFakeAdapter(ExchangeAdapter):
             return dict(self.fetch_order_result)
         return dict(self.place_order_result)
 
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
+
     def fetch_ticker(self, symbol):
         self._fire("fetch_ticker")
         return {"last": 100.0}

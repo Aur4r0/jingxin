@@ -48,6 +48,9 @@ class FakeVenueAdapter(ExchangeAdapter):
         self.calls.append(("fetch_order", (order_id, symbol), {"client_order_id": client_order_id}))
         return {"id": order_id or "ord-1", "status": "closed", "filled": 1, "average": 100.0, "fee": {"cost": 0.05}}
 
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
+
     def fetch_ticker(self, symbol):
         return {"last": 100.0}
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -12,8 +12,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.adapters.base import to_canonical_swap_symbol
 from app.decimal_utils import decimal_str, to_decimal
+from app.exceptions import ExchangeUnsupportedCapabilityError, redact_sensitive
 from app.execution.order_state import OrderState
-from app.models import ExecutionFill, ExecutionIntent, IntentFill, ProtectionOrder, Trade
+from app.models import ExecutionFill, ExecutionIntent, IntentFill, LedgerSyncState, ProtectionOrder, Trade
 from app.time_utils import utc_now_naive
 
 _EPS = Decimal("1e-9")
@@ -238,7 +239,9 @@ def record_intent_fills(
     elif stored_filled > 0 and stored_filled >= final_qty - _EPS and stored_avg is not None:
         final_avg = stored_avg
     else:
-        final_avg = stored_avg if stored_avg is not None else reported_avg
+        # NEVER adopt a stale smaller-quantity `reported_avg`; keep unknown (None)
+        # until a receipt matching `final_qty` supplies a valid average price.
+        final_avg = stored_avg if (stored_avg is not None and stored_filled >= final_qty - _EPS) else None
 
     return final_qty, final_avg, final_fee
 
@@ -520,6 +523,181 @@ class StrategyAttributionResult:
     reason: str = ""
 
 
+def _extract_position_ctime(live_positions: list[dict[str, Any]] | None, norm_sym: str, norm_side: str) -> datetime | None:
+    """Extract the latest valid position creation timestamp (cTime / createdTime) from live_positions."""
+    latest_dt: datetime | None = None
+    for p in live_positions or []:
+        if not isinstance(p, dict):
+            continue
+        if to_canonical_swap_symbol(p.get("symbol", "")) != norm_sym or norm_pos_side(p.get("side", "")) != norm_side:
+            continue
+        info = p.get("info") if isinstance(p.get("info"), dict) else {}
+        raw_ct = info.get("cTime") or info.get("createdTime") or p.get("cTime") or p.get("createdTime")
+        if raw_ct in (None, ""):
+            continue
+        try:
+            ms = float(raw_ct)
+        except (TypeError, ValueError):
+            continue
+        if ms <= 0:
+            continue
+        sec = ms / 1000.0 if ms > 1e12 else ms
+        try:
+            dt = datetime.fromtimestamp(sec, timezone.utc).replace(tzinfo=None)
+        except (OverflowError, OSError, ValueError):
+            continue
+        if latest_dt is None or dt > latest_dt:
+            latest_dt = dt
+    return latest_dt
+
+
+def sync_symbol_fills_before_close(
+    db,
+    *,
+    context,
+    adapter,
+    symbol: str,
+    side: str,
+    max_stale_seconds: int = 30,
+) -> tuple[bool, str, str]:
+    """Synchronize recent exchange fills for (context, symbol) BEFORE strategy close attribution.
+
+    Returns (ok, error_kind, message):
+    - (True, '', '') when no active open intent exists, on-demand sync succeeds, or fresh LedgerSyncState covers it.
+    - (False, 'sync_failed', msg) on network / incomplete pagination / fill conflict (Fail-Closed -> DATA_ERROR).
+    - (False, 'unsupported', msg) when adapter lacks fetch_recent_fills and LedgerSyncState is not fresh/complete (Fail-Closed -> RISK_REJECTED).
+    """
+    norm_sym = to_canonical_swap_symbol(symbol)
+    norm_side = norm_pos_side(side)
+    ex = str(context.exchange or "").strip().lower()
+    env = str(context.environment or "").strip().lower()
+    acct = str(context.account_id or "").strip()
+    sid = context.strategy_id
+
+    if sid is None or not is_valid_scope(ex, env, acct):
+        return True, "", ""
+
+    open_intents = (
+        db.query(ExecutionIntent)
+        .filter(
+            ExecutionIntent.exchange == ex,
+            ExecutionIntent.environment == env,
+            ExecutionIntent.account_id == acct,
+            ExecutionIntent.strategy_id == int(sid),
+            ExecutionIntent.symbol == norm_sym,
+            ExecutionIntent.side == norm_side,
+            ExecutionIntent.action.in_(["open_long", "open_short"]),
+            ExecutionIntent.order_state.in_([
+                OrderState.FILLED.value,
+                OrderState.PARTIALLY_FILLED.value,
+                OrderState.CLOSED.value,
+            ]),
+        )
+        .order_by(ExecutionIntent.created_at.asc(), ExecutionIntent.id.asc())
+        .all()
+    )
+    active_opens = [
+        i for i in open_intents if to_decimal(i.filled_quantity, default=Decimal("0")) > _EPS
+    ]
+    if not active_opens:
+        return True, "", ""
+
+    earliest_open_dt = min((i.created_at for i in active_opens if i.created_at is not None), default=None)
+    since_ms: int | None = None
+    if earliest_open_dt is not None:
+        since_dt = earliest_open_dt.replace(tzinfo=timezone.utc) - timedelta(seconds=60)
+        since_ms = max(0, int(since_dt.timestamp() * 1000))
+
+    try:
+        recent_rows = adapter.fetch_recent_fills(norm_sym, since_ms=since_ms)
+    except ExchangeUnsupportedCapabilityError as exc:
+        # Check persisted LedgerSyncState before failing closed
+        sync_state = (
+            db.query(LedgerSyncState)
+            .filter(
+                LedgerSyncState.exchange == ex,
+                LedgerSyncState.environment == env,
+                LedgerSyncState.account_id == acct,
+            )
+            .first()
+        )
+        now = utc_now_naive()
+        is_fresh_covered = (
+            sync_state is not None
+            and sync_state.status == "OK"
+            and bool(sync_state.is_complete)
+            and sync_state.last_success_at is not None
+            and (now - sync_state.last_success_at) <= timedelta(seconds=max_stale_seconds)
+            and (
+                earliest_open_dt is None
+                or sync_state.covered_utc_day_start is None
+                or sync_state.covered_utc_day_start <= earliest_open_dt + timedelta(seconds=60)
+            )
+        )
+        if is_fresh_covered:
+            return True, "", ""
+        reason = (
+            f"平仓前增量成交同步不受支持且无最新完整账本覆盖（{redact_sensitive(exc)}），"
+            "无法排除外部平仓或人工重开风险，已暂停策略自动平仓，请人工核对或紧急处置"
+        )
+        return False, "unsupported", reason
+    except Exception as exc:
+        reason = f"平仓前增量成交同步失败（Fail Closed 禁止自动平仓）: {redact_sensitive(exc)}"
+        return False, "sync_failed", reason
+
+    if not isinstance(recent_rows, list):
+        return False, "sync_failed", "平仓前增量成交返回格式错误（Fail Closed 禁止自动平仓）"
+
+    if recent_rows:
+        from app.fill_ledger import parse_fill, store_fills
+        try:
+            normalized: list[dict[str, Any]] = []
+            for r in recent_rows:
+                if not isinstance(r, dict):
+                    raise ValueError("成交记录格式无效")
+                if "fill_id" in r and "order_id" in r and "contracts" in r:
+                    item = dict(r)
+                    item.setdefault("exchange", ex)
+                    item.setdefault("environment", env)
+                    item.setdefault("account_key", acct)
+                    item["symbol"] = to_canonical_swap_symbol(str(item.get("symbol") or norm_sym))
+                    if not isinstance(item.get("filled_at"), datetime):
+                        item["filled_at"] = _parse_fill_ts(item.get("filled_at") or item.get("ts"))
+                    item.setdefault("bill_id", "")
+                    item.setdefault("position_side", "")
+                    item.setdefault("subtype", "")
+                    item.setdefault("realized_pnl", None)
+                    item.setdefault("fee_signed", None)
+                    item.setdefault("fee_currency", "")
+                    item.setdefault("source", f"{ex}_fills_recent")
+                    normalized.append(item)
+                else:
+                    normalized.append(
+                        parse_fill(
+                            r,
+                            acct,
+                            exchange=ex,
+                            environment=env,
+                            source=f"{ex}_fills_recent",
+                        )
+                    )
+            store_fills(
+                db,
+                normalized,
+                acct,
+                exchange=ex,
+                environment=env,
+                already_parsed=True,
+            )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            reason = f"平仓前增量成交入库冲突或校验失败（Fail Closed 禁止自动平仓）: {redact_sensitive(exc)}"
+            return False, "sync_failed", reason
+
+    return True, "", ""
+
+
 def compute_strategy_position_attribution(
     db,
     *,
@@ -595,6 +773,53 @@ def compute_strategy_position_attribution(
     my_provable = provable_map.get(int(strategy_id), Decimal("0"))
     other_provable = sum((q for sid, q in provable_map.items() if sid != int(strategy_id)), Decimal("0"))
     batch_id = batch_map.get(int(strategy_id), "")
+
+    # Defense-in-depth: if exchange position creation time (info.cTime / createdTime) is significantly
+    # newer than this strategy's latest open intent (+60s), the position was reopened externally!
+    if my_provable > _EPS:
+        pos_ctime = _extract_position_ctime(live_positions, norm_sym, norm_side)
+        if pos_ctime is not None:
+            latest_open = (
+                db.query(ExecutionIntent.created_at)
+                .filter(
+                    ExecutionIntent.exchange == exchange,
+                    ExecutionIntent.environment == environment,
+                    ExecutionIntent.account_id == account_id,
+                    ExecutionIntent.strategy_id == int(strategy_id),
+                    ExecutionIntent.symbol == norm_sym,
+                    ExecutionIntent.side == norm_side,
+                    ExecutionIntent.action.in_(["open_long", "open_short"]),
+                    ExecutionIntent.order_state.in_([
+                        OrderState.FILLED.value,
+                        OrderState.PARTIALLY_FILLED.value,
+                        OrderState.CLOSED.value,
+                    ]),
+                )
+                .order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc())
+                .first()
+            )
+            latest_open_dt = latest_open[0] if latest_open is not None else None
+            if latest_open_dt is not None and pos_ctime > latest_open_dt + timedelta(seconds=60):
+                return StrategyAttributionResult(
+                    exchange=exchange,
+                    environment=environment,
+                    account_id=account_id,
+                    strategy_id=strategy_id,
+                    symbol=norm_sym,
+                    side=norm_side,
+                    live_qty=live_qty,
+                    strategy_provable_qty=Decimal("0"),
+                    other_strategies_provable_qty=other_provable,
+                    closeable_qty=Decimal("0"),
+                    has_external_excess=True,
+                    status="unattributed",
+                    position_batch_id=batch_id,
+                    reason=(
+                        f"{norm_sym} {norm_side} 交易所持仓建仓时间 ({pos_ctime.isoformat()}) 显著晚于策略 #{strategy_id} "
+                        f"最近开仓时间 ({latest_open_dt.isoformat()})，疑似外部平仓后人工重开，"
+                        "已暂停策略自动平仓，请人工核对或紧急处置"
+                    ),
+                )
 
     if attribution_uncertain:
         return StrategyAttributionResult(

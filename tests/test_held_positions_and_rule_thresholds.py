@@ -76,6 +76,9 @@ class _FakeAdapter(ExchangeAdapter):
     def fetch_order(self, order_id, symbol, *, client_order_id=""):
         return {"id": order_id, "status": "closed", "filled": 1.0, "amount": 1.0, "average": 100.0}
 
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
+
     def fetch_ticker(self, symbol):
         candles = self.candles_by_symbol.get(symbol)
         last_px = candles[-1][4] if candles else 100.0

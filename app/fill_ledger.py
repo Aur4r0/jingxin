@@ -26,7 +26,7 @@ def account_key(cfg):
     return sha256(('okx:demo:' + demo_credentials(cfg)[0]).encode()).hexdigest()
 
 
-def parse_fill(row, scope):
+def parse_fill(row, scope, *, exchange='okx', environment='demo', source='okx_fills_history'):
     symbol = inst_id(row.get('instId'))
     oid, fid = str(row.get('ordId') or ''), str(row.get('tradeId') or '')
     if not oid or not fid or row.get('side') not in ('buy', 'sell'):
@@ -39,23 +39,26 @@ def parse_fill(row, scope):
         raise ValueError('成交时间无效')
     filled_at = datetime.fromtimestamp(float(timestamp / 1000), timezone.utc).replace(tzinfo=None)
     optional = lambda field: None if row.get(field) in (None, '') else str(number(row[field]))
-    return dict(exchange='okx', environment='demo', account_key=scope, symbol=symbol, order_id=oid, fill_id=fid,
+    return dict(exchange=exchange, environment=environment, account_key=scope, symbol=symbol, order_id=oid, fill_id=fid,
                 bill_id=str(row.get('billId') or ''), side=row['side'], position_side=row.get('posSide') or '',
                 subtype=str(row.get('subType') or ''), price=str(price), contracts=str(quantity),
                 realized_pnl=optional('fillPnl'), fee_signed=optional('fee'), fee_currency=row.get('feeCcy') or '',
-                filled_at=filled_at, source='okx_fills_history')
+                filled_at=filled_at, source=source)
 
 
-def store_fills(db, rows, scope):
+def store_fills(db, rows, scope, *, exchange='okx', environment='demo', source='okx_fills_history', already_parsed=False):
     # 全部验证完再写入；任何错误由调用方回滚，不产生半批入库。
-    parsed = [parse_fill(row, scope) for row in rows]
+    parsed = list(rows) if already_parsed else [
+        parse_fill(row, scope, exchange=exchange, environment=environment, source=source) for row in rows
+    ]
     added = 0
     for fill in parsed:
         result = db.execute(insert(ExecutionFill).values(**fill).on_conflict_do_nothing(
             index_elements=['environment', 'account_key', 'symbol', 'order_id', 'fill_id']))
         added += result.rowcount
         if not result.rowcount:
-            existing = db.query(ExecutionFill).filter_by(exchange='okx', environment='demo', account_key=scope,
+            existing = db.query(ExecutionFill).filter_by(
+                exchange=fill['exchange'], environment=fill['environment'], account_key=fill['account_key'],
                 symbol=fill['symbol'], order_id=fill['order_id'], fill_id=fill['fill_id']).one()
             if number(existing.price) != number(fill['price']) or number(existing.contracts) != number(fill['contracts']):
                 raise ValueError('相同成交标识的数据冲突，本轮取消入库')

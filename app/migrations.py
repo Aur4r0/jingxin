@@ -17,7 +17,7 @@ from app.time_utils import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "2.1.4"
+SCHEMA_VERSION = "2.1.5"
 
 _TABLE_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "system_config": [
@@ -163,6 +163,12 @@ _INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_pos_sync_batches_scope_gen ON position_sync_batches (exchange, environment, account_id, generation)",
     "CREATE INDEX IF NOT EXISTS ix_intent_fills_intent ON intent_fills (intent_id)",
     "CREATE INDEX IF NOT EXISTS ix_intent_fills_scope_strat ON intent_fills (exchange, environment, account_id, strategy_id, symbol, side)",
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_intents_one_active_close "
+        "ON execution_intents (exchange, environment, account_id, strategy_id, symbol, side, action) "
+        "WHERE action IN ('close_long', 'close_short') "
+        "AND order_state IN ('RISK_APPROVED', 'SUBMITTING', 'SUBMITTED', 'PARTIALLY_FILLED', 'UNKNOWN')"
+    ),
 )
 
 

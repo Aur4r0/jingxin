@@ -13,16 +13,22 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.adapters.base import ExchangeAdapter, MarketSpecs, to_canonical_swap_symbol
-from app.exceptions import ExchangeConnectionError, OrderSubmissionError, OrderUnknownError
+from app.exceptions import (
+    ExchangeConnectionError,
+    ExchangeUnsupportedCapabilityError,
+    OrderSubmissionError,
+    OrderUnknownError,
+)
 from app.execution.context import ExecutionContext, VenueCredentials
 from app.execution.order_service import OrderService, build_close_idempotency_key
 from app.execution.order_state import OrderState
@@ -65,6 +71,8 @@ class _MockCloseExchangeAdapter(ExchangeAdapter):
         close_handler=None,
         fetch_order_handler=None,
         post_fetch_positions_error: Exception | None = None,
+        recent_fills: list[dict] | None = None,
+        fetch_recent_fills_error: Exception | None = None,
     ):
         super().__init__(ctx, creds)
         self._lock = threading.Lock()
@@ -72,6 +80,9 @@ class _MockCloseExchangeAdapter(ExchangeAdapter):
         self.close_handler = close_handler
         self.fetch_order_handler = fetch_order_handler
         self.post_fetch_positions_error = post_fetch_positions_error
+        self.recent_fills: list[dict] = list(recent_fills or [])
+        self.fetch_recent_fills_error = fetch_recent_fills_error
+        self.fetch_recent_fills_calls: list[dict] = []
         self.close_calls: list[dict] = []
         self.fetch_order_calls: list[dict] = []
         self.cancel_tpsl_calls: list[tuple[str, str]] = []
@@ -121,6 +132,13 @@ class _MockCloseExchangeAdapter(ExchangeAdapter):
             if order_id and order_id in self.orders_by_oid:
                 return dict(self.orders_by_oid[order_id])
             return {"id": order_id or "ord-unknown", "status": "open", "filled": 0.0, "amount": 0.0}
+
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        with self._lock:
+            self.fetch_recent_fills_calls.append({"symbol": symbol, "since_ms": since_ms, "limit": limit})
+            if self.fetch_recent_fills_error is not None:
+                raise self.fetch_recent_fills_error
+            return [dict(r) for r in self.recent_fills]
 
     def fetch_ticker(self, symbol):
         return {"last": 100.0}
@@ -1180,6 +1198,359 @@ class StrategyCloseSafetyTests(unittest.TestCase):
                     context=None, adapter=None,
                 )
             self.assertEqual(res.status, ExecutionStatus.RISK_REJECTED)
+        finally:
+            db.close()
+
+    # ──────────────── 9. Round-3 Blocker B1-B4 Regression Tests ────────────────
+
+    def test_16_b1_unsynced_external_close_and_manual_reopen_synced_on_demand_blocks_close(self):
+        """B1a: External sell 2 + manual buy 2 are NOT in local ExecutionFill yet, only returned by
+        adapter.fetch_recent_fills on demand. Pre-close sync MUST pull them, settle old batch, and block close!
+        """
+        db = self.Session()
+        try:
+            t0 = utc_now_naive() - timedelta(minutes=10)
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            it.created_at = t0
+            db.commit()
+
+            ctx = self._ctx(self.s1_id, execution_id="exec-b1a")
+            t1_ms = int((t0 + timedelta(minutes=2)).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            t2_ms = int((t0 + timedelta(minutes=5)).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                recent_fills=[
+                    {
+                        "instId": "BTC-USDT-SWAP", "ordId": "ext-s1", "tradeId": "ext-t1",
+                        "side": "sell", "posSide": "long", "subType": "5",
+                        "fillPx": "105", "fillSz": "2", "ts": str(t1_ms),
+                    },
+                    {
+                        "instId": "BTC-USDT-SWAP", "ordId": "ext-b1", "tradeId": "ext-t2",
+                        "side": "buy", "posSide": "long", "subType": "3",
+                        "fillPx": "106", "fillSz": "2", "ts": str(t2_ms),
+                    },
+                ],
+            )
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+            log = StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP")
+            res = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=log, signal_candle_ts=3001,
+            )
+            self.assertEqual(res.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(log.risk_result, "ATTRIBUTION_UNPROVEN")
+            self.assertEqual(len(adapter.fetch_recent_fills_calls), 1)
+            self.assertEqual(len(adapter.close_calls), 0, "MUST NOT close manually reopened 2 contracts!")
+            self.assertEqual(db.query(ExecutionFill).count(), 2)
+        finally:
+            db.close()
+
+    def test_17_b1_unsupported_or_failed_fill_sync_fails_closed_and_ctime_defense(self):
+        """B1b/c/d: Unsupported adapter or sync error fails closed; cTime newer than open blocks close;
+        OKXAdapter.fetch_recent_fills works offline for both demo and live and fails closed on incomplete pagination.
+        """
+        db = self.Session()
+        try:
+            t0 = utc_now_naive() - timedelta(minutes=10)
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            it.created_at = t0
+            db.commit()
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            # (a) Adapter does not support fetch_recent_fills & no fresh LedgerSyncState -> RISK_REJECTED
+            ctx_unsup = self._ctx(self.s1_id, execution_id="exec-b1-unsup")
+            ad_unsup = _MockCloseExchangeAdapter(
+                ctx_unsup, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                fetch_recent_fills_error=ExchangeUnsupportedCapabilityError("no fills API"),
+            )
+            res_unsup = execute_close_with_adapter(
+                db, context=ctx_unsup, adapter=ad_unsup, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(ad_unsup.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=3010,
+            )
+            self.assertEqual(res_unsup.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(ad_unsup.close_calls), 0)
+            self.assertGreaterEqual(
+                db.query(RiskEvent).filter(RiskEvent.event_type == "close_fill_sync_unsupported").count(), 1
+            )
+
+            # (b) Adapter fetch_recent_fills raises network error -> DATA_ERROR
+            ctx_err = self._ctx(self.s1_id, execution_id="exec-b1-err")
+            ad_err = _MockCloseExchangeAdapter(
+                ctx_err, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                fetch_recent_fills_error=ExchangeConnectionError("fills timeout"),
+            )
+            res_err = execute_close_with_adapter(
+                db, context=ctx_err, adapter=ad_err, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(ad_err.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=3011,
+            )
+            self.assertEqual(res_err.status, ExecutionStatus.DATA_ERROR)
+            self.assertEqual(len(ad_err.close_calls), 0)
+            self.assertGreaterEqual(
+                db.query(RiskEvent).filter(RiskEvent.event_type == "close_fill_sync_failed").count(), 1
+            )
+
+            # (c) Defense-in-depth: info.cTime is 5 minutes newer than strategy open -> RISK_REJECTED
+            ctime_ms = int((t0 + timedelta(minutes=5)).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            ctx_ct = self._ctx(self.s1_id, execution_id="exec-b1-ct")
+            ad_ct = _MockCloseExchangeAdapter(
+                ctx_ct, self._creds(),
+                positions=[{
+                    "symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0,
+                    "info": {"cTime": str(ctime_ms)},
+                }],
+            )
+            res_ct = execute_close_with_adapter(
+                db, context=ctx_ct, adapter=ad_ct, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(ad_ct.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=3012,
+            )
+            self.assertEqual(res_ct.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(ad_ct.close_calls), 0)
+
+            # (d) Real OKXAdapter.fetch_recent_fills offline test (demo + live + incomplete pagination)
+            from app.adapters.okx import OKXAdapter
+            for env_name in ("demo", "live"):
+                okx_ctx = ExecutionContext("okx", env_name, f"acct-{env_name}", s1.id, "exec-okx", "v1", utc_now())
+                okx_creds = VenueCredentials("okx", env_name, "k", "s", "p", "", f"acct-{env_name}", "v1")
+                okx_ad = OKXAdapter(okx_ctx, okx_creds, public_only=False)
+                now_ms = int(utc_now().timestamp() * 1000)
+                okx_ad._client.request = lambda path, api, method, params: {
+                    "code": "0",
+                    "data": [{
+                        "instId": "BTC-USDT-SWAP", "ordId": "o1", "tradeId": "t1", "billId": "b1",
+                        "side": "sell", "posSide": "long", "subType": "5",
+                        "fillPx": "105", "fillSz": "2", "ts": str(now_ms),
+                    }],
+                }
+                fills = okx_ad.fetch_recent_fills("BTC-USDT-SWAP", since_ms=now_ms - 60_000)
+                self.assertEqual(len(fills), 1)
+                self.assertEqual(fills[0]["environment"], env_name)
+                self.assertEqual(fills[0]["account_key"], f"acct-{env_name}")
+
+                # Incomplete pagination (100 rows on every page) MUST raise ExchangeConnectionError
+                okx_ad._client.request = lambda path, api, method, params: {
+                    "code": "0",
+                    "data": [{"billId": f"b-{i}", "instId": "BTC-USDT-SWAP"} for i in range(100)],
+                }
+                with self.assertRaises(ExchangeConnectionError):
+                    okx_ad.fetch_recent_fills("BTC-USDT-SWAP", since_ms=now_ms - 60_000)
+        finally:
+            db.close()
+
+    def test_18_b2_multi_instance_cross_signal_race_blocked_by_sqlite_immediate_and_partial_index(self):
+        """B2 (`race2`): Two independent OrderService instances sharing one SQLite DB race with
+        signal_candle_ts=1 and signal_candle_ts=2 on Strategy 2 + Manual 2 = 4 live.
+        BEGIN IMMEDIATE + uq_intents_one_active_close MUST allow only 1 close of 2 and keep manual 2 intact!
+        """
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            # Verify partial unique index physically blocks a second active close intent in SQLite
+            db.add(ExecutionIntent(
+                intent_id="idx-test-1", idempotency_key="idem-idx-1", client_order_id="jxCidx1",
+                exchange="okx", environment="demo", account_id="acct-demo-1", strategy_id=self.s1_id,
+                symbol="ETH-USDT-SWAP", action="close_long", side="long",
+                order_state=OrderState.SUBMITTING.value, requested_quantity="1", filled_quantity="0",
+            ))
+            db.commit()
+            db.add(ExecutionIntent(
+                intent_id="idx-test-2", idempotency_key="idem-idx-2", client_order_id="jxCidx2",
+                exchange="okx", environment="demo", account_id="acct-demo-1", strategy_id=self.s1_id,
+                symbol="ETH-USDT-SWAP", action="close_long", side="long",
+                order_state=OrderState.SUBMITTING.value, requested_quantity="1", filled_quantity="0",
+            ))
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+        finally:
+            db.close()
+
+        adapter = _MockCloseExchangeAdapter(
+            self._ctx(self.s1_id), self._creds(),
+            positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 4.0}],
+        )
+        svc_a = OrderService()
+        svc_b = OrderService()
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[bool, OrderState]] = []
+        errors: list[Exception] = []
+        out_lock = threading.Lock()
+
+        def _race_worker(svc: OrderService, sig_ts: int):
+            s = self.Session()
+            try:
+                ctx = self._ctx(self.s1_id, execution_id=f"race2-{sig_ts}")
+                barrier.wait(timeout=5)
+                out = svc.execute_close_order(
+                    s, context=ctx, adapter=adapter, symbol="BTC-USDT-SWAP", side="long",
+                    quantity=Decimal("2"), position_batch_id="", signal_candle_ts=sig_ts,
+                    live_positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 4.0}],
+                )
+                with out_lock:
+                    outcomes.append((out.attribution_blocked, out.order_state))
+            except Exception as exc:
+                with out_lock:
+                    errors.append(exc)
+            finally:
+                s.close()
+
+        t1 = threading.Thread(target=_race_worker, args=(svc_a, 1))
+        t2 = threading.Thread(target=_race_worker, args=(svc_b, 2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(adapter.close_calls), 1, "Two independent OrderService instances MUST NOT double-close!")
+        self.assertEqual(adapter.close_calls[0]["amount"], Decimal("2"))
+        self.assertEqual(adapter.positions, [{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}])
+
+    def test_19_b3_missing_avg_then_stale_small_receipt_then_corrected_receipt(self):
+        """B3 (`avg.py`):
+        (a) 1.2 @ None -> stale 0.4 @ 90 -> corrected 1.2 @ 110: intermediate avg MUST stay None/0 (never 90),
+            and final avg MUST become 110.0!
+        (b) execute_close_order returning SUBMITTED (1.2 @ None) immediately followed by fetch_order (0.4 @ 90):
+            avg MUST stay None (never 90)!
+        """
+        db = self.Session()
+        try:
+            self._seed_open_intent(db, strategy_id=self.s1_id, qty="2")
+            ctx = self._ctx(self.s1_id, execution_id="exec-b3-1")
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            def _submit_missing_avg(ad, sym, side, amt, cid):
+                ad._reduce_position(sym, side, Decimal("1.2"))
+                resp = {"id": "ex-b3-1", "clientOrderId": cid, "status": "open", "filled": 1.2, "amount": 2.0, "average": None}
+                ad.orders_by_cid[cid] = resp
+                ad.orders_by_oid["ex-b3-1"] = resp
+                return resp
+
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                close_handler=_submit_missing_avg,
+            )
+            res1 = execute_close_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=3100,
+            )
+            self.assertEqual(res1.status, ExecutionStatus.PARTIAL_SUCCESS)
+
+            # Stale smaller receipt: 0.4 @ 90 -> MUST NOT pollute average_fill_price or Trade.price!
+            stale = {"id": "ex-b3-1", "clientOrderId": res1.client_order_id, "status": "open", "filled": 0.4, "amount": 2.0, "average": 90.0}
+            adapter.orders_by_oid["ex-b3-1"] = stale
+            adapter.orders_by_cid[res1.client_order_id] = stale
+            res2 = execute_close_with_adapter(
+                db, context=self._ctx(self.s1_id, execution_id="exec-b3-2"), adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=3101,
+            )
+            self.assertEqual(res2.status, ExecutionStatus.PARTIAL_SUCCESS)
+            intent = db.query(ExecutionIntent).filter(ExecutionIntent.action == "close_long").one()
+            self.assertEqual(Decimal(intent.filled_quantity), Decimal("1.2"))
+            self.assertEqual(intent.average_fill_price, "")
+            trade = db.query(Trade).filter(Trade.action == "close").one()
+            self.assertAlmostEqual(trade.quantity, 1.2)
+            self.assertAlmostEqual(trade.price, 0.0)
+
+            # Corrected receipt: 1.2 @ 110 -> MUST now populate 110.0!
+            corrected = {"id": "ex-b3-1", "clientOrderId": res1.client_order_id, "status": "open", "filled": 1.2, "amount": 2.0, "average": 110.0}
+            adapter.orders_by_oid["ex-b3-1"] = corrected
+            adapter.orders_by_cid[res1.client_order_id] = corrected
+            res3 = execute_close_with_adapter(
+                db, context=self._ctx(self.s1_id, execution_id="exec-b3-3"), adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"), signal_candle_ts=3102,
+            )
+            self.assertEqual(res3.status, ExecutionStatus.PARTIAL_SUCCESS)
+            db.refresh(intent)
+            db.refresh(trade)
+            self.assertEqual(Decimal(intent.average_fill_price), Decimal("110.0"))
+            self.assertAlmostEqual(trade.price, 110.0)
+
+            # (b) Immediate second fetch_order in execute_close_order: SUBMITTED (1.2 @ None) -> fetch_order (0.4 @ 90)
+            self._seed_open_intent(db, strategy_id=self.s2_id, symbol="ETH-USDT-SWAP", qty="2")
+            s2 = db.query(Strategy).filter(Strategy.id == self.s2_id).one()
+            ctx2 = self._ctx(self.s2_id, execution_id="exec-b3-imm")
+
+            def _submit_unknown_12_none(ad, sym, side, amt, cid):
+                return {
+                    "id": "ex-b3-eth", "clientOrderId": cid, "status": "closed",
+                    "filled": None, "amount": 2.0, "average": None,
+                    "trades": [{"id": "t-eth-1", "amount": 1.2, "price": 0}],
+                }
+
+            ad2 = _MockCloseExchangeAdapter(
+                ctx2, self._creds(),
+                positions=[{"symbol": "ETH-USDT-SWAP", "side": "long", "contracts": 2.0}],
+                close_handler=_submit_unknown_12_none,
+                fetch_order_handler=lambda oid, sym, cid: {
+                    "id": "ex-b3-eth", "clientOrderId": cid, "status": "open",
+                    "filled": 0.4, "amount": 2.0, "average": 90.0,
+                },
+            )
+            res_imm = execute_close_with_adapter(
+                db, context=ctx2, adapter=ad2, strategy=s2,
+                symbol="ETH-USDT-SWAP", side="long", live_positions=list(ad2.positions),
+                log=StrategyLog(strategy_id=s2.id, symbol="ETH-USDT-SWAP"), signal_candle_ts=3105,
+            )
+            self.assertEqual(res_imm.status, ExecutionStatus.PARTIAL_SUCCESS)
+            eth_intent = db.query(ExecutionIntent).filter(
+                ExecutionIntent.symbol == "ETH-USDT-SWAP", ExecutionIntent.action == "close_long"
+            ).one()
+            self.assertEqual(Decimal(eth_intent.filled_quantity), Decimal("1.2"))
+            self.assertEqual(eth_intent.average_fill_price, "")
+        finally:
+            db.close()
+
+    def test_20_b4_reverse_close_unified_sync_and_concurrency_safety(self):
+        """B4: execute_open_with_adapter reverse-close runs pre-close fill sync and serializes under close_lock."""
+        db = self.Session()
+        try:
+            t0 = utc_now_naive() - timedelta(minutes=10)
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, side="short", qty="1")
+            it.created_at = t0
+            db.commit()
+            s1 = db.query(Strategy).filter(Strategy.id == self.s1_id).one()
+
+            # Unsynced external buy 1 (close short) + external sell 1 (manual reopen short)
+            t1_ms = int((t0 + timedelta(minutes=2)).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            t2_ms = int((t0 + timedelta(minutes=4)).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            ctx = self._ctx(self.s1_id, execution_id="exec-b4-rev")
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(),
+                positions=[{"symbol": "BTC-USDT-SWAP", "side": "short", "contracts": 1.0}],
+                recent_fills=[
+                    {
+                        "instId": "BTC-USDT-SWAP", "ordId": "ext-cs", "tradeId": "ext-cs-1",
+                        "side": "buy", "posSide": "short", "subType": "6",
+                        "fillPx": "99", "fillSz": "1", "ts": str(t1_ms),
+                    },
+                    {
+                        "instId": "BTC-USDT-SWAP", "ordId": "ext-os", "tradeId": "ext-os-1",
+                        "side": "sell", "posSide": "short", "subType": "4",
+                        "fillPx": "98", "fillSz": "1", "ts": str(t2_ms),
+                    },
+                ],
+            )
+            res = execute_open_with_adapter(
+                db, context=ctx, adapter=adapter, strategy=s1,
+                symbol="BTC-USDT-SWAP", side="long", current_price=100.0, equity=10000.0,
+                live_positions=list(adapter.positions),
+                log=StrategyLog(strategy_id=s1.id, symbol="BTC-USDT-SWAP"),
+                ai_tp_price=110.0, ai_sl_price=95.0, confidence=90, signal_candle_ts=3200,
+            )
+            self.assertEqual(res.status, ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(adapter.close_calls), 0, "Reverse-open MUST NOT auto-close manually reopened short!")
         finally:
             db.close()
 

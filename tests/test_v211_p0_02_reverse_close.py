@@ -68,6 +68,9 @@ class _ReverseCloseFakeAdapter(ExchangeAdapter):
             return dict(self._last_close_order)
         return {"id": order_id, "status": "closed", "filled": 1.0, "amount": 1.0, "average": 100.0}
 
+    def fetch_recent_fills(self, symbol, *, since_ms=None, limit=100):
+        return []
+
     def fetch_ticker(self, symbol):
         return {"last": 100.0}
 

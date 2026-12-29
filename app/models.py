@@ -4,7 +4,7 @@ import json
 from app.time_utils import utc_now_naive
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, Text, DateTime,
-    ForeignKey, create_engine, event, UniqueConstraint
+    ForeignKey, Index, create_engine, event, text, UniqueConstraint
 )
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
@@ -397,6 +397,15 @@ class ExecutionIntent(Base):
     __tablename__ = "execution_intents"
     __table_args__ = (
         UniqueConstraint("idempotency_key", name="uq_execution_intent_idempotency"),
+        Index(
+            "uq_intents_one_active_close",
+            "exchange", "environment", "account_id", "strategy_id", "symbol", "side", "action",
+            unique=True,
+            sqlite_where=text(
+                "action IN ('close_long', 'close_short') "
+                "AND order_state IN ('RISK_APPROVED', 'SUBMITTING', 'SUBMITTED', 'PARTIALLY_FILLED', 'UNKNOWN')"
+            ),
+        ),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)

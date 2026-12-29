@@ -4,7 +4,7 @@ from collections import defaultdict
 from app.contracts import Contract, inst_id, number
 
 READ_PATHS = frozenset({'public/instruments', 'account/positions', 'trade/order',
-                        'trade/orders-pending', 'trade/fills-history', 'trade/orders-algo-pending'})
+                        'trade/orders-pending', 'trade/fills', 'trade/fills-history', 'trade/orders-algo-pending'})
 STATUS = {'live': 'submitted', 'partially_filled': 'partially_filled', 'filled': 'filled',
           'canceled': 'canceled', 'mmp_canceled': 'canceled', 'order_failed': 'rejected'}
 
