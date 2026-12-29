@@ -1342,6 +1342,79 @@ class StrategyCloseSafetyTests(unittest.TestCase):
             db.commit()
         self._okx_coverage_case("complete")
 
+    def _scheduled_okx_exit(self, *, broken):
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from app import engine
+        from app.adapters.okx import OKXAdapter
+
+        class OfflineOKX(_MockCloseExchangeAdapter, OKXAdapter):
+            pass
+
+        symbol = "BTC-USDT-SWAP"
+        ctx = self._ctx(self.s1_id)
+        with self.Session() as db:
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, intent_id="schedule")
+            it.created_at = utc_now_naive() - timedelta(minutes=10)
+            db.commit()
+        adapter = OfflineOKX(ctx, self._creds(), positions=[dict(symbol=symbol, side="long", contracts=2)])
+        now_ms = int(utc_now().timestamp() * 1000)
+        requests = []
+
+        def request(path, api, method, params):
+            requests.append(params.get("after"))
+            if broken:
+                raise OSError("offline failure")
+            first = int(params.get("after", 5001)) - 1
+            return {"code": "0", "data": [
+                dict(instId=symbol, ordId="ex-schedule" if n == 1 else str(n),
+                     tradeId=str(n), billId=str(n), side="buy" if n == 1 else "sell",
+                     posSide="long" if n == 1 else "short", fillPx="100", fillSz="2",
+                     ts=str(now_ms - 5001 + n))
+                for n in range(first, max(0, first - 100), -1)
+            ]}
+
+        def decide(db, strategy, symbol, equity, available, positions, *, context, adapter):
+            return execute_close_with_adapter(
+                db, strategy=strategy, context=context, adapter=adapter, symbol=symbol, side="long",
+                live_positions=positions, log=StrategyLog(strategy_id=strategy.id, symbol=symbol),
+                signal_candle_ts=5010,
+            )
+
+        adapter._client.request = request
+        scheduler = BackgroundScheduler()
+        job_id = f"strategy_{self.s1_id}"
+        with patch.object(engine, "scheduler", scheduler), patch.object(engine, "SessionLocal", self.Session), \
+             patch.object(engine, "build_execution_context", return_value=(ctx, self._creds())), \
+             patch.object(engine, "get_adapter", return_value=adapter), \
+             patch.object(engine, "_run_strategy_for_symbol", side_effect=decide), \
+             patch("app.telegram_notify.send_alert_notification"):
+            engine.update_strategy_job(self.s1_id)
+            statuses = []
+            # 手动触发真实注册的回调，不启动后台线程或等待墙钟。
+            for _ in range(5):
+                job = scheduler.get_job(job_id)
+                statuses.append(job.func(*job.args).status)
+                self.assertEqual(adapter.close_calls, [])
+            with self.Session() as db:
+                strategy = db.get(Strategy, self.s1_id)
+                self.assertEqual(strategy.enabled, not broken, statuses)
+                self.assertEqual(strategy.consecutive_errors, 5 if broken else 0)
+            if broken:
+                self.assertEqual(statuses, [ExecutionStatus.DATA_ERROR] * 5)
+                self.assertIsNone(scheduler.get_job(job_id))
+                return
+            self.assertEqual(statuses, [ExecutionStatus.PENDING] * 5)
+            self.assertEqual(len(requests), 50)
+            job = scheduler.get_job(job_id)
+            self.assertEqual(job.func(*job.args).status, ExecutionStatus.SUCCESS)
+            self.assertEqual([c["amount"] for c in adapter.close_calls], [Decimal("2")])
+
+    def test_scheduled_okx_pagination_reaches_sixth_round(self):
+        self._scheduled_okx_exit(broken=False)
+
+    def test_scheduled_okx_real_failure_trips_breaker(self):
+        self._scheduled_okx_exit(broken=True)
+
     def test_okx_legacy_history_resumes_and_refreshes_before_legal_exit(self):
         from app.adapters.okx import OKXAdapter
         from app.models import CloseFillCheckpoint
