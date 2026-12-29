@@ -1057,34 +1057,66 @@ def _resolve_strategy_rule_thresholds(strategy: Strategy) -> dict | None:
         return None
 
 
-def _resolve_trend_direction(indicators: dict, price: float) -> str:
+def _resolve_trend_direction(
+    indicators: dict,
+    price: float,
+    *,
+    trend_slope_threshold_pct: float = 0.5,
+) -> str:
     """Resolve EMA trend direction from indicators: 'up', 'down', or 'neutral'.
 
-    Definition:
-    - 'up'   (strong uptrend)  : price > trend_ema and EMA slope > 0
-    - 'down' (strong downtrend): price < trend_ema and EMA slope < 0
-    - 'neutral'                : transitional/ranging or EMA unavailable
+    Definition (multi-bar slope deadzone to avoid EMA single-bar tautology):
+    - 'up'   (strong uptrend)  : ema_slope_pct >= trend_slope_threshold_pct and price > trend_ema
+    - 'down' (strong downtrend): ema_slope_pct <= -trend_slope_threshold_pct and price < trend_ema
+    - 'neutral'                : slope within deadzone, crossover transition, or EMA/slope unavailable
     """
+    import math
+
     ema = _to_float(indicators.get("trend_ema"), 0.0)
-    if ema > 0 and price > 0:
-        slope: float | None = None
-        if indicators.get("trend_ema_prev") is not None:
-            prev = _to_float(indicators.get("trend_ema_prev"), 0.0)
-            if prev > 0:
-                slope = ema - prev
-        if (slope is None or slope == 0.0) and indicators.get("trend_ema_slope") is not None:
-            slope = _to_float(indicators.get("trend_ema_slope"), 0.0)
-        if (slope is None or slope == 0.0) and indicators.get("trend_ema_slope_pct") is not None:
-            slope = _to_float(indicators.get("trend_ema_slope_pct"), 0.0)
-        if slope is not None:
-            if price > ema and slope > 0:
-                return "up"
-            if price < ema and slope < 0:
-                return "down"
+    px = _to_float(price, 0.0)
+    thresh = _to_float(trend_slope_threshold_pct, 0.5)
+    if not (math.isfinite(ema) and ema > 0.0 and math.isfinite(px) and px > 0.0):
+        return "neutral"
+    if not math.isfinite(thresh) or thresh < 0.0:
+        return "neutral"
+
+    slope_pct: float | None = None
+    if "ema_slope_pct" in indicators:
+        raw_slope = indicators["ema_slope_pct"]
+        if raw_slope is None:
             return "neutral"
-    raw_dir = str(indicators.get("trend_direction") or "").strip().lower()
-    if raw_dir in ("up", "down", "neutral"):
-        return raw_dir
+        try:
+            val = float(raw_slope)
+        except (TypeError, ValueError):
+            return "neutral"
+        if not math.isfinite(val):
+            return "neutral"
+        slope_pct = val
+    elif "trend_ema_slope_pct" in indicators:
+        raw_slope = indicators["trend_ema_slope_pct"]
+        if raw_slope is None:
+            return "neutral"
+        try:
+            val = float(raw_slope)
+        except (TypeError, ValueError):
+            return "neutral"
+        if not math.isfinite(val):
+            return "neutral"
+        slope_pct = val
+    elif indicators.get("trend_ema_prev") is not None:
+        prev = _to_float(indicators.get("trend_ema_prev"), 0.0)
+        if math.isfinite(prev) and prev > 0.0:
+            val = (ema - prev) / prev * 100.0
+            if math.isfinite(val):
+                slope_pct = val
+
+    if slope_pct is None:
+        return "neutral"
+
+    if slope_pct >= thresh and px > ema:
+        return "up"
+    if slope_pct <= -thresh and px < ema:
+        return "down"
     return "neutral"
 
 
@@ -1124,6 +1156,8 @@ def _rules_engine(
         DEFAULT_SL_BAND_MULTIPLIER,
         DEFAULT_TREND_EMA_PERIOD,
         DEFAULT_TREND_FILTER,
+        DEFAULT_TREND_SLOPE_BARS,
+        DEFAULT_TREND_SLOPE_THRESHOLD_PCT,
         normalize_rule_thresholds,
     )
 
@@ -1137,6 +1171,10 @@ def _rules_engine(
     min_bb_width_pct = float(cfg.get("min_bb_width_pct", DEFAULT_MIN_BB_WIDTH_PCT))
     trend_filter = bool(cfg.get("trend_filter", DEFAULT_TREND_FILTER))
     trend_ema_period = int(cfg.get("trend_ema_period", DEFAULT_TREND_EMA_PERIOD))
+    trend_slope_bars = int(cfg.get("trend_slope_bars", DEFAULT_TREND_SLOPE_BARS))
+    trend_slope_threshold_pct = float(
+        cfg.get("trend_slope_threshold_pct", DEFAULT_TREND_SLOPE_THRESHOLD_PCT)
+    )
     sl_band_multiplier = float(cfg.get("sl_band_multiplier", DEFAULT_SL_BAND_MULTIPLIER))
 
     bb_pos    = _to_float(indicators.get("bb_position"), 50.0)
@@ -1198,14 +1236,20 @@ def _rules_engine(
 
     # Short entry: overbought zone (preserve full precision; tick-size quantization happens at execution)
     if bb_pos >= bb_high and rsi >= rsi_high:
-        if trend_filter and _resolve_trend_direction(indicators, price) == "up":
+        if trend_filter and _resolve_trend_direction(
+            indicators, price, trend_slope_threshold_pct=trend_slope_threshold_pct
+        ) == "up":
             ema_val = _to_float(indicators.get("trend_ema"), 0.0)
+            slope_val = indicators.get("ema_slope_pct")
+            if slope_val is None:
+                slope_val = indicators.get("trend_ema_slope_pct")
+            slope_str = f", slope={_to_float(slope_val, 0.0):.3f}%" if slope_val is not None else ""
             return {
                 "action": "hold",
                 "confidence": 55,
                 "reasoning": (
                     f"趋势过滤拦截逆势做空：当前处于 EMA({trend_ema_period}) 强上行趋势"
-                    f"（price={price:g}, ema={ema_val:g}），禁止开空"
+                    f"（price={price:g}, ema={ema_val:g}{slope_str}, 阈值={trend_slope_threshold_pct:g}%/{trend_slope_bars}根），禁止开空"
                 ),
                 "tp_price": None,
                 "sl_price": None,
@@ -1218,14 +1262,20 @@ def _rules_engine(
 
     # Long entry: oversold zone
     if bb_pos <= bb_low and rsi <= rsi_low:
-        if trend_filter and _resolve_trend_direction(indicators, price) == "down":
+        if trend_filter and _resolve_trend_direction(
+            indicators, price, trend_slope_threshold_pct=trend_slope_threshold_pct
+        ) == "down":
             ema_val = _to_float(indicators.get("trend_ema"), 0.0)
+            slope_val = indicators.get("ema_slope_pct")
+            if slope_val is None:
+                slope_val = indicators.get("trend_ema_slope_pct")
+            slope_str = f", slope={_to_float(slope_val, 0.0):.3f}%" if slope_val is not None else ""
             return {
                 "action": "hold",
                 "confidence": 55,
                 "reasoning": (
                     f"趋势过滤拦截逆势做多：当前处于 EMA({trend_ema_period}) 强下行趋势"
-                    f"（price={price:g}, ema={ema_val:g}），禁止开多"
+                    f"（price={price:g}, ema={ema_val:g}{slope_str}, 阈值={trend_slope_threshold_pct:g}%/{trend_slope_bars}根），禁止开多"
                 ),
                 "tp_price": None,
                 "sl_price": None,
@@ -1259,14 +1309,28 @@ def _run_strategy_for_symbol(
     if use_ai is None:
         use_ai = True
 
-    from app.strategy_docs import DEFAULT_TREND_EMA_PERIOD
+    from app.strategy_docs import (
+        DEFAULT_TREND_EMA_PERIOD,
+        DEFAULT_TREND_SLOPE_BARS,
+        DEFAULT_TREND_SLOPE_THRESHOLD_PCT,
+    )
     rule_thresholds = _resolve_strategy_rule_thresholds(strategy) if not use_ai else None
     trend_ema_period = (
         int(rule_thresholds.get("trend_ema_period", DEFAULT_TREND_EMA_PERIOD))
         if isinstance(rule_thresholds, dict)
         else DEFAULT_TREND_EMA_PERIOD
     )
-    ohlcv_limit = max(200, trend_ema_period + 50)
+    trend_slope_bars = (
+        int(rule_thresholds.get("trend_slope_bars", DEFAULT_TREND_SLOPE_BARS))
+        if isinstance(rule_thresholds, dict)
+        else DEFAULT_TREND_SLOPE_BARS
+    )
+    trend_slope_threshold_pct = (
+        float(rule_thresholds.get("trend_slope_threshold_pct", DEFAULT_TREND_SLOPE_THRESHOLD_PCT))
+        if isinstance(rule_thresholds, dict)
+        else DEFAULT_TREND_SLOPE_THRESHOLD_PCT
+    )
+    ohlcv_limit = max(200, trend_ema_period + max(50, trend_slope_bars + 10))
 
     try:
         if adapter is not None:
@@ -1296,8 +1360,17 @@ def _run_strategy_for_symbol(
 
     candles = raw_candles[:-1] if len(raw_candles) > 20 else raw_candles
     signal_candle_ts = int(candles[-1][0]) if candles else None
-    if trend_ema_period != DEFAULT_TREND_EMA_PERIOD:
-        indicators = calc_indicators(candles, trend_ema_period=trend_ema_period)
+    if (
+        trend_ema_period != DEFAULT_TREND_EMA_PERIOD
+        or trend_slope_bars != DEFAULT_TREND_SLOPE_BARS
+        or trend_slope_threshold_pct != DEFAULT_TREND_SLOPE_THRESHOLD_PCT
+    ):
+        indicators = calc_indicators(
+            candles,
+            trend_ema_period=trend_ema_period,
+            trend_slope_bars=trend_slope_bars,
+            trend_slope_threshold_pct=trend_slope_threshold_pct,
+        )
     else:
         indicators = calc_indicators(candles)
     klines_str = format_klines(candles)

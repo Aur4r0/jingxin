@@ -189,6 +189,8 @@ def simulate_candles(
     from app.strategy_docs import (
         DEFAULT_TREND_EMA_PERIOD,
         DEFAULT_TREND_FILTER,
+        DEFAULT_TREND_SLOPE_BARS,
+        DEFAULT_TREND_SLOPE_THRESHOLD_PCT,
         DocError,
         normalize_rule_thresholds,
     )
@@ -210,12 +212,22 @@ def simulate_candles(
         if resolved_rules is not None
         else DEFAULT_TREND_EMA_PERIOD
     )
+    trend_slope_bars = (
+        int(resolved_rules.get("trend_slope_bars", DEFAULT_TREND_SLOPE_BARS))
+        if resolved_rules is not None
+        else DEFAULT_TREND_SLOPE_BARS
+    )
+    trend_slope_threshold_pct = (
+        float(resolved_rules.get("trend_slope_threshold_pct", DEFAULT_TREND_SLOPE_THRESHOLD_PCT))
+        if resolved_rules is not None
+        else DEFAULT_TREND_SLOPE_THRESHOLD_PCT
+    )
     effective_warmup_bars = (
-        max(int(warmup_bars), trend_ema_period + 5)
+        max(int(warmup_bars), trend_ema_period + max(5, trend_slope_bars))
         if trend_filter_enabled
         else int(warmup_bars)
     )
-    indicator_window_size = max(200, trend_ema_period + 50)
+    indicator_window_size = max(200, trend_ema_period + max(50, trend_slope_bars + 10))
 
     tf_ms = None
     try:
@@ -399,8 +411,17 @@ def simulate_candles(
         # 6. Decide signal on closed bar i (for execution on bar i + 1 open; never on final bar)
         if i < last_idx:
             window = cleaned[max(0, i - (indicator_window_size - 1)): i + 1]
-            if trend_ema_period != DEFAULT_TREND_EMA_PERIOD:
-                indicators = calc_indicators(window, trend_ema_period=trend_ema_period)
+            if (
+                trend_ema_period != DEFAULT_TREND_EMA_PERIOD
+                or trend_slope_bars != DEFAULT_TREND_SLOPE_BARS
+                or trend_slope_threshold_pct != DEFAULT_TREND_SLOPE_THRESHOLD_PCT
+            ):
+                indicators = calc_indicators(
+                    window,
+                    trend_ema_period=trend_ema_period,
+                    trend_slope_bars=trend_slope_bars,
+                    trend_slope_threshold_pct=trend_slope_threshold_pct,
+                )
             else:
                 indicators = calc_indicators(window)
             sim_positions = (
@@ -702,8 +723,10 @@ def run_symbol_backtest(
         min_fetch = 60
         if isinstance(effective_rules, dict) and effective_rules.get("trend_filter") is True:
             raw_ema = effective_rules.get("trend_ema_period", 50)
-            if isinstance(raw_ema, int) and not isinstance(raw_ema, bool):
-                min_fetch = max(min_fetch, raw_ema + 10)
+            raw_slope_bars = effective_rules.get("trend_slope_bars", 5)
+            ema_p = raw_ema if isinstance(raw_ema, int) and not isinstance(raw_ema, bool) else 50
+            slope_b = raw_slope_bars if isinstance(raw_slope_bars, int) and not isinstance(raw_slope_bars, bool) else 5
+            min_fetch = max(min_fetch, ema_p + max(5, slope_b) + 5)
         capped_limit = max(min_fetch, min(1000, int(limit)))
         candles = fetch_public_ohlcv_venue(ex, symbol, timeframe=timeframe, limit=capped_limit)
     if not candles:
