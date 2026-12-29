@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}历史交易 - 静心{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/trades.css?v=20261109-1">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/trades.css?v=20261229-1">{% endblock %}
 {% macro amount(value, neutral=false) -%}
 <span class="tdb-number {{ 'neutral' if neutral else tone(value) }}">{{ money(value) }}</span>
 {%- endmacro %}

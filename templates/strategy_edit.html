@@ -36,7 +36,7 @@
         <div id="symbolTags">
           {% if not is_new %}
             {% for sym in strategy.symbols %}
-            <span class="badge bg-info me-1 mb-1" style="font-size:0.9rem">
+            <span class="badge bg-info me-1 mb-1" >
               {{ sym }}
               <button type="button" class="btn-close btn-close-white ms-1" style="font-size:0.6rem" onclick="removeSymbol(this)"></button>
             </span>
@@ -117,7 +117,7 @@
       </details>
       <div class="mb-3">
         <textarea name="prompt_template" id="promptTemplate" class="form-control" rows="12"
-                  aria-label="策略提示词内容" style="font-family:monospace;font-size:0.85rem" required>{{ strategy.prompt_template if not is_new else default_prompt }}</textarea>
+                  aria-label="策略提示词内容" style="font-family:monospace;font-size:var(--fs-control)" required>{{ strategy.prompt_template if not is_new else default_prompt }}</textarea>
       </div>
       </div><!-- /promptSection -->
 
@@ -207,7 +207,7 @@
           </label>
         </div>
         <div id="scanConfigPanel" style="{{ '' if not is_new and strategy.scan_enabled else 'display:none' }}">
-          <div class="alert alert-info py-2 mb-2" style="font-size:0.85rem">
+          <div class="alert alert-info py-2 mb-2">
             <i class="bi bi-info-circle"></i> 开启后，每次运行策略时会自动扫描 USDT 永续合约涨幅榜，选取涨幅最大的币种进行分析。
             上方手动添加的交易对仍然会被包含。BTC/ETH 默认排除。
           </div>
@@ -236,7 +236,7 @@
           <div id="excludeTags" class="mb-2">
             {% if not is_new and strategy.scan_exclude_symbols %}
               {% for sym in strategy.scan_exclude_symbols %}
-              <span class="badge bg-warning text-dark me-1 mb-1" style="font-size:0.85rem">
+              <span class="badge bg-warning text-dark me-1 mb-1">
                 {{ sym }}
                 <button type="button" class="btn-close ms-1" style="font-size:0.55rem" onclick="removeExclude(this)"></button>
               </span>
@@ -294,7 +294,6 @@ function addSymbol() {
   if (existing.includes(val)) { input.value = ''; return; }
   const span = document.createElement('span');
   span.className = 'badge bg-info me-1 mb-1';
-  span.style.fontSize = '0.9rem';
   span.innerHTML = `${escapeHtml(val)} <button type="button" class="btn-close btn-close-white ms-1" style="font-size:0.6rem" onclick="removeSymbol(this)"></button>`;
   document.getElementById('symbolTags').appendChild(span);
   document.getElementById('symbolEmpty').style.display = 'none';
@@ -334,7 +333,6 @@ function addExclude() {
   if (existing.includes(val)) { input.value = ''; return; }
   const span = document.createElement('span');
   span.className = 'badge bg-warning text-dark me-1 mb-1';
-  span.style.fontSize = '0.85rem';
   span.innerHTML = `${escapeHtml(val)} <button type="button" class="btn-close ms-1" style="font-size:0.55rem" onclick="removeExclude(this)"></button>`;
   document.getElementById('excludeTags').appendChild(span);
   input.value = '';
@@ -487,7 +485,7 @@ async function showTemplateSelector() {
             <button class="btn btn-sm btn-primary" onclick="applyTemplate(${t.id})">使用</button>
           </div>
           <small class="text-muted">${escapeHtml(t.description || '')}</small>
-          <pre class="mt-1 mb-0 text-muted" style="font-size:0.75rem;max-height:60px;overflow:hidden;white-space:pre-wrap">${preview}</pre>
+          <pre class="mt-1 mb-0 text-muted" style="font-size:var(--fs-caption);max-height:60px;overflow:hidden;white-space:pre-wrap">${preview}</pre>
         </div>`;
       body.appendChild(div);
     });

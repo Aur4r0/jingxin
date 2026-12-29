@@ -37,10 +37,10 @@ function renderDocList(activeSlug) {
               style="background:${active ? 'var(--surface-2)' : 'var(--surface)'};border-color:${active ? 'var(--accent)' : 'var(--border)'}!important;color:var(--text-0);"
               onclick="selectDoc('${escapeHtml(d.slug)}')">
         <div class="d-flex justify-content-between align-items-center gap-2 mb-1">
-          <strong style="font-size:14px;">${escapeHtml(d.name)}</strong>
-          <span class="jx-status" style="font-size:11px;">${escapeHtml((d.exchange || 'okx').toUpperCase())}</span>
+          <strong style="font-size:var(--fs-body);">${escapeHtml(d.name)}</strong>
+          <span class="jx-status">${escapeHtml((d.exchange || 'okx').toUpperCase())}</span>
         </div>
-        <div class="jx-muted" style="font-size:11.5px;">${escapeHtml(d.slug)}.md · ${escapeHtml(d.schedule.timeframe)} · ${escapeHtml(d.engine.mode === 'rules' ? '规则' : 'AI')}</div>
+        <div class="jx-muted" style="font-size:var(--fs-caption);">${escapeHtml(d.slug)}.md · ${escapeHtml(d.schedule.timeframe)} · ${escapeHtml(d.engine.mode === 'rules' ? '规则' : 'AI')}</div>
       </button>
     `;
   }).join('');

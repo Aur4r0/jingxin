@@ -93,6 +93,7 @@
     var down = (css.getPropertyValue('--danger') || '#ff5c5c').trim() || '#ff5c5c';
     var textColor = (css.getPropertyValue('--text-2') || '#74907f').trim() || '#74907f';
     var gridColor = (css.getPropertyValue('--chart-grid') || '#1a2a21').trim() || '#1a2a21';
+    var tagText = document.documentElement.getAttribute('data-theme') === 'light' ? '#ffffff' : '#00160c';
 
     var rect = canvas.getBoundingClientRect();
     var parent = canvas.parentNode;
@@ -111,7 +112,7 @@
 
     if (!candles.length) {
       ctx.fillStyle = textColor;
-      ctx.font = '12px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+      ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('暂无K线数据', cssW / 2, cssH / 2);
@@ -133,13 +134,14 @@
       if (p > hi) hi = p;
     });
 
-    var padLeft = 8, padRight = 78, padTop = 26, padBottom = 22;
+    var pad = (hi - lo) * 0.06 || Math.abs(hi) * 0.005 || 1;
+    var scale = niceTicks(lo - pad, hi + pad, 5);
+    ctx.font = '13px Consolas, "Cascadia Mono", monospace';
+    var labelW = Math.max.apply(null, scale.ticks.concat([candles[candles.length - 1].c]).map(function (t) { return ctx.measureText(fmtPrice(t)).width; }));
+    var padLeft = 8, padRight = Math.max(78, Math.ceil(labelW) + 16), padTop = 26, padBottom = 28;
     var plotW = cssW - padLeft - padRight;
     var plotH = cssH - padTop - padBottom;
     if (plotW <= 10 || plotH <= 10) return;
-
-    var pad = (hi - lo) * 0.06 || Math.abs(hi) * 0.005 || 1;
-    var scale = niceTicks(lo - pad, hi + pad, 5);
     var yAt = function (p) {
       return padTop + (scale.max - p) / (scale.max - scale.min || 1) * plotH;
     };
@@ -147,9 +149,9 @@
     var xAt = function (i) { return padLeft + slot * (i + 0.5); };
 
     // ── grid + price labels ────────────────────────────────────
-    ctx.font = '11px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+    ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
     ctx.textBaseline = 'middle';
-    ctx.textAlign = 'right';
+    ctx.textAlign = 'left';
     scale.ticks.forEach(function (t) {
       var y = yAt(t);
       if (y < padTop - 1 || y > padTop + plotH + 1) return;
@@ -167,7 +169,7 @@
     var first = bjParts(candles[0].ts);
     var last = bjParts(candles[candles.length - 1].ts);
     var sameDay = first.y === last.y && first.mo === last.mo && first.day === last.day;
-    var maxXTicks = Math.max(2, Math.floor(plotW / 78));
+    var maxXTicks = Math.max(2, Math.floor(plotW / (sameDay ? 80 : 110)));
     var stride = Math.max(1, Math.ceil(candles.length / maxXTicks));
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
@@ -175,7 +177,8 @@
     for (var i = 0; i < candles.length; i += stride) {
       var p = bjParts(candles[i].ts);
       var label = sameDay ? p.h + ':' + p.mi : p.mo + '-' + p.day + ' ' + p.h + ':' + p.mi;
-      ctx.fillText(label, xAt(i), padTop + plotH + 8);
+      var halfW = ctx.measureText(label).width / 2;
+      ctx.fillText(label, Math.min(Math.max(xAt(i), halfW), cssW - halfW), padTop + plotH + 8);
     }
 
     // ── candles ────────────────────────────────────────────────
@@ -211,11 +214,11 @@
     ctx.stroke();
     ctx.restore();
     ctx.fillStyle = lastColor;
-    ctx.fillRect(padLeft + plotW + 2, lastY - 8, padRight - 6, 16);
-    ctx.fillStyle = '#00160c';
+    ctx.fillRect(padLeft + plotW + 2, lastY - 10, padRight - 6, 20);
+    ctx.fillStyle = tagText;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.font = '11px Consolas, "Cascadia Mono", monospace';
+    ctx.font = '13px Consolas, "Cascadia Mono", monospace';
     ctx.fillText(fmtPrice(lastCandle.c), padLeft + plotW + 6, lastY);
 
     // ── custom horizontal lines (TP / SL...) ───────────────────
@@ -232,7 +235,7 @@
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = color;
-      ctx.font = '11px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+      ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
       ctx.fillText((l.label || '') + ' ' + fmtPrice(Number(l.price)),
@@ -264,7 +267,7 @@
       ctx.closePath();
       ctx.fill();
 
-      ctx.font = '11px "Segoe UI", "PingFang SC", system-ui, sans-serif';
+      ctx.font = '13px -apple-system, "Segoe UI", "PingFang SC", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       var text = String(m.label || '');
@@ -272,8 +275,8 @@
       var tx = Math.min(Math.max(x, padLeft + textW / 2), padLeft + plotW - textW / 2);
       var ty = above ? anchorY - 20 : anchorY + 20;
       ctx.fillStyle = color;
-      ctx.fillRect(tx - textW / 2, ty - 8, textW, 16);
-      ctx.fillStyle = '#00160c';
+      ctx.fillRect(tx - textW / 2, ty - 10, textW, 20);
+      ctx.fillStyle = m.color ? '#ffffff' : tagText;
       ctx.fillText(text, tx, ty);
     });
   };
