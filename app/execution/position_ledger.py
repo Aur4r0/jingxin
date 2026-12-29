@@ -14,7 +14,7 @@ from app.adapters.base import to_canonical_swap_symbol
 from app.decimal_utils import decimal_str, to_decimal
 from app.exceptions import ExchangeUnsupportedCapabilityError, redact_sensitive
 from app.execution.order_state import OrderState
-from app.models import ExecutionFill, ExecutionIntent, IntentFill, LedgerSyncState, ProtectionOrder, Trade
+from app.models import CloseFillCheckpoint, ExecutionFill, ExecutionIntent, IntentFill, LedgerSyncState, ProtectionOrder, Trade
 from app.time_utils import utc_now_naive
 
 _EPS = Decimal("1e-9")
@@ -309,27 +309,8 @@ def _classify_external_fill(ef: ExecutionFill, norm_side: str) -> str | None:
     return None
 
 
-def _compute_scope_symbol_side_ledger(
-    db,
-    *,
-    exchange: str,
-    environment: str,
-    account_id: str,
-    symbol: str,
-    side: str,
-) -> tuple[dict[int, Decimal], dict[int, str], bool, Decimal, bool]:
-    """Compute provable remaining contracts and open-epoch batch_id per strategy for (scope, symbol, side).
-
-    Chronologically merges:
-    - Local ExecutionIntent open/close fills
-    - Correlated ProtectionOrder (TP/SL) fills
-    - External / manual ExecutionFill rows (uncorrelated to local intents or protection orders)
-
-    Returns (provable_remaining_by_strategy, batch_id_by_strategy, has_any_intents, manual_rem, attribution_uncertain).
-    """
-    norm_sym = to_canonical_swap_symbol(symbol)
-    norm_side = norm_pos_side(side)
-
+def _scope_evidence(db, exchange, environment, account_id, norm_sym, norm_side):
+    """归属计算、同步起点和建仓时间检查共用相同的意图及成交证据。"""
     intents = (
         db.query(ExecutionIntent)
         .filter(
@@ -344,7 +325,7 @@ def _compute_scope_symbol_side_ledger(
         .all()
     )
     if not intents:
-        return {}, {}, False, Decimal("0"), False
+        return [], [], {}, {}
 
     intent_ids = [i.intent_id for i in intents]
     dedup_fills_by_intent: dict[str, Decimal] = {}
@@ -372,6 +353,46 @@ def _compute_scope_symbol_side_ledger(
             ex_fills_by_oid[ef.order_id] = ex_fills_by_oid.get(ef.order_id, Decimal("0")) + abs(
                 to_decimal(ef.contracts, default=Decimal("0"))
             )
+
+    return intents, all_scope_fills, dedup_fills_by_intent, ex_fills_by_oid
+
+
+def _confirmed_opens(db, exchange, environment, account_id, symbol, side):
+    intents, _, local, exchange_fills = _scope_evidence(db, exchange, environment, account_id, symbol, side)
+    return [
+        it for it in intents if it.action in ("open_long", "open_short")
+        and _confirmed_intent_qty(it, local, exchange_fills) > 0
+    ]
+
+
+def _compute_scope_symbol_side_ledger(
+    db,
+    *,
+    exchange: str,
+    environment: str,
+    account_id: str,
+    symbol: str,
+    side: str,
+) -> tuple[dict[int, Decimal], dict[int, str], bool, Decimal, bool]:
+    """Compute provable remaining contracts and open-epoch batch_id per strategy for (scope, symbol, side).
+
+    Chronologically merges:
+    - Local ExecutionIntent open/close fills
+    - Correlated ProtectionOrder (TP/SL) fills
+    - External / manual ExecutionFill rows (uncorrelated to local intents or protection orders)
+
+    Returns (provable_remaining_by_strategy, batch_id_by_strategy, has_any_intents, manual_rem, attribution_uncertain).
+    """
+    norm_sym = to_canonical_swap_symbol(symbol)
+    norm_side = norm_pos_side(side)
+
+    intents, all_scope_fills, dedup_fills_by_intent, ex_fills_by_oid = _scope_evidence(
+        db, exchange, environment, account_id, norm_sym, norm_side
+    )
+    if not intents:
+        return {}, {}, False, Decimal("0"), False
+    intent_ids = [i.intent_id for i in intents]
+    intent_oids = {str(i.exchange_order_id).strip() for i in intents if i.exchange_order_id}
 
     # Correlated ProtectionOrder (TP/SL hit) rows
     prot_rows = (
@@ -551,6 +572,54 @@ def _extract_position_ctime(live_positions: list[dict[str, Any]] | None, norm_sy
     return latest_dt
 
 
+def _sync_okx_close_pages(db, adapter, env, acct, symbol, since_ms):
+    """成交和游标原子提交。恢复旧分页后必须再从最新页补齐期间新增的成交。"""
+    from app.fill_ledger import store_fills
+
+    scope = dict(exchange="okx", environment=env, account_id=acct, symbol=symbol)
+    state = db.get(CloseFillCheckpoint, scope)
+    if state is None:
+        state = CloseFillCheckpoint(**scope, origin_ms=since_ms, begin_ms=since_ms)
+        db.add(state)
+    elif since_ms < state.origin_ms:
+        # 迟到的成交证据可能把所需覆盖范围向前扩展。
+        state.origin_ms = state.begin_ms = since_ms
+        state.pending_ms = state.after = state.verified_head = state.pending_head = None
+
+    for _ in range(2):
+        now_ms = int(utc_now_naive().replace(tzinfo=timezone.utc).timestamp() * 1000)
+        resumed = state.after is not None
+        if not (0 < state.origin_ms <= state.begin_ms <= now_ms
+                and now_ms - state.begin_ms < 89 * 86400000
+                and resumed == (state.pending_ms is not None) == (state.pending_head is not None)
+                and (not resumed or (state.after and state.begin_ms <= state.pending_ms <= now_ms))):
+            raise ValueError("成交历史超出可核验窗口或同步进度异常")
+        rows, cursor = adapter.fetch_close_fill_pages(
+            symbol, begin_ms=state.begin_ms, after=state.after, verified_head=state.verified_head,
+        )
+        if any((r["exchange"], r["environment"], r["account_key"], r["symbol"])
+               != ("okx", env, acct, symbol) for r in rows):
+            raise ValueError("成交账户或合约不匹配")
+        store_fills(db, rows, acct, exchange="okx", environment=env, already_parsed=True)
+        state.after = cursor
+        # 只以首批实际返回的交易所时间为界，不能用本机时间或末页时间推断覆盖。
+        if not resumed:
+            state.pending_head = rows[0]["bill_id"] if rows else None
+            newest_ms = (int(rows[0]["filled_at"].replace(tzinfo=timezone.utc).timestamp() * 1000)
+                         if rows else state.begin_ms)
+            state.pending_ms = max(state.begin_ms, min(now_ms, newest_ms) - 60000)
+        if not cursor:
+            state.begin_ms = state.pending_ms
+            state.verified_head = state.pending_head
+            state.pending_ms = state.pending_head = None
+        db.commit()
+        if cursor:
+            return False, "sync_failed", "OKX 成交分页尚未完成，已保存进度，禁止自动平仓"
+        if not resumed:
+            return True, "", ""
+    return False, "sync_failed", "OKX 成交尚未追至最新页"
+
+
 def sync_symbol_fills_before_close(
     db,
     *,
@@ -577,36 +646,42 @@ def sync_symbol_fills_before_close(
     if sid is None or not is_valid_scope(ex, env, acct):
         return True, "", ""
 
-    open_intents = (
-        db.query(ExecutionIntent)
-        .filter(
-            ExecutionIntent.exchange == ex,
-            ExecutionIntent.environment == env,
-            ExecutionIntent.account_id == acct,
-            ExecutionIntent.strategy_id == int(sid),
-            ExecutionIntent.symbol == norm_sym,
-            ExecutionIntent.side == norm_side,
-            ExecutionIntent.action.in_(["open_long", "open_short"]),
-            ExecutionIntent.order_state.in_([
-                OrderState.FILLED.value,
-                OrderState.PARTIALLY_FILLED.value,
-                OrderState.CLOSED.value,
-            ]),
-        )
-        .order_by(ExecutionIntent.created_at.asc(), ExecutionIntent.id.asc())
-        .all()
-    )
-    active_opens = [
-        i for i in open_intents if to_decimal(i.filled_quantity, default=Decimal("0")) > _EPS
-    ]
-    if not active_opens:
+    active_opens = _confirmed_opens(db, ex, env, acct, norm_sym, norm_side)
+    if not any(i.strategy_id == int(sid) for i in active_opens):
         return True, "", ""
+    if any(i.created_at is None for i in active_opens):
+        return False, "sync_failed", "缺少开仓时间，无法确认成交覆盖范围"
 
-    earliest_open_dt = min((i.created_at for i in active_opens if i.created_at is not None), default=None)
-    since_ms: int | None = None
-    if earliest_open_dt is not None:
-        since_dt = earliest_open_dt.replace(tzinfo=timezone.utc) - timedelta(seconds=60)
-        since_ms = max(0, int(since_dt.timestamp() * 1000))
+    earliest_open_dt = min(i.created_at for i in active_opens)
+    since_dt = earliest_open_dt.replace(tzinfo=timezone.utc) - timedelta(seconds=60)
+    since_ms = max(0, int(since_dt.timestamp() * 1000))
+
+    from app.adapters.okx import OKXAdapter
+    if ex == "okx" and isinstance(adapter, OKXAdapter):
+        try:
+            result = _sync_okx_close_pages(db, adapter, env, acct, norm_sym, since_ms)
+            if result[0]:
+                intents, _, local, fills = _scope_evidence(db, ex, env, acct, norm_sym, norm_side)
+                for it in intents:
+                    if it.action not in ("open_long", "open_short"):
+                        continue
+                    qty = _confirmed_intent_qty(it, local, fills)
+                    if qty <= 0:
+                        continue
+                    if it.created_at is None or it.created_at < earliest_open_dt:
+                        return False, "sync_failed", "新增成交关联到更早的开仓，须重新核验覆盖范围"
+                    oid = str(it.exchange_order_id or "").strip()
+                    if not oid or fills.get(oid, Decimal("0")) + _EPS < qty:
+                        # 即使返回短页，也不能越过已知缺口；下次须重新拉取完整区间。
+                        checkpoint = db.get(CloseFillCheckpoint, (ex, env, acct, norm_sym))
+                        if checkpoint is not None:
+                            db.delete(checkpoint)
+                            db.commit()
+                        return False, "sync_failed", "OKX 成交未覆盖已确认的开仓数量"
+            return result
+        except Exception as exc:
+            db.rollback()
+            return False, "sync_failed", f"OKX 平仓成交覆盖无法确认: {redact_sensitive(exc)}"
 
     try:
         recent_rows = adapter.fetch_recent_fills(norm_sym, since_ms=since_ms)
@@ -627,12 +702,12 @@ def sync_symbol_fills_before_close(
             and sync_state.status == "OK"
             and bool(sync_state.is_complete)
             and sync_state.last_success_at is not None
-            and (now - sync_state.last_success_at) <= timedelta(seconds=max_stale_seconds)
-            and (
-                earliest_open_dt is None
-                or sync_state.covered_utc_day_start is None
-                or sync_state.covered_utc_day_start <= earliest_open_dt + timedelta(seconds=60)
-            )
+            and timedelta(0) <= now - sync_state.last_success_at <= timedelta(seconds=max_stale_seconds)
+            and sync_state.covered_utc_day_start is not None
+            and sync_state.covered_utc_day_start <= earliest_open_dt
+            and sync_state.covered_utc_day_end is not None
+            and earliest_open_dt <= sync_state.covered_utc_day_end <= now
+            and now - sync_state.covered_utc_day_end <= timedelta(seconds=max_stale_seconds)
         )
         if is_fresh_covered:
             return True, "", ""
@@ -779,26 +854,11 @@ def compute_strategy_position_attribution(
     if my_provable > _EPS:
         pos_ctime = _extract_position_ctime(live_positions, norm_sym, norm_side)
         if pos_ctime is not None:
-            latest_open = (
-                db.query(ExecutionIntent.created_at)
-                .filter(
-                    ExecutionIntent.exchange == exchange,
-                    ExecutionIntent.environment == environment,
-                    ExecutionIntent.account_id == account_id,
-                    ExecutionIntent.strategy_id == int(strategy_id),
-                    ExecutionIntent.symbol == norm_sym,
-                    ExecutionIntent.side == norm_side,
-                    ExecutionIntent.action.in_(["open_long", "open_short"]),
-                    ExecutionIntent.order_state.in_([
-                        OrderState.FILLED.value,
-                        OrderState.PARTIALLY_FILLED.value,
-                        OrderState.CLOSED.value,
-                    ]),
-                )
-                .order_by(ExecutionIntent.created_at.desc(), ExecutionIntent.id.desc())
-                .first()
+            opens = _confirmed_opens(db, exchange, environment, account_id, norm_sym, norm_side)
+            latest_open_dt = max(
+                (i.created_at for i in opens if i.strategy_id == int(strategy_id) and i.created_at),
+                default=None,
             )
-            latest_open_dt = latest_open[0] if latest_open is not None else None
             if latest_open_dt is not None and pos_ctime > latest_open_dt + timedelta(seconds=60):
                 return StrategyAttributionResult(
                     exchange=exchange,

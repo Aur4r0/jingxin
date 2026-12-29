@@ -1203,6 +1203,135 @@ class StrategyCloseSafetyTests(unittest.TestCase):
 
     # ──────────────── 9. Round-3 Blocker B1-B4 Regression Tests ────────────────
 
+    def test_unsettled_open_with_linked_fill_syncs_before_exit(self):
+        symbol = "BTC-USDT-SWAP"
+        ctx = self._ctx(self.s1_id)
+        with self.Session() as db:
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, order_state="UNKNOWN")
+            it.created_at = utc_now_naive() - timedelta(minutes=10)
+            db.add(ExecutionFill(
+                exchange="okx", environment="demo", account_key=ctx.account_id, symbol=symbol,
+                order_id=it.exchange_order_id, fill_id="linked", side="buy", position_side="long",
+                subtype="3", price="100", contracts="2", filled_at=it.created_at,
+            ))
+            db.commit()
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(), positions=[dict(symbol=symbol, side="long", contracts=2)],
+                fetch_recent_fills_error=ExchangeConnectionError("offline"),
+            )
+
+            def close():
+                return execute_close_with_adapter(
+                    db, context=ctx, adapter=adapter, strategy=db.get(Strategy, self.s1_id),
+                    symbol=symbol, side="long", live_positions=adapter.positions,
+                    log=StrategyLog(strategy_id=self.s1_id, symbol=symbol), signal_candle_ts=4010,
+                ).status
+
+            self.assertEqual(close(), ExecutionStatus.DATA_ERROR)
+            adapter.fetch_recent_fills_error = None
+            adapter.recent_fills = [
+                dict(instId=symbol, ordId=str(i), tradeId=str(i), side=side, posSide="long",
+                     fillPx="100", fillSz="2", ts=str(int(utc_now().timestamp()*1000) - 5000 + i))
+                for i, side in enumerate(("sell", "buy"))
+            ]
+            self.assertEqual(close(), ExecutionStatus.RISK_REJECTED)
+            self.assertEqual(len(adapter.fetch_recent_fills_calls), 2)
+            self.assertEqual(adapter.close_calls, [])
+            self.assertEqual(db.query(ExecutionFill).count(), 3)
+
+    def test_submitted_intent_fill_requires_coverage_and_allows_proven_exit(self):
+        ctx = self._ctx(self.s1_id)
+        with self.Session() as db:
+            it = self._seed_open_intent(db, strategy_id=self.s1_id, order_state="SUBMITTED")
+            db.add(IntentFill(
+                intent_id=it.intent_id, exchange="okx", environment="demo", account_id=ctx.account_id,
+                strategy_id=self.s1_id, symbol=it.symbol, side="long", action="open_long",
+                exchange_order_id=it.exchange_order_id, fill_id="linked", quantity="1", price="100",
+            ))
+            db.commit()
+            adapter = _MockCloseExchangeAdapter(
+                ctx, self._creds(), positions=[dict(symbol=it.symbol, side="long", contracts=1)],
+                fetch_recent_fills_error=ExchangeUnsupportedCapabilityError("unsupported"),
+            )
+            for expected in (ExecutionStatus.RISK_REJECTED, ExecutionStatus.SUCCESS):
+                result = execute_close_with_adapter(
+                    db, context=ctx, adapter=adapter, strategy=db.get(Strategy, self.s1_id),
+                    symbol=it.symbol, side="long", live_positions=adapter.positions,
+                    log=StrategyLog(strategy_id=self.s1_id, symbol=it.symbol), signal_candle_ts=4012,
+                )
+                self.assertEqual(result.status, expected, result.error_message)
+                adapter.fetch_recent_fills_error = None
+            self.assertEqual(len(adapter.fetch_recent_fills_calls), 2)
+            self.assertEqual([c["amount"] for c in adapter.close_calls], [Decimal("1")])
+
+    def test_okx_legacy_history_resumes_and_refreshes_before_legal_exit(self):
+        from app.adapters.okx import OKXAdapter
+        from app.models import CloseFillCheckpoint
+
+        class OfflineOKX(_MockCloseExchangeAdapter, OKXAdapter):
+            pass
+
+        symbol = "BTC-USDT-SWAP"
+        ctx = self._ctx(self.s1_id)
+        now = utc_now_naive()
+        with self.Session() as db:
+            old = self._seed_open_intent(db, strategy_id=self.s1_id, intent_id="old")
+            old.created_at = now - timedelta(days=10)
+            current = self._seed_open_intent(db, strategy_id=self.s1_id, intent_id="new")
+            current.created_at = now - timedelta(minutes=5)
+            db.commit()
+        CloseFillCheckpoint.__table__.drop(self.engine)
+        run_sqlite_migrations(self.db_path)
+        run_sqlite_migrations(self.db_path)
+        calls = []
+        history = []
+        for n in range(1003, 0, -1):
+            # 一分钟内超过十页，单靠时间重叠会重复读到相同的十个满页。
+            stamp = now - (timedelta(minutes=5, milliseconds=1003-n) if n > 2 else timedelta(days=9, seconds=2-n))
+            history.append(dict(
+                instId=symbol, ordId={1: "ex-old", 1003: "ex-new"}.get(n, str(n)),
+                tradeId=str(n), billId=str(n), side="sell" if n == 2 else "buy",
+                posSide="long" if n in (1, 2, 1003) else "short",
+                fillPx="100", fillSz="2", ts=str(int(stamp.replace(tzinfo=timezone.utc).timestamp()*1000)),
+            ))
+
+        def request(path, api, method, params):
+            calls.append(params)
+            if len(calls) == 11:
+                # 断点之后的新增成交只能由恢复后的最新页查询取回。
+                history.insert(0, dict(history[0], ordId="late", tradeId="1004", billId="1004",
+                                       posSide="short", ts=str(int(utc_now().timestamp()*1000))))
+                raise OSError("interrupted")
+            if len(calls) == 13:
+                return {"code": "0", "data": []}  # 缺少已核验首笔，不能放行
+            return {"code": "0", "data": [
+                row for row in history if int(row["billId"]) < int(params.get("after", 9999))
+                and int(row["ts"]) >= int(params["begin"])
+            ][:100]}
+
+        for attempt, expected in enumerate([ExecutionStatus.DATA_ERROR] * 3 + [ExecutionStatus.SUCCESS]):
+            adapter = OfflineOKX(ctx, self._creds(), positions=[dict(symbol=symbol, side="long", contracts=2)])
+            adapter._client.request = request
+            with self.Session() as db:
+                self.assertEqual(db.query(ExecutionIntent).count(), 2)
+                result = execute_close_with_adapter(
+                    db, context=ctx, adapter=adapter, strategy=db.get(Strategy, self.s1_id),
+                    symbol=symbol, side="long", live_positions=adapter.positions,
+                    log=StrategyLog(strategy_id=self.s1_id, symbol=symbol), signal_candle_ts=4011,
+                )
+                self.assertEqual(result.status, expected, result.error_message)
+                state = db.query(CloseFillCheckpoint).one()
+                if expected == ExecutionStatus.DATA_ERROR:
+                    self.assertEqual(state.after, "4" if attempt < 2 else None)
+                    self.assertEqual(adapter.close_calls, [])
+                else:
+                    self.assertIsNone(state.after)
+                    self.assertEqual(db.query(ExecutionFill).count(), 1004)
+                    self.assertEqual([c["amount"] for c in adapter.close_calls], [Decimal("2")])
+        self.assertEqual(calls[10], calls[11])
+        self.assertNotIn("after", calls[12])
+        self.assertGreater(int(calls[12]["begin"]), int(calls[0]["begin"]))
+
     def test_16_b1_unsynced_external_close_and_manual_reopen_synced_on_demand_blocks_close(self):
         """B1a: External sell 2 + manual buy 2 are NOT in local ExecutionFill yet, only returned by
         adapter.fetch_recent_fills on demand. Pre-close sync MUST pull them, settle old batch, and block close!
