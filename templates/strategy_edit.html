@@ -267,8 +267,8 @@
       </div>
 
 </details></section><div id="strategySaveError" class="text-danger mb-3" role="alert"></div>      <div class="d-flex gap-2">
-        <button type="submit" class="btn btn-primary" id="saveBtn">
-          {{ '创建策略' if is_new else '保存修改' }}
+        <button type="submit" class="btn btn-primary" id="saveBtn" data-jx-shortcut-title="保存策略 ({shortcut})" data-jx-shortcut-key="S">
+          {{ '创建策略' if is_new else '保存修改' }} <kbd class="jx-kbd jx-kbd-on-primary ms-1" data-jx-shortcut="S">⌘S</kbd>
         </button>
         <a href="/strategies" class="btn btn-outline-secondary">取消</a>
       </div>

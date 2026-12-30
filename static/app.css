@@ -44,7 +44,11 @@ html[data-theme="light"] {
   --shadow: 0 10px 26px rgba(31, 70, 133, 0.12);
 }
 
-* {
+.btn,
+.pp-navlink,
+.form-control,
+.form-select,
+.jx-segmented-opt {
   transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
@@ -341,10 +345,12 @@ html[data-theme="light"] .alert-success { color: #0c5a3d; background: rgba(174, 
 pre,
 code,
 kbd,
-samp,
-.table td:nth-child(n+3),
-.table th:nth-child(n+3) {
+samp {
   font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+}
+
+.jx-num {
+  font-variant-numeric: tabular-nums;
 }
 
 code {

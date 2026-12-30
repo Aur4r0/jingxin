@@ -3,7 +3,7 @@
 
 {% from "components/workspace.html" import heading %}
 {% block content %}
-<nav class="pp-section-tabs" aria-label="页面分类"><a href="/strategies">交易策略</a><a href="/strategy-docs">策略文档库</a><a href="/backtest">策略回测</a><a href="/prompt-templates" aria-current="page">提示词模板</a></nav>
+<nav class="pp-section-tabs" aria-label="策略"><a href="/strategies">交易策略</a><a href="/strategy-docs">策略文档库</a><a href="/backtest">策略回测</a><a href="/prompt-templates" aria-current="page">提示词模板</a></nav>
 {% call heading('提示词模板','管理可复用的决策文本，修改前请核对实际策略是否使用该内容','策略 / 模板') %}<button type="button" class="btn btn-sm btn-primary" onclick="openEditor()">新建模板</button>{% endcall %}
 <div id="templateLoadError" class="jx-inline-feedback negative" role="alert"></div>
 <div class="jx-template-list" id="templateList"><div class="jx-empty" id="emptyHint"><strong>正在读取模板…</strong><p>模板内容只在主动预览或编辑时展开。</p></div></div>
@@ -49,8 +49,8 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
-        <button type="button" class="btn btn-primary" id="saveBtn" onclick="saveTemplate()">
-          <i class="bi bi-check-lg"></i> 保存
+        <button type="button" class="btn btn-primary" id="saveBtn" onclick="saveTemplate()" data-jx-shortcut-title="保存模板 ({shortcut})" data-jx-shortcut-key="S">
+          <i class="bi bi-check-lg"></i> 保存 <kbd class="jx-kbd jx-kbd-on-primary ms-1" data-jx-shortcut="S">⌘S</kbd>
         </button>
       </div>
     </div>
