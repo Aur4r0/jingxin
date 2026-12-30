@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}策略模板管理 - 静心{% endblock %}
 
-{% from "components/workspace.html" import heading %}
+{% from "components/workspace.html" import heading, prompt_variables %}
 {% block content %}
 <nav class="pp-section-tabs" aria-label="策略"><a href="/strategies">交易策略</a><a href="/strategy-docs">策略文档库</a><a href="/backtest">策略回测</a><a href="/prompt-templates" aria-current="page">提示词模板</a></nav>
 {% call heading('提示词模板','管理可复用的决策文本，修改前请核对实际策略是否使用该内容','策略 / 模板') %}<button type="button" class="btn btn-sm btn-primary" onclick="openEditor()">新建模板</button>{% endcall %}
@@ -28,17 +28,8 @@
           </div>
         </div>
         <div class="mb-2">
-          <label class="form-label">提示词内容 *</label>
-          <small class="text-muted ms-2">
-            可用变量:
-            <code>{symbol}</code> <code>{klines}</code> <code>{current_price}</code>
-            <code>{bb_upper}</code> <code>{bb_middle}</code> <code>{bb_lower}</code> <code>{bb_position}</code>
-            <code>{rsi}</code> <code>{macd}</code> <code>{macd_signal}</code> <code>{macd_histogram}</code>
-            <code>{avg_volume}</code> <code>{last_volume}</code> <code>{volume_change}</code> <code>{volume_trend}</code>
-            <code>{upper_shadow_ratio}</code>
-            <code>{equity}</code> <code>{available_balance}</code> <code>{position_info}</code>
-            <code>{indicators}</code> <code>{current_time}</code>
-          </small>
+          <label class="form-label" for="editContent">提示词内容 *</label>
+          {{ prompt_variables('editContent') }}
         </div>
         <textarea id="editContent" class="form-control" rows="18"
                   style="font-family:monospace;font-size:var(--fs-control)" required></textarea>
@@ -74,6 +65,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="/static/strategy-studio.js?v=20261230-5"></script>
 <script>
 let editorModal, previewModal;
 let templates = [];

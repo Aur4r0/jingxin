@@ -1,280 +1,470 @@
 {% extends "base.html" %}
 {% block title %}{{ '新建策略' if is_new else '编辑策略' }} - 静心{% endblock %}
 
-{% from "components/workspace.html" import heading %}
+{% from "components/workspace.html" import heading, prompt_variables %}
 {% block content %}
-{% call heading('新建策略' if is_new else '编辑策略', '创建默认暂停；保存已有策略不会改变启停状态。', '策略 / 参数') %}<a href="/strategies" class="btn btn-sm btn-outline-secondary">返回列表</a>{% endcall %}
+<div class="jx-strategy-studio-shell">
+{% call heading('新建策略' if is_new else '编辑策略', '创建默认暂停；保存已有策略不会改变启停状态。', '策略 / 工坊') %}<a href="/strategies" class="btn btn-sm btn-outline-secondary">返回列表</a>{% endcall %}
 {% if not is_new and strategy.enabled %}<p class="jx-alert" role="alert">正在编辑已启用策略。保存后参数将用于后续执行，可能提交订单；请保留原有保存确认。</p>{% endif %}
-<div class="card strategy-editor">
-  <div class="card-body">
-    <form id="strategyForm" onsubmit="return saveStrategy(event)">
-<section class="strategy-section"><h2>基本信息</h2>      <!-- 基本信息 -->
-      <div class="row g-3 mb-3">
-        <div class="col-md-5">
-          <label class="form-label" for="field-name">策略名称 *</label>
-          <input id="field-name" name="name" class="form-control" required value="{{ strategy.name if not is_new else '' }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-exchange">执行交易所</label>
-          {% set ex = (strategy.exchange if not is_new and strategy.exchange else 'okx') %}
-          <select id="field-exchange" name="exchange" class="form-select">
-            <option value="okx" {{ 'selected' if ex == 'okx' else '' }}>OKX</option>
-            <option value="binance" {{ 'selected' if ex == 'binance' else '' }}>Binance</option>
-            <option value="bybit" {{ 'selected' if ex == 'bybit' else '' }}>Bybit</option>
-          </select>
-        </div>
-        <div class="col-md-2">
-          <label class="form-label" for="field-execution_environment">执行环境</label>
-          {% set exec_env = ((strategy.execution_environment if not is_new and strategy.execution_environment else 'demo')|lower) %}
-          <select id="field-execution_environment" name="execution_environment" class="form-select" onchange="syncExecutionEnvUI()">
-            <option value="demo" {{ 'selected' if exec_env != 'live' else '' }}>模拟盘 (DEMO)</option>
-            <option value="live" {{ 'selected' if exec_env == 'live' else '' }}>实盘 · 真实资金</option>
-          </select>
-        </div>
-        <div class="col-md-2"><label class="form-label">状态</label><p class="form-text mt-2">{{ '已启用' if not is_new and strategy.enabled else '已暂停' }}</p><input name="enabled" type="hidden" value="{{ 'true' if not is_new and strategy.enabled else '' }}"></div>
-      </div>
-      <div class="mb-3" id="liveAuthSection">
-        <div class="form-check">
-          <input type="checkbox" class="form-check-input" id="field-live_enabled" name="live_enabled" {{ 'checked' if not is_new and strategy.live_enabled and exec_env == 'live' else '' }} {{ 'disabled' if exec_env != 'live' else '' }}>
-          <label class="form-check-label" for="field-live_enabled">实盘下单授权（允许该策略在实盘环境提交订单）</label>
-        </div>
-        <div id="liveAuthHint" class="form-text">{{ '模拟盘策略无需实盘授权。' if exec_env != 'live' else '仅在勾选此授权并已配置实盘凭据后，实盘策略才允许启用运行。' }}</div>
-        <p id="liveEnvWarning" class="jx-alert mt-2 mb-0" role="alert" style="{{ '' if exec_env == 'live' else 'display:none' }}">高风险提示：当前策略已绑定实盘环境（涉及真实资金）。后端要求同时开启「实盘下单授权」并完成对应交易所实盘凭据配置后，才允许启用执行。</p>
-      </div>
-<p class="form-text">创建后默认暂停，请到策略列表单独启用。编辑已有策略不会改变启停状态。</p>
-</section><section class="strategy-section"><h2>交易设置</h2>      <!-- 交易对 -->
-      <h6 class="border-bottom pb-2 mb-3"><i class="bi bi-currency-exchange"></i> 交易对</h6>
-      <div class="mb-3">
-        <div class="d-flex gap-2 mb-2">
-          <input id="newSymbol" class="form-control" placeholder="输入交易对，如 BTC-USDT-SWAP" onkeydown="if(event.key==='Enter'){event.preventDefault();addSymbol()}">
-          <button type="button" class="btn btn-outline-primary" onclick="addSymbol()">添加</button>
-        </div>
-        <div id="symbolTags">
-          {% if not is_new %}
-            {% for sym in strategy.symbols %}
-            <span class="badge bg-info me-1 mb-1" >
-              {{ sym }}
-              <button type="button" class="btn-close btn-close-white ms-1" style="font-size:0.6rem" onclick="removeSymbol(this)"></button>
-            </span>
-            {% endfor %}
-          {% endif %}
-        </div>
-        <div id="symbolEmpty" class="text-muted" {% if not is_new and strategy.symbols %}style="display:none"{% endif %}>
-          请添加至少一个交易对
-        </div>
-      </div>
 
-      <!-- 风险参数 -->
-      <h6 class="border-bottom pb-2 mb-3"><i class="bi bi-shield-check"></i> 风险参数</h6>
-      <div class="row g-3 mb-3">
-        <div class="col-md-4">
-          <label class="form-label" for="field-position_usdt">开仓名义金额 (USDT)</label>
-          <input id="field-position_usdt" name="position_usdt" type="number" step="1" class="form-control" min="1"
-                 value="{{ strategy.position_usdt if not is_new else 100 }}">
-          <div class="form-text">订单价值，不等于实际占用保证金。预估保证金 = 名义金额 ÷ 杠杆；实际以交易所为准。</div>
-        </div>
-        <div class="col-md-4">
-          <label class="form-label" for="field-leverage">杠杆倍数 (1–20x)</label>
-          <input id="field-leverage" name="leverage" type="number" class="form-control" min="1" max="20"
-                 value="{{ strategy.leverage if not is_new else 3 }}">
-        </div>
-        <div class="col-md-4">
-          <label class="form-label">止盈 / 止损</label>
-          <div class="form-control d-flex align-items-center gap-2" style="background:transparent;cursor:default">
-            <i class="bi bi-robot text-info"></i>
-            <span class="text-info fw-semibold" id="tpslModeLabel">{{ 'AI 动态决策' if is_new or strategy.use_ai else '规则计算' }}</span>
-          </div>
-          <div class="form-text" id="tpslModeHint">止盈止损由当前决策模式计算。</div>
-        </div>
-      </div>
+{% set ex = (strategy.exchange if not is_new and strategy.exchange else 'okx') %}
+{% set exec_env = ((strategy.execution_environment if not is_new and strategy.execution_environment else 'demo')|lower) %}
+{% set tf = (strategy.timeframe if not is_new and strategy.timeframe else '15m') %}
+{% set risk_pct_val = (strategy.risk_per_trade_pct if not is_new and strategy.risk_per_trade_pct else 0) %}
+{% set sizing_mode = 'risk' if risk_pct_val > 0 else 'fixed' %}
+{% set max_pos_pct_val = (strategy.max_position_pct if not is_new and strategy.max_position_pct else 10.0) %}
+{% set tp_pct_val = (strategy.take_profit_pct if not is_new and strategy.take_profit_pct else 3.0) %}
+{% set sl_pct_val = (strategy.stop_loss_pct if not is_new and strategy.stop_loss_pct else 2.0) %}
 
-</section><section class="strategy-section"><h2>决策设置</h2>      <!-- 决策模式 -->
-      <div class="strategy-mode mb-3" id="modeAlert">
-        <div class="d-flex align-items-center justify-content-between">
-          <div>
-            <span id="modeLabelText">
-              {% if not is_new and not strategy.use_ai %}
-              <i class="bi bi-lightning-fill text-info"></i>
-              <strong class="text-info">纯规则模式</strong>
-              <span class="text-muted ms-2">— 不调用 AI，使用现有布林带与 RSI 规则</span>
-              {% else %}
-              <i class="bi bi-robot text-success"></i>
-              <strong class="text-success">AI 智能模式</strong>
-              <span class="text-muted ms-2">— 每轮调用 AI 进行交易决策</span>
-              {% endif %}
-            </span>
+<form id="strategyForm" class="jx-strategy-studio" onsubmit="return saveStrategy(event)">
+  <div class="jx-studio-main">
+    <!-- 块 1：标的、周期与执行环境 -->
+    <div class="jx-studio-card">
+      <section class="strategy-section">
+        <div class="jx-studio-card-head">
+          <h2>基本信息</h2>
+          <span class="jx-studio-step-badge">① 标的、周期与执行环境</span>
+        </div>
+        <div class="row g-3 mb-3">
+          <div class="col-md-5">
+            <label class="form-label" for="field-name">策略名称 *</label>
+            <input id="field-name" name="name" class="form-control" required value="{{ strategy.name if not is_new else '' }}">
           </div>
-          <div class="form-check form-switch mb-0">
-            <input type="checkbox" class="form-check-input" id="useAiSwitch"
-                   {{ 'checked' if is_new or strategy.use_ai else '' }}
-                   onchange="toggleAiMode()">
-            <label class="form-check-label" for="useAiSwitch">AI 模式</label>
+          <div class="col-md-3">
+            <label class="form-label" for="field-exchange">执行交易所</label>
+            <select id="field-exchange" name="exchange" class="form-select">
+              <option value="okx" {{ 'selected' if ex == 'okx' else '' }}>OKX</option>
+              <option value="binance" {{ 'selected' if ex == 'binance' else '' }}>Binance</option>
+              <option value="bybit" {{ 'selected' if ex == 'bybit' else '' }}>Bybit</option>
+            </select>
+          </div>
+          <div class="col-md-2">
+            <label class="form-label" for="field-execution_environment">执行环境</label>
+            <select id="field-execution_environment" name="execution_environment" class="form-select" onchange="syncExecutionEnvUI()">
+              <option value="demo" {{ 'selected' if exec_env != 'live' else '' }}>模拟盘 (DEMO)</option>
+              <option value="live" {{ 'selected' if exec_env == 'live' else '' }}>实盘 · 真实资金</option>
+            </select>
+          </div>
+          <div class="col-md-2">
+            <label class="form-label">状态</label>
+            <p class="form-text mt-2">{{ '已启用' if not is_new and strategy.enabled else '已暂停' }}</p>
+            <input name="enabled" type="hidden" value="{{ 'true' if not is_new and strategy.enabled else '' }}">
           </div>
         </div>
-      </div>
-      <!-- 提示词 -->
-      <div id="promptSection">
-      <h6 class="border-bottom pb-2 mb-3">
-        <i class="bi bi-chat-text"></i> 提示词模板
-        <button type="button" class="btn btn-outline-info btn-sm ms-2" onclick="loadDefaultPrompt()">加载默认模板</button>
-        <button type="button" class="btn btn-outline-success btn-sm ms-1" onclick="showTemplateSelector()">从模板库选择</button>
-        <a href="/prompt-templates" target="_blank" class="btn btn-outline-secondary btn-sm ms-1"><i class="bi bi-box-arrow-up-right"></i> 管理模板</a>
-      </h6>
-      <details class="strategy-variables mb-3"><summary>查看可用提示词变量</summary>
-        <small class="text-muted">
-          可用变量:
-          <code>{symbol}</code> <code>{klines}</code> <code>{current_price}</code>
-          <code>{bb_upper}</code> <code>{bb_middle}</code> <code>{bb_lower}</code>
-          <code>{rsi}</code> <code>{macd}</code> <code>{macd_signal}</code> <code>{macd_histogram}</code>
-          <code>{avg_volume}</code> <code>{last_volume}</code>
-          <code>{equity}</code> <code>{available_balance}</code> <code>{position_info}</code>
-          <code>{indicators}</code> <code>{position_notional_usdt}</code>
-        </small>
-      </details>
-      <div class="mb-3">
-        <textarea name="prompt_template" id="promptTemplate" class="form-control" rows="12"
-                  aria-label="策略提示词内容" style="font-family:monospace;font-size:var(--fs-control)" required>{{ strategy.prompt_template if not is_new else default_prompt }}</textarea>
-      </div>
-      </div><!-- /promptSection -->
 
-</section><section class="strategy-section"><h2>执行、风控与高级设置</h2><div class="row g-3 mb-4">
-        <div class="col-md-3">
-          <label class="form-label" for="field-interval_minutes">运行周期 (分钟)</label>
-          <input id="field-interval_minutes" name="interval_minutes" type="number" class="form-control" min="1" max="1440"
-                 value="{{ strategy.interval_minutes if not is_new else 15 }}">
+        <div class="mb-3" id="liveAuthSection">
+          <div class="form-check">
+            <input type="checkbox" class="form-check-input" id="field-live_enabled" name="live_enabled" {{ 'checked' if not is_new and strategy.live_enabled and exec_env == 'live' else '' }} {{ 'disabled' if exec_env != 'live' else '' }}>
+            <label class="form-check-label" for="field-live_enabled">实盘下单授权（允许该策略在实盘环境提交订单）</label>
+          </div>
+          <div id="liveAuthHint" class="form-text">{{ '模拟盘策略无需实盘授权。' if exec_env != 'live' else '仅在勾选此授权并已配置实盘凭据后，实盘策略才允许启用运行。' }}</div>
+          <p id="liveEnvWarning" class="jx-alert mt-2 mb-0" role="alert" style="{{ '' if exec_env == 'live' else 'display:none' }}">高风险提示：当前策略已绑定实盘环境（涉及真实资金）。后端要求同时开启「实盘下单授权」并完成对应交易所实盘凭据配置后，才允许启用执行。</p>
         </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-timeframe">K 线周期</label>
-          {% set tf = (strategy.timeframe if not is_new and strategy.timeframe else '15m') %}
-          <select id="field-timeframe" name="timeframe" class="form-select">
-            {% for opt in ['1m','3m','5m','15m','30m','1h','2h','4h','1d'] %}
-            <option value="{{ opt }}" {{ 'selected' if tf == opt else '' }}>{{ opt }}</option>
-            {% endfor %}
-          </select>
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-min_confidence">最低置信度 (0=关闭)</label>
-          <input id="field-min_confidence" name="min_confidence" type="number" class="form-control" min="0" max="100"
-                 value="{{ strategy.min_confidence if not is_new and strategy.min_confidence is not none else 0 }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-cooldown_minutes">冷却时间 (分钟，0=关闭)</label>
-          <input id="field-cooldown_minutes" name="cooldown_minutes" type="number" class="form-control" min="0" max="10080"
-                 value="{{ strategy.cooldown_minutes if not is_new and strategy.cooldown_minutes is not none else 0 }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-max_open_positions">最大同时持仓数 (0=不限)</label>
-          <input id="field-max_open_positions" name="max_open_positions" type="number" class="form-control" min="0" max="50"
-                 value="{{ strategy.max_open_positions if not is_new and strategy.max_open_positions is not none else 0 }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-max_daily_loss_pct">日亏损熔断 % (0=关闭)</label>
-          <input id="field-max_daily_loss_pct" name="max_daily_loss_pct" type="number" class="form-control" min="0" max="100" step="0.5"
-                 value="{{ strategy.max_daily_loss_pct if not is_new and strategy.max_daily_loss_pct is not none else 0 }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-min_rr_ratio">最低盈亏比 (0=关闭)</label>
-          <input id="field-min_rr_ratio" name="min_rr_ratio" type="number" class="form-control" min="0" max="20" step="0.1"
-                 value="{{ strategy.min_rr_ratio if not is_new and strategy.min_rr_ratio is not none else 0 }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-max_consecutive_errors">连续异常熔断次数</label>
-          <input id="field-max_consecutive_errors" name="max_consecutive_errors" type="number" class="form-control" min="1" max="50"
-                 value="{{ strategy.max_consecutive_errors if not is_new and strategy.max_consecutive_errors else 5 }}">
-        </div>
-        </div>      <details id="aiConfigSection" class="strategy-details" {{ 'open' if not is_new and (strategy.ai_provider or strategy.ai_model or strategy.ai_base_url or strategy.has_api_key) else '' }}><summary>独立 AI 配置 <span>留空字段使用全局配置；已保存的独立密钥留空保留</span></summary>
 
-      <div class="row g-3 mb-3">
-        <div class="col-md-3">
-          <label class="form-label" for="aiProvider">AI 提供商</label>
-          <select name="ai_provider" class="form-select" id="aiProvider">
-            <option value="">使用全局默认</option>
-            <option value="deepseek" {{ 'selected' if not is_new and strategy.ai_provider == 'deepseek' else '' }}>DeepSeek</option>
-            <option value="qwen" {{ 'selected' if not is_new and strategy.ai_provider == 'qwen' else '' }}>Qwen (通义千问)</option>
-            <option value="local" {{ 'selected' if not is_new and strategy.ai_provider == 'local' else '' }}>本地模型 (Ollama/vLLM/LocalAI)</option>
-            <option value="other" {{ 'selected' if not is_new and strategy.ai_provider == 'other' else '' }}>其他</option>
-          </select>
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-ai_model">模型名称</label>
-          <input id="field-ai_model" name="ai_model" class="form-control" placeholder="如 deepseek-chat"
-                 value="{{ strategy.ai_model if not is_new else '' }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-ai_base_url">API Base URL</label>
-          <input id="field-ai_base_url" name="ai_base_url" class="form-control" placeholder="如 https://api.deepseek.com/v1"
-                 value="{{ strategy.ai_base_url if not is_new else '' }}">
-        </div>
-        <div class="col-md-3">
-          <label class="form-label" for="field-ai_api_key">API Key</label>
-          <input id="field-ai_api_key" name="ai_api_key" type="password" class="form-control"
-                 placeholder="{{ '••••(已设置，留空不变)' if not is_new and strategy.has_api_key else '留空使用全局Key' }}">
-        </div>
-      </div>      </details><!-- /aiConfigSection -->
-<details class="strategy-details" {{ 'open' if not is_new and strategy.scan_enabled else '' }}><summary>涨幅榜自动扫描 <span>可选 · 扩展交易对来源</span></summary>      <!-- 涨幅榜自动扫描 -->
-      <h6 class="border-bottom pb-2 mb-3"><i class="bi bi-graph-up-arrow"></i> 涨幅榜自动扫描</h6>
-      <div class="mb-3">
-        <div class="form-check form-switch mb-2">
-          <input type="checkbox" class="form-check-input" id="scanEnabled" name="scan_enabled"
-                 {{ 'checked' if not is_new and strategy.scan_enabled else '' }}
-                 onchange="toggleScanConfig()">
-          <label class="form-check-label" for="scanEnabled">
-            启用涨幅榜扫描
-          </label>
-        </div>
-        <div id="scanConfigPanel" style="{{ '' if not is_new and strategy.scan_enabled else 'display:none' }}">
-          <div class="alert alert-info py-2 mb-2">
-            <i class="bi bi-info-circle"></i> 开启后，每次运行策略时会自动扫描 USDT 永续合约涨幅榜，选取涨幅最大的币种进行分析。
-            上方手动添加的交易对仍然会被包含。BTC/ETH 默认排除。
+        <div class="row g-3 mb-3">
+          <div class="col-md-6">
+            <label class="form-label" for="field-interval_minutes">运行周期 (分钟)</label>
+            <input id="field-interval_minutes" name="interval_minutes" type="number" class="form-control" min="1" max="1440"
+                   value="{{ strategy.interval_minutes if not is_new else 15 }}">
           </div>
-          <div class="row">
-            <div class="col-md-3 mb-2">
-              <label class="form-label" for="field-scan_top_n">扫描前 N 个币</label>
-              <input id="field-scan_top_n" name="scan_top_n" type="number" class="form-control" min="1" max="50"
-                     value="{{ strategy.scan_top_n if not is_new and strategy.scan_top_n else 5 }}">
-            </div>
-            <div class="col-md-3 mb-2">
-              <label class="form-label" for="field-scan_min_change_pct">最低涨幅 (%)</label>
-              <input id="field-scan_min_change_pct" name="scan_min_change_pct" type="number" step="0.5" class="form-control" min="0.5" max="100"
-                     value="{{ strategy.scan_min_change_pct if not is_new and strategy.scan_min_change_pct else 3.0 }}">
-            </div>
-            <div class="col-md-3 mb-2">
-              <label class="form-label" for="field-scan_min_volume_usdt">最低24h成交额(USDT)</label>
-              <input id="field-scan_min_volume_usdt" name="scan_min_volume_usdt" type="number" step="10000" class="form-control" min="0"
-                     value="{{ strategy.scan_min_volume_usdt if not is_new and strategy.scan_min_volume_usdt else 500000 }}">
-            </div>
-            <div class="col-md-3 mb-2">
-              <label class="form-label">额外排除币种</label>
-              <input id="scanExcludeInput" class="form-control" placeholder="如 DOGE-USDT-SWAP"
-                     onkeydown="if(event.key==='Enter'){event.preventDefault();addExclude()}">
-            </div>
+          <div class="col-md-6">
+            <label class="form-label" for="field-timeframe">K 线周期</label>
+            <select id="field-timeframe" name="timeframe" class="form-select">
+              {% for opt in ['1m','3m','5m','15m','30m','1h','2h','4h','1d'] %}
+              <option value="{{ opt }}" {{ 'selected' if tf == opt else '' }}>{{ opt }}</option>
+              {% endfor %}
+            </select>
           </div>
-          <div id="excludeTags" class="mb-2">
-            {% if not is_new and strategy.scan_exclude_symbols %}
-              {% for sym in strategy.scan_exclude_symbols %}
-              <span class="badge bg-warning text-dark me-1 mb-1">
+        </div>
+
+        <!-- 交易对 -->
+        <div class="mb-2">
+          <label class="form-label" for="newSymbol"><i class="bi bi-currency-exchange"></i> 交易对</label>
+          <div class="d-flex gap-2 mb-2">
+            <input id="newSymbol" class="form-control" placeholder="输入交易对，如 BTC-USDT-SWAP" onkeydown="if(event.key==='Enter'){event.preventDefault();addSymbol()}">
+            <button type="button" class="btn btn-outline-primary" onclick="addSymbol()">添加</button>
+          </div>
+          <div id="symbolTags">
+            {% if not is_new %}
+              {% for sym in strategy.symbols %}
+              <span class="badge bg-info me-1 mb-1">
                 {{ sym }}
-                <button type="button" class="btn-close ms-1" style="font-size:0.55rem" onclick="removeExclude(this)"></button>
+                <button type="button" class="btn-close btn-close-white ms-1" style="font-size:0.6rem" onclick="removeSymbol(this)"></button>
               </span>
               {% endfor %}
             {% endif %}
           </div>
-          <button type="button" class="btn btn-outline-warning btn-sm" onclick="testScan(this)">
-            <i class="bi bi-search"></i> 测试扫描涨幅榜
-          </button>
-          <div id="scanResult" class="mt-2" style="display:none"></div>
+          <div id="symbolEmpty" class="text-muted" {% if not is_new and strategy.symbols %}style="display:none"{% endif %}>
+            请添加至少一个交易对
+          </div>
+        </div>
+        <p class="form-text mb-0">创建后默认暂停，请到策略列表单独启用。编辑已有策略不会改变启停状态。</p>
+      </section>
+    </div>
+
+    <!-- 块 2：仓位模式与风控护栏 -->
+    <div class="jx-studio-card">
+      <section class="strategy-section">
+        <div class="jx-studio-card-head">
+          <h2>交易设置</h2>
+          <span class="jx-studio-step-badge">② 仓位模式与风控护栏</span>
+        </div>
+
+        <!-- 仓位定仓模式切换 -->
+        <div class="jx-sizing-mode-bar">
+          <div>
+            <label class="form-label mb-0">仓位计算模式</label>
+            <div class="form-text mt-0">固定金额按名义 USDT 开仓；风险比例按账户实时权益与止损距离动态定仓。</div>
+          </div>
+          <input type="hidden" id="field-sizing_mode" value="{{ sizing_mode }}">
+          <div class="jx-segmented" id="sizingModeSegmented" role="radiogroup" aria-label="仓位计算模式" data-target="field-sizing_mode">
+            <div class="jx-segmented-thumb" aria-hidden="true"></div>
+            <button type="button" class="jx-segmented-opt {{ 'is-active' if sizing_mode == 'fixed' else '' }}" role="radio" aria-checked="{{ 'true' if sizing_mode == 'fixed' else 'false' }}" data-value="fixed">固定名义金额 (USDT)</button>
+            <button type="button" class="jx-segmented-opt {{ 'is-active' if sizing_mode == 'risk' else '' }}" role="radio" aria-checked="{{ 'true' if sizing_mode == 'risk' else 'false' }}" data-value="risk">按单笔风险比例 (%)</button>
+          </div>
+        </div>
+
+        <!-- 模式 A：固定名义金额 -->
+        <div id="sizingModeFixedPanel" class="row g-3 mb-3" style="{{ '' if sizing_mode == 'fixed' else 'display:none' }}">
+          <div class="col-md-6">
+            <label class="form-label" for="field-position_usdt">开仓名义金额 (USDT)</label>
+            <input id="field-position_usdt" name="position_usdt" type="number" step="1" class="form-control" min="1"
+                   value="{{ strategy.position_usdt if not is_new else 100 }}">
+            <div class="form-text">订单价值，不等于实际占用保证金。预估保证金 = 名义金额 ÷ 杠杆；实际以交易所为准。</div>
+          </div>
+        </div>
+
+        <!-- 模式 B：按单笔风险比例 -->
+        <div id="sizingModeRiskPanel" class="row g-3 mb-3" style="{{ '' if sizing_mode == 'risk' else 'display:none' }}">
+          <div class="col-md-6">
+            <label class="form-label" for="field-risk_per_trade_pct">单笔风险比例 (0.1–5%)</label>
+            <input id="field-risk_per_trade_pct" name="risk_per_trade_pct" type="number" step="0.1" class="form-control" min="0.1" max="5"
+                   value="{{ risk_pct_val if risk_pct_val > 0 else 1.0 }}" {{ 'disabled' if sizing_mode != 'risk' else '' }}>
+            <div class="form-text">每笔交易允许的最大止损权益占比（后端 Schema 上限 5%）。</div>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label" for="field-max_position_pct">单仓名义上限 (占权益×杠杆 %)</label>
+            <input id="field-max_position_pct" name="max_position_pct" type="number" step="0.1" class="form-control" min="0.1" max="100"
+                   value="{{ max_pos_pct_val }}" {{ 'disabled' if sizing_mode != 'risk' else '' }}>
+            <div class="form-text">封顶公式：权益 × 杠杆 × 上限%（默认 10%，范围 0.1–100%）。</div>
+          </div>
+        </div>
+
+        <!-- 杠杆与参考止盈止损 -->
+        <div class="row g-3 mb-3">
+          <div class="col-md-3">
+            <label class="form-label" for="field-leverage">杠杆倍数 (1–20x)</label>
+            <input id="field-leverage" name="leverage" type="number" class="form-control" min="1" max="20"
+                   value="{{ strategy.leverage if not is_new else 3 }}">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label" for="field-stop_loss_pct">参考止损 (%)</label>
+            <input id="field-stop_loss_pct" name="stop_loss_pct" type="number" step="0.1" class="form-control" min="0.1" max="100"
+                   value="{{ sl_pct_val }}">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label" for="field-take_profit_pct">参考止盈 (%)</label>
+            <input id="field-take_profit_pct" name="take_profit_pct" type="number" step="0.1" class="form-control" min="0.1" max="100"
+                   value="{{ tp_pct_val }}">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">止盈 / 止损</label>
+            <div class="form-control d-flex align-items-center gap-2" style="background:transparent;cursor:default">
+              <i class="bi bi-robot text-info"></i>
+              <span class="text-info fw-semibold" id="tpslModeLabel">{{ 'AI 动态决策' if is_new or strategy.use_ai else '规则计算' }}</span>
+            </div>
+            <div class="form-text" id="tpslModeHint">止盈止损由当前决策模式计算，参考百分比用于试算与兜底。</div>
+          </div>
+        </div>
+
+        <!-- 风控护栏 -->
+        <h6 class="border-bottom pb-2 mb-3"><i class="bi bi-shield-check"></i> 风控护栏</h6>
+        <div class="row g-3">
+          <div class="col-md-4">
+            <label class="form-label" for="field-min_confidence">最低置信度 (0=关闭)</label>
+            <input id="field-min_confidence" name="min_confidence" type="number" class="form-control" min="0" max="100"
+                   value="{{ strategy.min_confidence if not is_new and strategy.min_confidence is not none else 0 }}">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label" for="field-cooldown_minutes">冷却时间 (分钟，0=关闭)</label>
+            <input id="field-cooldown_minutes" name="cooldown_minutes" type="number" class="form-control" min="0" max="10080"
+                   value="{{ strategy.cooldown_minutes if not is_new and strategy.cooldown_minutes is not none else 0 }}">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label" for="field-max_open_positions">最大同时持仓数 (0=不限)</label>
+            <input id="field-max_open_positions" name="max_open_positions" type="number" class="form-control" min="0" max="50"
+                   value="{{ strategy.max_open_positions if not is_new and strategy.max_open_positions is not none else 0 }}">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label" for="field-max_daily_loss_pct">日亏损熔断 % (0=关闭)</label>
+            <input id="field-max_daily_loss_pct" name="max_daily_loss_pct" type="number" class="form-control" min="0" max="100" step="0.5"
+                   value="{{ strategy.max_daily_loss_pct if not is_new and strategy.max_daily_loss_pct is not none else 0 }}">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label" for="field-min_rr_ratio">最低盈亏比 (0=关闭)</label>
+            <input id="field-min_rr_ratio" name="min_rr_ratio" type="number" class="form-control" min="0" max="20" step="0.1"
+                   value="{{ strategy.min_rr_ratio if not is_new and strategy.min_rr_ratio is not none else 0 }}">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label" for="field-max_consecutive_errors">连续异常熔断次数</label>
+            <input id="field-max_consecutive_errors" name="max_consecutive_errors" type="number" class="form-control" min="1" max="50"
+                   value="{{ strategy.max_consecutive_errors if not is_new and strategy.max_consecutive_errors else 5 }}">
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 块 3：信号引擎、提示词与高级设置 -->
+    <div class="jx-studio-card">
+      <section class="strategy-section">
+        <div class="jx-studio-card-head">
+          <h2>决策设置</h2>
+          <span class="jx-studio-step-badge">③ 信号引擎与提示词</span>
+        </div>
+
+        <!-- 决策模式 -->
+        <div class="strategy-mode mb-3" id="modeAlert">
+          <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
+            <div>
+              <span id="modeLabelText">
+                {% if not is_new and not strategy.use_ai %}
+                <i class="bi bi-lightning-fill text-info"></i>
+                <strong class="text-info">纯规则模式</strong>
+                <span class="text-muted ms-2">— 不调用 AI，使用现有布林带与 RSI 规则</span>
+                {% else %}
+                <i class="bi bi-robot text-success"></i>
+                <strong class="text-success">AI 智能模式</strong>
+                <span class="text-muted ms-2">— 每轮调用 AI 进行交易决策</span>
+                {% endif %}
+              </span>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input type="checkbox" class="form-check-input" id="useAiSwitch"
+                     {{ 'checked' if is_new or strategy.use_ai else '' }}
+                     onchange="toggleAiMode()">
+              <label class="form-check-label" for="useAiSwitch">AI 模式</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- 提示词 -->
+        <div id="promptSection">
+          <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 border-bottom pb-2 mb-3">
+            <h6 class="mb-0"><i class="bi bi-chat-text"></i> 提示词模板</h6>
+            <div class="d-flex align-items-center flex-wrap gap-1">
+              <button type="button" class="btn btn-outline-info btn-sm" onclick="loadDefaultPrompt()">加载默认模板</button>
+              <button type="button" class="btn btn-outline-success btn-sm" onclick="showTemplateSelector()">从模板库选择</button>
+              <a href="/prompt-templates" target="_blank" class="btn btn-outline-secondary btn-sm"><i class="bi bi-box-arrow-up-right"></i> 管理模板</a>
+            </div>
+          </div>
+          {{ prompt_variables('promptTemplate') }}
+          <div class="mb-3">
+            <textarea name="prompt_template" id="promptTemplate" class="form-control" rows="12"
+                      aria-label="策略提示词内容" style="font-family:monospace;font-size:var(--fs-control)" required>{{ strategy.prompt_template if not is_new else default_prompt }}</textarea>
+          </div>
+        </div><!-- /promptSection -->
+
+        <!-- 高级设置 -->
+        <h6 class="border-bottom pb-2 mt-4 mb-3"><i class="bi bi-sliders"></i> 高级设置</h6>
+        <details id="aiConfigSection" class="strategy-details" {{ 'open' if not is_new and (strategy.ai_provider or strategy.ai_model or strategy.ai_base_url or strategy.has_api_key) else '' }}>
+          <summary>独立 AI 配置 <span>留空字段使用全局配置；已保存的独立密钥留空保留</span></summary>
+          <div class="row g-3 mb-3">
+            <div class="col-md-6">
+              <label class="form-label" for="aiProvider">AI 提供商</label>
+              <select name="ai_provider" class="form-select" id="aiProvider">
+                <option value="">使用全局默认</option>
+                <option value="deepseek" {{ 'selected' if not is_new and strategy.ai_provider == 'deepseek' else '' }}>DeepSeek</option>
+                <option value="qwen" {{ 'selected' if not is_new and strategy.ai_provider == 'qwen' else '' }}>Qwen (通义千问)</option>
+                <option value="local" {{ 'selected' if not is_new and strategy.ai_provider == 'local' else '' }}>本地模型 (Ollama/vLLM/LocalAI)</option>
+                <option value="other" {{ 'selected' if not is_new and strategy.ai_provider == 'other' else '' }}>其他</option>
+              </select>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label" for="field-ai_model">模型名称</label>
+              <input id="field-ai_model" name="ai_model" class="form-control" placeholder="如 deepseek-chat"
+                     value="{{ strategy.ai_model if not is_new else '' }}">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label" for="field-ai_base_url">API Base URL</label>
+              <input id="field-ai_base_url" name="ai_base_url" class="form-control" placeholder="如 https://api.deepseek.com/v1"
+                     value="{{ strategy.ai_base_url if not is_new else '' }}">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label" for="field-ai_api_key">API Key</label>
+              <input id="field-ai_api_key" name="ai_api_key" type="password" class="form-control"
+                     placeholder="{{ '••••(已设置，留空不变)' if not is_new and strategy.has_api_key else '留空使用全局Key' }}">
+            </div>
+          </div>
+        </details><!-- /aiConfigSection -->
+
+        <details class="strategy-details" {{ 'open' if not is_new and strategy.scan_enabled else '' }}>
+          <summary>涨幅榜自动扫描 <span>可选 · 扩展交易对来源</span></summary>
+          <div class="mb-2">
+            <div class="form-check form-switch mb-2">
+              <input type="checkbox" class="form-check-input" id="scanEnabled" name="scan_enabled"
+                     {{ 'checked' if not is_new and strategy.scan_enabled else '' }}
+                     onchange="toggleScanConfig()">
+              <label class="form-check-label" for="scanEnabled">启用涨幅榜扫描</label>
+            </div>
+            <div id="scanConfigPanel" style="{{ '' if not is_new and strategy.scan_enabled else 'display:none' }}">
+              <div class="alert alert-info py-2 mb-2">
+                <i class="bi bi-info-circle"></i> 开启后，每次运行策略时会自动扫描 USDT 永续合约涨幅榜，选取涨幅最大的币种进行分析。上方手动添加的交易对仍然会被包含。BTC/ETH 默认排除。
+              </div>
+              <div class="row">
+                <div class="col-md-6 mb-2">
+                  <label class="form-label" for="field-scan_top_n">扫描前 N 个币</label>
+                  <input id="field-scan_top_n" name="scan_top_n" type="number" class="form-control" min="1" max="50"
+                         value="{{ strategy.scan_top_n if not is_new and strategy.scan_top_n else 5 }}">
+                </div>
+                <div class="col-md-6 mb-2">
+                  <label class="form-label" for="field-scan_min_change_pct">最低涨幅 (%)</label>
+                  <input id="field-scan_min_change_pct" name="scan_min_change_pct" type="number" step="0.5" class="form-control" min="0.5" max="100"
+                         value="{{ strategy.scan_min_change_pct if not is_new and strategy.scan_min_change_pct else 3.0 }}">
+                </div>
+                <div class="col-md-6 mb-2">
+                  <label class="form-label" for="field-scan_min_volume_usdt">最低24h成交额(USDT)</label>
+                  <input id="field-scan_min_volume_usdt" name="scan_min_volume_usdt" type="number" step="10000" class="form-control" min="0"
+                         value="{{ strategy.scan_min_volume_usdt if not is_new and strategy.scan_min_volume_usdt else 500000 }}">
+                </div>
+                <div class="col-md-6 mb-2">
+                  <label class="form-label" for="scanExcludeInput">额外排除币种</label>
+                  <input id="scanExcludeInput" class="form-control" placeholder="如 DOGE-USDT-SWAP"
+                         onkeydown="if(event.key==='Enter'){event.preventDefault();addExclude()}">
+                </div>
+              </div>
+              <div id="excludeTags" class="mb-2">
+                {% if not is_new and strategy.scan_exclude_symbols %}
+                  {% for sym in strategy.scan_exclude_symbols %}
+                  <span class="badge bg-warning text-dark me-1 mb-1">
+                    {{ sym }}
+                    <button type="button" class="btn-close ms-1" style="font-size:0.55rem" onclick="removeExclude(this)"></button>
+                  </span>
+                  {% endfor %}
+                {% endif %}
+              </div>
+              <button type="button" class="btn btn-outline-warning btn-sm" onclick="testScan(this)">
+                <i class="bi bi-search"></i> 测试扫描涨幅榜
+              </button>
+              <div id="scanResult" class="mt-2" style="display:none"></div>
+            </div>
+          </div>
+        </details>
+      </section>
+    </div>
+  </div><!-- /.jx-studio-main -->
+
+  <!-- 右栏常驻实时副驾台 -->
+  <aside class="jx-studio-aside" aria-label="实时风险试算与副驾台">
+    <!-- 上卡：Apple Wallet 资金与风险实时试算卡 -->
+    <section id="walletPreviewCard" class="jx-wallet-card {{ 'is-live' if exec_env == 'live' else '' }}" aria-live="polite">
+      <div class="jx-wallet-head">
+        <h3 class="jx-wallet-title">资金与风险实时试算</h3>
+        <div class="jx-wallet-badges">
+          <span id="walletModeBadge" class="jx-status neutral">{{ '按单笔风险定仓' if sizing_mode == 'risk' else '固定名义金额' }}</span>
+          <span id="walletLiveBadge" class="jx-status negative" style="{{ '' if exec_env == 'live' else 'display:none' }}">实盘资金作用域</span>
         </div>
       </div>
 
-</details></section><div id="strategySaveError" class="text-danger mb-3" role="alert"></div>      <div class="d-flex gap-2">
+      <!-- 固定金额模式指标 -->
+      <div id="walletFixedMetrics" class="jx-wallet-grid" style="{{ '' if sizing_mode == 'fixed' else 'display:none' }}">
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">名义仓位</span>
+          <strong class="jx-wallet-metric-val" id="walletFixedNotional">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">预估占用保证金</span>
+          <strong class="jx-wallet-metric-val" id="walletFixedMargin">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">单笔预估最大亏损</span>
+          <strong class="jx-wallet-metric-val is-danger" id="walletFixedMaxLoss">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">参考盈亏比</span>
+          <strong class="jx-wallet-metric-val" id="walletFixedRr">—</strong>
+        </div>
+      </div>
+
+      <!-- 单笔风险比例模式指标 -->
+      <div id="walletRiskMetrics" class="jx-wallet-grid" style="{{ '' if sizing_mode == 'risk' else 'display:none' }}">
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">单笔风险预算</span>
+          <strong class="jx-wallet-metric-val is-danger" id="walletRiskPct">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">单仓名义上限</span>
+          <strong class="jx-wallet-metric-val" id="walletRiskCapPct">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">10,000 U 最大风险额</span>
+          <strong class="jx-wallet-metric-val is-danger" id="walletRiskBudget">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">10,000 U 最大名义仓位</span>
+          <strong class="jx-wallet-metric-val" id="walletRiskNotional">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">预估占用保证金</span>
+          <strong class="jx-wallet-metric-val" id="walletRiskMargin">—</strong>
+        </div>
+        <div class="jx-wallet-metric">
+          <span class="jx-wallet-metric-label">参考盈亏比</span>
+          <strong class="jx-wallet-metric-val" id="walletRiskRr">—</strong>
+        </div>
+      </div>
+
+      <p id="walletFormulaHint" class="jx-wallet-formula">保证金 = 名义金额 ÷ 杠杆 · 预估单笔最大亏损 = 名义金额 × 止损%</p>
+      <p class="jx-wallet-disclaimer">前端公式实时试算，实际下单仓位以后端风控与账户实时权益为准。</p>
+    </section>
+
+    <!-- 下卡 A：纯规则引擎触发条件摘要卡 -->
+    <section id="copilotRulesCard" class="jx-copilot-card" style="{{ '' if not is_new and not strategy.use_ai else 'display:none' }}">
+      <div class="d-flex align-items-center justify-content-between gap-2">
+        <h3>纯规则引擎触发条件摘要</h3>
+        <span class="jx-status neutral" id="copilotRulesTimeframe">{{ tf }}</span>
+      </div>
+      <ul class="jx-copilot-list">
+        <li><strong>开多条件</strong>：布林带位置 <code>bb_position ≤ 20</code> 且 <code>RSI(14) ≤ 35</code>（超卖区间）。</li>
+        <li><strong>开空条件</strong>：布林带位置 <code>bb_position ≥ 80</code> 且 <code>RSI(14) ≥ 65</code>（超买区间）。</li>
+        <li><strong>平仓优先</strong>：持多时 <code>bb_position ≥ 60</code> 触发平多；持空时 <code>bb_position ≤ 40</code> 触发平空，不受入场过滤阻塞。</li>
+        <li><strong>止盈止损</strong>：止盈锚定布林中轨 <code>bb_middle</code>，止损设在对应外轨延伸 <code>0.3 × 带宽</code>（若关联策略文档则采用文档自定义阈值与趋势过滤）。</li>
+      </ul>
+    </section>
+
+    <!-- 下卡 B：AI 模式副驾概览 -->
+    <section id="copilotAiCard" class="jx-copilot-card" style="{{ 'display:none' if not is_new and not strategy.use_ai else '' }}">
+      <div class="d-flex align-items-center justify-content-between gap-2">
+        <h3>AI 决策引擎概览</h3>
+        <span class="jx-status positive">AI 驱动</span>
+      </div>
+      <div class="jx-copilot-kv">
+        <span>模型配置</span>
+        <strong id="copilotAiModelLabel">全局默认 · 默认模型</strong>
+      </div>
+      <div class="jx-copilot-kv">
+        <span>提示词长度</span>
+        <strong id="copilotPromptChars">—</strong>
+      </div>
+      <p class="jx-wallet-formula mb-0">点击左侧变量胶囊即可在光标位置插入实时行情与账户占位符，提交时后端自动注入真实 K 线与指标。</p>
+    </section>
+
+    <!-- 快捷闭环动作卡 -->
+    <section class="jx-studio-actions-card">
+      <div id="strategySaveError" class="text-danger" role="alert"></div>
+      <div class="jx-studio-actions-row">
         <button type="submit" class="btn btn-primary" id="saveBtn" data-jx-shortcut-title="保存策略 ({shortcut})" data-jx-shortcut-key="S">
           {{ '创建策略' if is_new else '保存修改' }} <kbd class="jx-kbd jx-kbd-on-primary ms-1" data-jx-shortcut="S">⌘S</kbd>
         </button>
         <a href="/strategies" class="btn btn-outline-secondary">取消</a>
       </div>
-    <span id="strategyDirtyHint" class="form-text ms-2" role="status"></span>
-    </form>
-  </div>
+      <span id="strategyDirtyHint" class="form-text" role="status"></span>
+      <a id="goBacktestLink" href="/backtest?symbol={{ (strategy.symbols[0] if not is_new and strategy.symbols else 'BTC-USDT-SWAP')|urlencode }}&timeframe={{ tf|urlencode }}&exchange={{ ex|urlencode }}" class="jx-studio-backtest-link">
+        <i class="bi bi-graph-up" aria-hidden="true"></i>
+        <span>带当前标的去回测 →</span>
+      </a>
+    </section>
+  </aside>
+</form>
 </div>
 {% endblock %}
 
@@ -293,6 +483,7 @@
     </div>
   </div>
 </div>
+<script src="/static/strategy-studio.js?v=20261230-5"></script>
 <script>
 const isNew = {{ 'true' if is_new else 'false' }};
 const strategyId = {{ strategy.id if not is_new else 'null' }};
@@ -315,12 +506,14 @@ function addSymbol() {
   document.getElementById('symbolEmpty').style.display = 'none';
   input.value = '';
   updateStrategyDirty();
+  if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
 }
 
 function removeSymbol(btn) {
   btn.parentElement.remove();
   if (getSymbols().length === 0) document.getElementById('symbolEmpty').style.display = '';
   updateStrategyDirty();
+  if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
 }
 
 // ─── 涨幅榜扫描配置 ───
@@ -346,6 +539,7 @@ function syncExecutionEnvUI() {
     if (hintEl) hintEl.textContent = '仅在勾选此授权并已配置实盘凭据后，实盘策略才允许启用运行。';
     if (warnEl) warnEl.style.display = '';
   }
+  if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
 }
 
 // ─── 初始化策略编辑页 UI（幂等，兼容首次加载与顶栏软刷新） ───
@@ -357,12 +551,21 @@ function initStrategyEditorUI() {
   if (!form) return;
   syncExecutionEnvUI();
   toggleAiMode();
+  if (typeof window.initSegmentedControls === 'function') {
+    window.initSegmentedControls(form);
+  }
+  if (typeof window.jxUpdateStrategyStudio === 'function') {
+    window.jxUpdateStrategyStudio();
+  }
   if (_symbolObserver) { _symbolObserver.disconnect(); _symbolObserver = null; }
   if (_excludeObserver) { _excludeObserver.disconnect(); _excludeObserver = null; }
   const symbolTagsEl = document.getElementById('symbolTags');
   const excludeTagsEl = document.getElementById('excludeTags');
   if (symbolTagsEl) {
-    _symbolObserver = new MutationObserver(updateStrategyDirty);
+    _symbolObserver = new MutationObserver(() => {
+      updateStrategyDirty();
+      if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
+    });
     _symbolObserver.observe(symbolTagsEl, { childList: true });
   }
   if (excludeTagsEl) {
@@ -437,6 +640,7 @@ async function loadDefaultPrompt() {
     const data = await api('GET', '/strategies/default-prompt');
     document.getElementById('promptTemplate').value = data.prompt_template;
     updateStrategyDirty();
+    if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
   } catch (e) { showToast('加载失败', 'error'); }
 }
 
@@ -445,7 +649,6 @@ function toggleAiMode() {
   document.getElementById('tpslModeLabel').textContent = isAi ? 'AI 动态决策' : '规则计算';
   const aiSection = document.getElementById('aiConfigSection');
   const promptSection = document.getElementById('promptSection');
-  const modeAlert = document.getElementById('modeAlert');
   const modeLabelText = document.getElementById('modeLabelText');
   const promptTextarea = document.getElementById('promptTemplate');
 
@@ -453,15 +656,14 @@ function toggleAiMode() {
     aiSection.style.display = '';
     promptSection.style.display = '';
     promptTextarea.setAttribute('required', 'required');
-
     modeLabelText.innerHTML = '<i class="bi bi-robot text-success"></i> <strong class="text-success">AI 智能模式</strong><span class="text-muted ms-2">— 每轮调用 AI 进行交易决策</span>';
   } else {
     aiSection.style.display = 'none';
     promptSection.style.display = 'none';
     promptTextarea.removeAttribute('required');
-
     modeLabelText.innerHTML = '<i class="bi bi-lightning-fill text-info"></i> <strong class="text-info">纯规则模式</strong><span class="text-muted ms-2">— 不调用 AI，使用现有布林带与 RSI 规则</span>';
   }
+  if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
 }
 
 async function saveStrategy(e) {
@@ -472,6 +674,26 @@ async function saveStrategy(e) {
 
   const execEnv = (fd.get('execution_environment') || 'demo').toLowerCase();
   const liveEnabled = execEnv === 'live' && !!document.getElementById('field-live_enabled').checked;
+  const sizingModeEl = document.getElementById('field-sizing_mode');
+  const sizingMode = sizingModeEl && sizingModeEl.value === 'risk' ? 'risk' : 'fixed';
+  const riskInputEl = document.getElementById('field-risk_per_trade_pct');
+  const maxPctInputEl = document.getElementById('field-max_position_pct');
+  const sizingPayload = typeof window.jxSerializePositionSizing === 'function'
+    ? window.jxSerializePositionSizing(sizingMode, {
+        position_usdt: fd.get('position_usdt'),
+        risk_per_trade_pct: riskInputEl ? riskInputEl.value : 0,
+        max_position_pct: maxPctInputEl ? maxPctInputEl.value : 10,
+        take_profit_pct: fd.get('take_profit_pct'),
+        stop_loss_pct: fd.get('stop_loss_pct'),
+      })
+    : {
+        position_usdt: parseFloat(fd.get('position_usdt')) || 100,
+        risk_per_trade_pct: sizingMode === 'risk' ? (parseFloat(riskInputEl && riskInputEl.value) || 1.0) : 0,
+        max_position_pct: parseFloat(maxPctInputEl && maxPctInputEl.value) || 10.0,
+        take_profit_pct: parseFloat(fd.get('take_profit_pct')) || 3.0,
+        stop_loss_pct: parseFloat(fd.get('stop_loss_pct')) || 2.0,
+      };
+
   const payload = {
     name: fd.get('name'),
     enabled: !!fd.get('enabled'),
@@ -486,7 +708,11 @@ async function saveStrategy(e) {
     symbols: getSymbols(),
     interval_minutes: parseInt(fd.get('interval_minutes')) || 15,
     timeframe: fd.get('timeframe') || '15m',
-    position_usdt: parseFloat(fd.get('position_usdt')) || 100,
+    position_usdt: sizingPayload.position_usdt,
+    risk_per_trade_pct: sizingPayload.risk_per_trade_pct,
+    max_position_pct: sizingPayload.max_position_pct,
+    take_profit_pct: sizingPayload.take_profit_pct,
+    stop_loss_pct: sizingPayload.stop_loss_pct,
     leverage: parseInt(fd.get('leverage')) || 3,
     min_confidence: parseInt(fd.get('min_confidence')) || 0,
     cooldown_minutes: parseInt(fd.get('cooldown_minutes')) || 0,
@@ -575,6 +801,7 @@ async function applyTemplate(id) {
     const tpl = await api('GET', `/prompt-templates/${id}`);
     document.getElementById('promptTemplate').value = tpl.content;
     updateStrategyDirty();
+    if (typeof window.jxUpdateStrategyStudio === 'function') window.jxUpdateStrategyStudio();
     tplSelectModal.hide();
     showToast('已加载模板: ' + tpl.name);
   } catch (e) {
@@ -590,6 +817,11 @@ function strategyFingerprint() {
   const useAiEl = document.getElementById('useAiSwitch');
   const execEnvEl = document.getElementById('field-execution_environment');
   const liveChkEl = document.getElementById('field-live_enabled');
+  const sizingModeEl = document.getElementById('field-sizing_mode');
+  const riskPctEl = document.getElementById('field-risk_per_trade_pct');
+  const maxPosPctEl = document.getElementById('field-max_position_pct');
+  const tpPctEl = document.getElementById('field-take_profit_pct');
+  const slPctEl = document.getElementById('field-stop_loss_pct');
   return JSON.stringify({
     fields: Array.from(new FormData(form)),
     symbols: getSymbols(),
@@ -597,6 +829,11 @@ function strategyFingerprint() {
     useAi: !!(useAiEl && useAiEl.checked),
     executionEnvironment: execEnvEl ? execEnvEl.value : 'demo',
     liveEnabled: !!(liveChkEl && liveChkEl.checked),
+    sizingMode: sizingModeEl ? sizingModeEl.value : 'fixed',
+    riskPerTradePct: riskPctEl ? riskPctEl.value : '',
+    maxPositionPct: maxPosPctEl ? maxPosPctEl.value : '',
+    takeProfitPct: tpPctEl ? tpPctEl.value : '',
+    stopLossPct: slPctEl ? slPctEl.value : '',
   });
 }
 window.strategyFingerprint = strategyFingerprint;
@@ -613,6 +850,9 @@ document.addEventListener('input', function(e) {
   if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
 });
 document.addEventListener('change', function(e) {
+  if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
+});
+document.addEventListener('jx:segmented-change', function(e) {
   if (e.target && e.target.closest && e.target.closest('#strategyForm')) updateStrategyDirty();
 });
 window.addEventListener('beforeunload', event => {
