@@ -259,10 +259,16 @@
     }
   }
 
+  function _hasOtherOpenModal() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false;
+    return !!document.querySelector('dialog[open]:not(#jxCommandPalette), .modal.show');
+  }
+
   function openPalette() {
     const dialog = _getDialog();
     if (!dialog) return false;
     if (dialog.open) return true;
+    if (_hasOtherOpenModal()) return false;
     _previousFocus = typeof document !== 'undefined' ? document.activeElement : null;
     if (typeof window !== 'undefined' && typeof window.syncShortcutKeycaps === 'function') {
       window.syncShortcutKeycaps(dialog);
@@ -317,6 +323,10 @@
   function handleGlobalKeydown(e) {
     if (isPaletteShortcutEvent(e)) {
       if (typeof e.preventDefault === 'function') e.preventDefault();
+      const dialog = _getDialog();
+      if ((!dialog || !dialog.open) && _hasOtherOpenModal()) {
+        return true;
+      }
       togglePalette();
       return true;
     }

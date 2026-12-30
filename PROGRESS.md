@@ -198,4 +198,47 @@
 
 ## 下一步：第一批整批独立只读复审与提交 PR
 
-- 由独立只读复审会话基于 `origin/wip/apple-hig-batch1` 对 Step 1 + Step 2 整批改动执行代码审查与验收，确认无阻塞后提交 PR 合并。
+- 第一批 PR #17 已通过复审并合并至 `origin/main`（合并提交 `b2303238c9aa4f3269c275482b2e79c190380f4f`）。
+
+---
+
+# 任务 32：第二批 Apple HIG 升级 — Step 2A（模块 3 右侧 Inspector 详情抽屉 + 持仓分段筛选收口 + Low-1 弹窗叠开防呆）
+
+状态：Step 2A 已全部实现，通过全量 Python（421 项）/ Node（15 项）自动化测试、发布路径检查与隔离 `/tmp` Headless Chrome CDP 实测，已推送至 `origin/wip/apple-hig-batch2`，待下一会话接续 Step 2B。
+
+- 基线提交：`origin/main` @ `b230323`（PR #17 合并基线）。
+- 当前检查点分支：`wip/apple-hig-batch2`。
+- 范围红线：零后端交易/风控/下单/数据库改动，100% 保留既有单测断言与实盘安全护栏。
+
+## Step 2A 已完成内容
+
+1. **第一批复审 `Low-1` 弹窗叠开防呆收口**（`static/command-palette.js`）：
+   - 全局 `keydown` 与 `openPalette()` 增加活动模态框检查：当 `#jxCommandPalette` 未打开且页面存在 `dialog[open]:not(#jxCommandPalette), .modal.show`（如 `.pp-confirm[open]` 实盘高危确认框或 Bootstrap 编辑弹窗）时，按 `⌘K` / `Ctrl+K` 仅调用 `e.preventDefault()` 并直接返回，禁止在高危确认框之上叠开命令面板。
+2. **通用 macOS Inspector 右侧详情抽屉组件与轮询零冲突**（新增 `static/inspector.js`、`static/apple-studio.css`、`static/monitor.js`、`templates/base.html`）：
+   - 右侧固定滑出面板 `.jx-inspector`（桌面 `min(520px, 46vw)`，`<768px` 自适应 `100vw`），`translate3d(100%,0,0) -> translate3d(0,0,0)` `260ms cubic-bezier(0.32, 0.72, 0, 1)`，支持 `prefers-reduced-motion: reduce` 关闭位移动画；全部文字 `>= 13px` 且暗/亮对比度 `>= 4.5:1`。
+   - 双平台键盘流：打开期间 `ArrowUp` / `ArrowDown` 连续切换上一条/下一条并同步 `.is-selected`、`aria-selected` 与滚动定位（带输入框焦点、IME `isComposing || keyCode === 229` 及上层模态框防护）；`Escape` / 关闭钮 / 遮罩关闭并归还焦点。
+   - 轮询与软刷新防冲突：`static/monitor.js` `busy()` 补充 `.jx-inspector.is-open` 暂停自动轮询 DOM 替换，且轮询替换 `#monitorContent` 后自动调用 `initSegmentedControls()` 同步滑块；`inspector.js` 采用顶层事件委托并监听 `jx:content-refreshed` 干净重置抽屉，零游离 DOM 引用；全部动态文本严格通过 `textContent` 与 DOM 构造渲染，零 `innerHTML` XSS 风险。
+3. **`/logs` 升级为主从紧凑列表 + 右侧三段式 Inspector 抽屉**（`templates/logs.html`、`static/workspace.css`）：
+   - 消除行内 `<details>` 展开导致 `+287px` 列表跳动，主列表保持恒高紧凑单行，点击行（或回车/空格）滑出右侧抽屉（列表行高变化 `0px`），结构化数据存放于 `<template class="jx-inspector-source">` 兼顾零渲染开销与既有 SSR 单测兼容。
+   - 抽屉三段式呈现：① 执行概览与处置指引（`PROTECTION_FAILED` / `UNKNOWN` 展示醒目高危处置卡及 `/positions`、`/risk` 直达入口）；② AI 推理、发送提示词与原始响应（带一键复制与反馈）；③ 市场快照 `market_snapshot` 缩进 JSON 展示（空值友好提示 `该记录无市场快照`）。
+4. **`/positions` 升级：页内弹簧分段筛选 + TP/SL 直出 + 正常流 Grid 收口 + 持仓详情抽屉**（`templates/positions.html`、`static/workspace.css`、`static/apple-studio.css`）：
+   - 工具条左侧接入 `.jx-segmented` 弹簧分段筛选控件（交易所 `全部 / OKX / Binance / Bybit`；环境 `全部 / 模拟盘 / 实盘`）复用后端 `?exchange=&environment=` 参数；右侧保留「同步持仓」与「风控控制 →」（`/risk`）。
+   - 保护单状态列直出 `已记 TP/SL` / `仅记止盈` / `仅记止损` / `未记 TP/SL`（保留「本地价格记录，待核实交易所挂单」说明，不宣称「已保护」）。
+   - 移除 `.jx-position-record { margin-right: 110px }` + `.jx-close-position { position: absolute }` 脆弱拼装，改为正常流 6 列 Grid；点击行主体滑出持仓详情抽屉，行内与抽屉内「平仓」按钮 100% 沿用既有 `closePos(...)` 安全流程、`LEGACY` 禁用与外置 `#positionActionResult`。
+   - 静态缓存版本号同步更新至 `?v=20261230-4`（保持 `monitor.js?v=20261230-1` 兼容既有单测断言）。
+5. **新增前端回归单测**（`tests/apple-hig-batch2-step2a.test.cjs`）：覆盖 `Low-1` 弹窗防叠开、`Inspector` 开关/键盘切换/焦点归还/IME 与输入框防护/零 XSS/软刷新重置，以及 `monitor.js` 抽屉打开时暂停轮询。
+
+## Step 2A 验证结果（2026-12-30）
+
+- **Python 全量单测**（隔离临时 `.env` 与 `trading.db`，含 `test_ui_typography.py`、`test_frontend_safety_and_state_sync.py`、`test_phase_one.py`、`test_phase_two.py`、`test_monitor.py`、`test_workspace_views.py`）：`Ran 421 tests in 34.696s`，`OK`。
+- **Node 全量单测**（`node --test tests/*.test.cjs`）：`tests 15, pass 15, fail 0`。
+- **发布路径与差异检查**：`python3 scripts/release_check.py` 通过；`git diff --check` 通过。
+- **隔离 `/tmp` 临时库 Headless Chrome CDP E2E 实测**（禁用调度器，测完已清理临时进程与 `/tmp` 目录）：
+  1. `/logs`：点击 `PROTECTION_FAILED` 日志行行高跳变 `0px`，抽屉滑出并展示高危处置卡（含 `/positions` 与 `/risk` 链接）与格式化 `market_snapshot` JSON，XSS 载荷零触发；`ArrowDown` 切换至第 2 条并展示 `该记录无市场快照`；`Escape` 关闭并归还焦点。
+  2. `/positions`：准确区分 `已记 TP/SL` 与 `未记 TP/SL`、`LEGACY` 按钮禁用；`820×900` 分屏下平仓按钮 `overlaps: 0`、`overflow: 0`；点击行打开持仓详情抽屉；点击实盘持仓「平仓」正常弹出 `.pp-confirm[open]`（含 `.is-live`）；点击 `.jx-segmented` `Binance` 切换至 `?exchange=binance` 且列表过滤准确。
+  3. `/risk`（`Low-1`）：打开 `.pp-confirm[open]` 后按 `Ctrl+K` / `Meta+K` 均 `defaultPrevented === true` 且 `#jxCommandPalette.open === false`；关闭确认框后 `Ctrl+K` 正常打开。
+  4. 三视口（`1440×900` / `820×900` / `390×844`）× 暗/亮双主题共 12 组检查：`overflow <= 0`、`consoleErrorCount === 0`、`pageErrorCount === 0`。
+
+## 下一步：Step 2B（策略编辑 7:5 双栏工坊 + 风险预览卡 + 可点击变量胶囊）
+
+- 基于 `origin/wip/apple-hig-batch2` 接续实现 Step 2B：`templates/strategy_edit.html` 7:5 双栏工坊布局、实时风险预览卡与可点击 Prompt 变量胶囊。
