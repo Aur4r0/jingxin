@@ -266,6 +266,34 @@
   3. 软刷新与变量胶囊：干净态触发 `_softRefreshMainContent()` 后点击 `{timeframe}` 胶囊精准插入光标位置 `3 -> 14`、`dataset.dirty === "true"`，`Ctrl+S` 与 `Meta+S` 均 `defaultPrevented === true` 并触发实盘确认弹窗。
   4. 纯规则模式与回测跳转：关闭 AI 模式后 `#copilotRulesCard` 正确显现；点击「带当前标的去回测 →」在 `/backtest` 准确预填 `ETH-USDT-SWAP` / `1h` / `okx` 且不自动发起回测；`/prompt-templates` 共享渲染全部 30 个变量胶囊；全流程 `consoleErrorCount === 0`、`pageErrorCount === 0`。
 
-## 下一步：Step 2C（`/settings` 系统设置左目录右面板双栏改造）
+## Step 2C（`/settings` 系统设置 macOS 左目录右面板双栏升级 + 密钥可见性切换）已完成内容
 
-- 基于 `origin/wip/apple-hig-batch2` 接续实现 Step 2C：`/settings` 系统设置页左目录右面板双栏改造。
+状态：Step 2C 已全部实现，通过全量 Python（421 项）/ Node（23 项）自动化测试、发布路径检查与隔离 `/tmp` Headless Chrome CDP E2E 实测，已推送至 `origin/wip/apple-hig-batch2`。第二批 Apple HIG 升级（Step 2A + Step 2B + Step 2C）全部开发检查点均已就绪，下一步进入第二批独立只读复审与提 PR。
+
+1. **`/settings` 升级为 macOS System Settings 左目录右面板双栏布局**（`templates/settings.html`、`static/settings.js`、`static/apple-studio.css`）：
+   - 桌面端（`>= 960px`）采用 `220px`（`position: sticky; top: 72px`）左侧目录导航 + `minmax(0, 1fr)` 右侧聚焦面板双栏 Grid；分屏与移动端（`< 960px`）自动收口为顶部横向紧凑胶囊栏，零横向溢出。
+   - 100% 保留原有 5 个独立 `<form data-section="...">`（`account` / `ai` / `notification` / `binance` / `advanced`）及其原始 SSR DOM 顺序与全部 `<input>` 字段（零嵌套、零增删后端字段），按四大心智分类归组为「交易账户凭据（`#account`，聚合 OKX + 币安/Bybit）」「AI 决策引擎（`#ai`）」「通知与推送（`#notify`）」「连接与运行参数（`#advanced`，兼容 `#risk` 别名）」。
+   - 支持点击与键盘 `ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight`/`Home`/`End`/`Enter`/`Space` 切换，同步更新 `aria-selected` 与 URL hash，刷新或带 hash 直达自动恢复分组；`advanced` 持仓模式继续保持惰性加载（仅切换至该分组或带 `#advanced` 访问时读取，不破坏页面首屏只读约束）。
+2. **左侧未保存脏状态圆点、状态微标与双平台 `⌘S` / `Ctrl+S` 精准聚焦保存**（`static/settings.js`、`static/interactions.js`）：
+   - 任意分组内表单修改后左侧对应分类项实时点亮 `.jx-settings-dirty-dot` 并更新无障碍提示，切换分类保留草稿且全局 `beforeunload` / 顶栏切环境守卫持续覆盖所有分组（含隐藏分组），保存成功后自动消退并同步更新分类状态微标。
+   - 优化 `static/interactions.js` `_isFormVisibleInDetails` 对 `[data-settings-panel][hidden]` 的可见性判断：`/settings` 下 `⌘S` / `Ctrl+S` 优先提交焦点所在的可见表单，否则在当前激活可见分组内查找脏表单或主表单调用 `requestSubmit()`，绝不盲目提交隐藏分组表单；在账户组切换至实盘并按 `⌘S` / `Ctrl+S` 100% 触发红色 `confirmAction` 二次确认框。
+3. **全量密钥输入框安全明文核对开关与保存自动复位**（`templates/settings.html`、`static/settings.js`、`static/apple-studio.css`、`templates/base.html`）：
+   - 为 `/settings` 全部 16 个 `type="password"` 凭据输入框补齐 `.jx-secret-toggle` 切换按钮（`type="button"`、`aria-pressed`、`aria-label`，字号 `>= 13px`，对比度 `>= 4.5:1`，`@media (pointer: coarse)` 下触控热区高度 `>= 44px`）。
+   - 表单保存成功后自动通过 `resetFormSecrets(form, { clearValues: true })` 将已展开明文的密钥框复位为 `type="password"`、`aria-pressed="false"` 并清空已提交密钥值，防止明文残留泄密。
+   - 同步更新 `apple-studio.css`、`interactions.js`、`settings.js` 缓存版本号至 `?v=20261230-6`（保持 `monitor.js` / `strategy_docs.js` 为 `20261230-1`）。
+4. **新增前端回归单测**（`tests/apple-hig-batch2-step2c.test.cjs`）：覆盖 4 分类切换/hash 恢复/键盘导航/惰性加载、跨分组草稿保留与脏状态圆点亮起/消退、`⌘S`/`Ctrl+S` 精准路由至当前可见分组、密码明文切换与保存后自动复位，以及全量 16 个密码框切换钮 SSR 契约校验。
+
+## Step 2C 验证结果（2026-12-30）
+
+- **Python 全量单测**（隔离 `/tmp` SQLite 临时库与临时密钥，含 `test_phase_one.py`、`test_workspace_views.py`、`test_frontend_safety_and_state_sync.py`、`test_ui_typography.py`、`test_monitor.py`、`test_preview_and_risk_display.py`）：`Ran 421 tests in 35.136s`，`OK`。
+- **Node 全量单测**（`node --test tests/*.test.cjs`）：`tests 23, pass 23, fail 0`。
+- **发布路径与差异检查**：`python3 scripts/release_check.py` 通过；`git diff --check` 通过。
+- **隔离 `/tmp` 临时库 Headless Chrome CDP E2E 实测**（禁用调度器，测完已终止进程并删除 `/tmp` 临时目录）：
+  1. `1440×900` 桌面端：左导航 `220px`、`position: sticky`、左右并排、`overflow: 0`，4 分类切换与 URL hash 同步准确。
+  2. 「AI 决策引擎」编辑与保存：修改模型与密钥后左侧圆点点亮，点击明文开关切换为 `type="text"` / `aria-pressed="true"`，失焦后按 `Ctrl+S` 精准发起 `PUT /api/system/config` 保存，圆点清除且密钥框自动复位为 `type="password"` / `aria-pressed="false"` / 空值。
+  3. 「交易账户凭据」实盘保护：切至实盘并按 `Meta+S`，100% 弹出 `.pp-confirm[open]`（含 `.btn-danger` 红色按钮）。
+  4. 响应式与双平台：`820×900` 与 `390×844` × 暗/亮均 `overflow: 0`、顶部横向胶囊栏；`390×844` 粗指针下 `.jx-secret-toggle` 高度 `44px`；Windows UA（`Win32`）首次加载 `/settings#ai` 准确恢复 AI 分组且全部键帽显示 `Ctrl+S` / `Ctrl+K`（零 `⌘` 残留）；全流程 `consoleErrorCount === 0`、`pageErrorCount === 0`。
+
+## 下一步：第二批（Step 2A + 2B + 2C）独立只读复审与提 PR
+
+- `wip/apple-hig-batch2` 已包含 Step 2A、Step 2B、Step 2C 全部检查点，准备进入独立只读复审与提交 PR。

@@ -2058,3 +2058,204 @@ body:has(.login-layout) {
     line-height: 1.3;
   }
 }
+
+/* Step 2C: /settings macOS System Settings 左目录右面板双栏布局 + 密钥可见性切换 */
+.jx .jx-settings-shell {
+  max-width: 1160px;
+}
+
+.jx-settings-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.jx-settings-nav {
+  position: sticky;
+  top: 72px;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  min-width: 0;
+}
+
+.jx-settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--fs-control);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.jx-settings-nav-item:hover {
+  background: var(--surface-2);
+  color: var(--text-0);
+}
+
+.jx-settings-nav-item:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+.jx-settings-nav-item.is-active,
+.jx-settings-nav-item[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.jx-settings-nav-item > i {
+  font-size: 16px;
+  flex-shrink: 0;
+}
+
+.jx-settings-nav-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.jx-settings-nav-label {
+  font-size: var(--fs-control);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jx-settings-nav-meta {
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  color: var(--text-2);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jx-settings-nav-item.is-active .jx-settings-nav-meta {
+  color: var(--accent);
+}
+
+.jx-settings-dirty-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 22%, transparent);
+  flex-shrink: 0;
+}
+
+.jx-settings-dirty-dot[hidden] {
+  display: none;
+}
+
+.jx-settings-panels {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.jx-settings-panel {
+  padding: 22px 24px;
+  min-width: 0;
+}
+
+.jx-settings-panel[hidden] {
+  display: none !important;
+}
+
+.jx-settings-panel .card {
+  border: 0;
+  background: transparent;
+  margin-bottom: 16px !important;
+}
+
+.jx-settings-panel .card-header {
+  display: none;
+}
+
+.jx-settings-panel .card-body {
+  padding: 0;
+}
+
+.jx-secret-toggle {
+  font-size: var(--fs-caption);
+  color: var(--text-1);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  padding: 6px 12px;
+  border-radius: 0;
+  white-space: nowrap;
+}
+
+.input-group > .jx-secret-toggle:last-child {
+  border-top-right-radius: var(--radius-control);
+  border-bottom-right-radius: var(--radius-control);
+}
+
+.jx-secret-toggle:hover,
+.jx-secret-toggle[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (pointer: coarse) {
+  .jx-secret-toggle,
+  .jx-settings-nav-item {
+    min-height: 44px;
+  }
+  .jx-secret-toggle {
+    min-width: 48px;
+  }
+}
+
+@media (max-width: 959.98px) {
+  .jx-settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .jx-settings-nav {
+    position: static;
+    top: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 6px;
+    padding: 6px;
+  }
+  .jx-settings-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .jx-settings-nav-item {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 8px 12px;
+    border-radius: var(--radius-pill);
+  }
+  .jx-settings-nav-meta {
+    display: none;
+  }
+  .jx-settings-panel {
+    padding: 18px 16px;
+  }
+}

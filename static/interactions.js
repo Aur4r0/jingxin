@@ -342,9 +342,14 @@ function _submitFormSafely(form, btn) {
 
 function _isFormVisibleInDetails(form) {
   if (!form) return false;
+  if (form.hidden) return false;
   if (typeof form.closest === 'function') {
+    const panel = form.closest('[data-settings-panel]');
+    if (panel && (panel.hidden || (panel.classList && panel.classList.contains('d-none')))) {
+      return false;
+    }
     const details = form.closest('details');
-    if (details && !details.open) return false;
+    if (details && 'open' in details && !details.open) return false;
   }
   return true;
 }
@@ -437,6 +442,9 @@ function jxHandleSaveShortcut(e) {
     let targetForm = active && typeof active.closest === 'function'
       ? active.closest('form[data-section]')
       : null;
+    if (targetForm && !_isFormVisibleInDetails(targetForm)) {
+      targetForm = null;
+    }
     if (!targetForm) {
       targetForm = sectionForms.find(f => f.dataset && f.dataset.dirty === 'true' && _isFormVisibleInDetails(f)) || null;
     }
