@@ -36,7 +36,7 @@ class PhaseOneTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         page = Structure(); page.feed(response.text)
         self.assertFalse(page.nested)
-        self.assertEqual(page.navigation, 5)
+        self.assertEqual(page.navigation, 11)
         forms = {f['section']: f['fields'] for f in page.forms}
         self.assertEqual(set(forms), {'account','ai','notification','advanced','binance'})
         self.assertNotIn('ai_default_model', forms['account'])

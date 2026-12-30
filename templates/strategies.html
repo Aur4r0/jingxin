@@ -2,7 +2,7 @@
 {% from "components/workspace.html" import heading, empty, number, status %}
 {% block title %}交易策略 - 静心{% endblock %}
 {% block content %}
-<nav class="pp-section-tabs" aria-label="页面分类"><a href="/strategies" aria-current="page">交易策略</a><a href="/strategy-docs">策略文档库</a><a href="/backtest">策略回测</a><a href="/prompt-templates">提示词模板</a></nav>
+<nav class="pp-section-tabs" aria-label="策略"><a href="/strategies" aria-current="page">交易策略</a><a href="/strategy-docs">策略文档库</a><a href="/backtest">策略回测</a><a href="/prompt-templates">提示词模板</a></nav>
 {% call heading('交易策略','先查看运行状态，再编辑或执行策略','策略 / 管理') %}<a href="/strategies/new" class="btn btn-sm btn-primary">新建策略</a>{% endcall %}
 <p class="jx-caption mb-3">启用、立即执行均可能提交交易订单；暂停不会自动平仓。交易相关操作保留环境核对和确认。</p>
 {% for s in strategies %}{% set latest=recent_logs.get(s.id) %}{% set state=execution_state(latest) %}

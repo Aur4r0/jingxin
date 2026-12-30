@@ -170,9 +170,32 @@
   4. 分段控件：`/report` 点击 `90 天` 后 `#repDays=90`、`thumb` 精确移动至 `translate3d(112px, 0px, 0px)` 宽 `60px`、CSV 链接同步更新为 `?days=90`；`/risk` 点击 `Binance` + `实盘` 后滑块精确对齐（`57px` / `69px`）、`data-tone="danger"`、URL 与作用域摘要同步刷新；`consoleErrorCount === 0`。
   5. 按钮防跳宽：`/risk` `#preflightBtn` 调用 `setLoading(btn, true)` 前后 `offsetWidth` 均为 `114px`（`diff = 0px`），重复调用幂等，退出后原文案完整恢复。
 
-## 下一步：Step 2（模块 2）接续说明
+## Step 2（模块 2：侧栏四域归位 + 双平台快捷键 `⌘S`/`Ctrl+S` 与 `⌘K`/`Ctrl+K` 命令面板）已完成内容
 
-- 基于当前分支 `wip/apple-hig-batch1` 继续实现模块 2：
-  1. **`⌘S` / `Ctrl+S` 全局保存路由**：在编辑类页面（策略编辑、策略文档、提示词模板弹窗、设置分区）安全路由至当前表单/编辑器保存动作，拦截浏览器默认另存为；非编辑页或禁用态不做误触发。
-  2. **`⌘K` / `Ctrl+K` Spotlight 命令面板**：轻量原生 `<dialog>` 或浮层面板，支持页面快速跳转、主题切换、环境查看与高频只读操作，支持键盘上下选择、回车执行与 `Esc` 关闭，保持零构建与暗/日双主题 Apple Studio 质感。
-  3. 同样补齐 Node 单测、全量 Python/Node 回归及隔离 Headless Chrome CDP 实测后再更新 `PROGRESS.md` 并推送。
+状态：Step 2 已全部实现，通过全量 Python（421 项）/ Node（12 项）自动化测试、发布路径检查与隔离 `/tmp` Headless Chrome CDP 双平台实测，已推送至 `origin/wip/apple-hig-batch1`，待下一阶段独立只读复审整批验收。
+
+1. **左侧主导航栏「四大功能域」分组归位**（`templates/base.html`、`static/apple-studio.css`、`templates/strategies.html`、`templates/prompt_templates.html`、`templates/positions.html`、`templates/trades.html`、`tests/test_phase_one.py`）：
+   - 按 **`盯盘总控`**（账户概览、当前持仓、风险控制、运行记录）、**`策略工坊`**（交易策略、策略回测、策略文档、提示词模板）、**`业绩账本`**（业绩报告、历史交易）、**`系统设置`**（系统设置）重组 `.pp-sidebar`（共 11 项，100% 保留全部既有 13 个 URL 路由与页内 `.pp-section-tabs` 二级导航兼容）。
+   - 分组标题采用 `--fs-caption`（`13px`）与 `var(--text-2)`（暗/亮双主题对比度均 `>= 4.5:1`，通过 `test_ui_typography.py`）；底栏排布日/夜主题切换（保留 `#themeToggleBtn`）与退出登录，移动端（`<= 768px`）自动收起为图标轨且无横向溢出。
+2. **macOS + Windows 双平台自适应键位系统与全局 `⌘S` / `Ctrl+S` 保存路由**（`static/interactions.js`、`templates/strategy_edit.html`、`templates/strategy_docs.html`、`templates/prompt_templates.html`、`templates/settings.html`）：
+   - 新增 `window.jxIsApplePlatform()`、`window.jxFormatShortcut()` 与 `window.syncShortcutKeycaps()`，优先读取 `navigator.userAgentData?.platform` 回退 `navigator.platform`/`userAgent`：Apple 平台渲染 `⌘K` / `⌘S`，Windows / Linux 平台渲染 `Ctrl+K` / `Ctrl+S`，并在首次加载与 `jx:content-refreshed` 软刷新时自动同步 `[data-jx-shortcut]` 与 `[data-jx-shortcut-title]`。
+   - 全局 `⌘S` / `Ctrl+S`（支持 CapsLock 大写，带 `isComposing || keyCode === 229` 中文输入法防护）采用动态 DOM 查找，覆盖全部 4 个编辑页：命令面板或确认框打开时仅阻止浏览器存网页；`/prompt-templates` 弹窗打开时调用 `saveTemplate()`、未打开时仅防误弹；`/strategies/new` 与 `/strategies/{id}/edit` 走 `#strategyForm.requestSubmit()` 100% 保留原生校验与 PR #16 实盘二次 `confirmAction`；`/strategy-docs` 走 `#saveDocBtn.click()` 与主保存按钮完全一致（避免 `#docPosUsdt` HTML5 `stepMismatch` 阻塞）；`/settings` 按焦点分区 > 脏且可见分区 > 首个可见分区路由并保留实盘切换二次确认；触发时为主保存按钮施加 `180ms` `.is-shortcut-active` 按压反馈。
+3. **零依赖 Spotlight 命令面板 `⌘K` / `Ctrl+K`**（`static/command-palette.js`、`templates/base.html`、`static/apple-studio.css`、`templates/login.html`）：
+   - 顶栏放置 Spotlight 搜索触发胶囊按钮（内含自适应 `<kbd data-jx-shortcut="K">`）；全局捕获 `⌘K` / `Ctrl+K` 同步第一时间 `e.preventDefault()`（彻底阻止 Windows Chrome/Edge 地址栏抢焦）切换 `<dialog id="jxCommandPalette" class="jx-cmdk">`。
+   - 支持中英文关键字模糊过滤、`ArrowUp`/`ArrowDown`/`Enter`/`Escape` 与遮罩点击关闭并干净恢复原焦点（全程带中文输入法 `isComposing` 保护）；分组覆盖四大功能域全部页面（含「新建交易策略 `/strategies/new`」）、视图操作（主题切换、监控页刷新）及惰性拉取缓存的「策略直达」（静默降级）。严格遵守实盘安全红线：面板内零平仓、零全平、零紧急暂停、零启停策略、零模拟/实盘切换写操作。
+   - 确认 `static/monitor.js` 的 `busy()` 已覆盖 `dialog[open]`，同步更新修改资源的缓存版本号至 `?v=20261230-3`（保持 `monitor.js` / `strategy_docs.js` 为 `20261230-1`）。
+4. **新增双平台前端回归单测**（`tests/apple-hig-module2.test.cjs`）：覆盖 macOS/Windows UA 键帽渲染、`Meta`/`Ctrl` + CapsLock 触发与 `defaultPrevented`、中文输入法 `isComposing` 防护、命令面板安全红线及 4 编辑页动态路由。
+
+## Step 2 验证结果（2026-12-30）
+
+- **Python 全量单测**（隔离 `/tmp` SQLite 临时库，含 `test_ui_typography.py`、`test_phase_one.py`、`test_frontend_safety_and_state_sync.py`、`test_monitor.py`）：`Ran 421 tests in 33.024s`，`OK`。
+- **Node 全量单测**（`node --test tests/*.test.cjs`）：`tests 12, pass 12, fail 0`。
+- **发布路径与差异检查**：`scripts/release_check.py` 通过；`git diff --check` 通过。
+- **隔离 `/tmp` 临时库 Headless Chrome CDP 双平台实测**（禁用调度器，测完已清理临时进程与 `/tmp` 目录）：
+  1. 路由与视口矩阵：14/14 路由返回 HTTP 200；桌面（1440×900）/ 分屏（960×800）/ 移动（390×844）× 暗/亮 6 组合零横向溢出，侧栏四域标题 `13px`、11 项完整、`consoleErrorCount === 0`。
+  2. 双平台 `Meta+S` / `Control+S`：`/strategies/1/edit`（实盘策略）均 `defaultPrevented === true` 且均弹出 `.pp-confirm[open]` 二次确认框；`/strategy-docs`、`/prompt-templates`（弹窗关/开）、`/settings` 均 `defaultPrevented === true` 且路由准确。
+  3. 双平台 `Meta+K` / `Control+K` & Windows UA：均 `defaultPrevented === true` 正常呼出面板并聚焦输入框，惰性加载「策略直达」，输入 `风险控制` 回车跳转 `/risk`，`Esc` 关闭；模拟 Windows UA（`Win32`）下键帽准确渲染 `Ctrl+K` / `Ctrl+S`（零 `⌘`）。
+
+## 下一步：第一批整批独立只读复审与提交 PR
+
+- 由独立只读复审会话基于 `origin/wip/apple-hig-batch1` 对 Step 1 + Step 2 整批改动执行代码审查与验收，确认无阻塞后提交 PR 合并。

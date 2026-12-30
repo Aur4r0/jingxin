@@ -15,19 +15,51 @@
   <link href="/static/app.css?v=20261230-2" rel="stylesheet">
   <link href="/static/minimal.css?v=20261230-1" rel="stylesheet">
   {% if active_page != 'trades' %}<link href="/static/workspace.css?v=20261230-2" rel="stylesheet">{% endif %}
-  <link href="/static/apple-studio.css?v=20261230-2" rel="stylesheet">
+  <link href="/static/apple-studio.css?v=20261230-3" rel="stylesheet">
   {% block head %}{% endblock %}
 </head>
 <body>
   <aside class="pp-sidebar">
     <a class="pp-brand" href="/"><span>静</span>心</a>
-    <nav aria-label="主导航">
-      {% set nav_page = 'strategies' if active_page in ('prompt_templates', 'strategy_docs', 'backtest', 'research') else 'positions' if active_page in ('trades', 'report', 'risk') else active_page %}
-      {% for key, path, icon, label in [('overview','/overview','grid','概览'),('strategies','/strategies','sliders','策略'),('positions','/positions','layers','持仓与交易'),('logs','/logs','journal-text','运行记录'),('settings','/settings','gear','设置')] %}
-      <a href="{{ path }}" class="pp-navlink {{ 'active' if nav_page == key else '' }}" aria-label="{{ label }}" title="{{ label }}" {% if nav_page == key %}aria-current="page"{% endif %}><i class="bi bi-{{ icon }}" aria-hidden="true"></i><span>{{ label }}</span></a>
+    <nav class="pp-nav" aria-label="主导航">
+      {% set nav_groups = [
+        ('monitor', '盯盘总控', [
+          ('overview', '/overview', 'grid', '账户概览'),
+          ('positions', '/positions', 'layers', '当前持仓'),
+          ('risk', '/risk', 'shield-check', '风险控制'),
+          ('logs', '/logs', 'journal-text', '运行记录'),
+        ]),
+        ('workshop', '策略工坊', [
+          ('strategies', '/strategies', 'sliders', '交易策略'),
+          ('backtest', '/backtest', 'graph-up', '策略回测'),
+          ('strategy_docs', '/strategy-docs', 'file-earmark-text', '策略文档'),
+          ('prompt_templates', '/prompt-templates', 'chat-square-text', '提示词模板'),
+        ]),
+        ('ledger', '业绩账本', [
+          ('report', '/report', 'bar-chart-line', '业绩报告'),
+          ('trades', '/trades', 'clock-history', '历史交易'),
+        ]),
+        ('system', '系统设置', [
+          ('settings', '/settings', 'gear', '系统设置'),
+        ]),
+      ] %}
+      {% set current_nav = 'backtest' if active_page == 'research' else active_page %}
+      {% for group_id, group_title, items in nav_groups %}
+      <div class="pp-nav-group" role="group" aria-labelledby="nav-group-{{ group_id }}">
+        <div class="pp-nav-group-title" id="nav-group-{{ group_id }}">{{ group_title }}</div>
+        {% for key, path, icon, label in items %}
+        <a href="{{ path }}" class="pp-navlink {{ 'active' if current_nav == key else '' }}" aria-label="{{ label }}" title="{{ label }}" {% if current_nav == key %}aria-current="page"{% endif %}><i class="bi bi-{{ icon }}" aria-hidden="true"></i><span>{{ label }}</span></a>
+        {% endfor %}
+      </div>
       {% endfor %}
     </nav>
-    <div class="pp-sidebar-footer">个人交易工作台<br>静心 · v{{ app_version }}</div>
+    <div class="pp-sidebar-footer">
+      <div class="pp-sidebar-utils">
+        <button class="btn btn-sm btn-outline-secondary" id="themeToggleBtn" aria-label="切换主题" type="button" onclick="toggleTheme()">主题</button>
+        <a href="/logout" class="pp-sidebar-logout" aria-label="退出登录" title="退出登录"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span>退出</span></a>
+      </div>
+      <div class="pp-sidebar-meta">静心 · v{{ app_version }}</div>
+    </div>
   </aside>
   <div class="pp-workspace">
     <header class="pp-topbar">
@@ -43,14 +75,40 @@
         </div>
         <span class="pp-env-hint" id="environmentLabel">OKX · 读取中</span>
       </div>
-      <div class="d-flex align-items-center gap-3"><button class="btn btn-sm btn-outline-secondary" id="themeToggleBtn" aria-label="切换主题" type="button" onclick="toggleTheme()">主题</button><a href="/logout" class="text-secondary small">退出</a></div>
+      <div class="d-flex align-items-center gap-2">
+        <button type="button" class="jx-cmdk-trigger" id="cmdkTriggerBtn" aria-label="打开快捷命令面板" aria-haspopup="dialog" aria-controls="jxCommandPalette" data-jx-shortcut-title="快捷命令面板 ({shortcut})" data-jx-shortcut-key="K">
+          <i class="bi bi-search" aria-hidden="true"></i>
+          <span class="jx-cmdk-trigger-label">快速跳转…</span>
+          <kbd class="jx-kbd" data-jx-shortcut="K">⌘K</kbd>
+        </button>
+      </div>
     </header>
     <div class="container-fluid pp-content {{ 'jx' if active_page != 'trades' else '' }}">{% block content %}{% endblock %}</div>
   </div>
 
+  <dialog id="jxCommandPalette" class="jx-cmdk" aria-label="快捷命令面板">
+    <div class="jx-cmdk-box">
+      <div class="jx-cmdk-head">
+        <i class="bi bi-search jx-cmdk-search-icon" aria-hidden="true"></i>
+        <input id="jxCmdkInput" type="search" class="jx-cmdk-input" autocomplete="off" spellcheck="false" placeholder="搜索页面、策略或视图操作…" aria-label="搜索命令" aria-controls="jxCmdkList" aria-autocomplete="list">
+        <kbd class="jx-kbd jx-cmdk-esc">Esc</kbd>
+      </div>
+      <div class="jx-cmdk-body">
+        <div id="jxCmdkList" class="jx-cmdk-list" role="listbox" aria-label="可用命令"></div>
+      </div>
+      <div class="jx-cmdk-foot">
+        <span><kbd class="jx-kbd">↑↓</kbd> 选择</span>
+        <span><kbd class="jx-kbd">↵</kbd> 执行</span>
+        <span><kbd class="jx-kbd">Esc</kbd> 关闭</span>
+        <span class="jx-cmdk-foot-end"><kbd class="jx-kbd" data-jx-shortcut="K">⌘K</kbd> 唤起</span>
+      </div>
+    </div>
+  </dialog>
+
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="/static/app.js?v=20261230-2"></script>
-  <script src="/static/interactions.js?v=20261230-2"></script>
+  <script src="/static/interactions.js?v=20261230-3"></script>
+  <script src="/static/command-palette.js?v=20261230-3"></script>
   <script>
     function applyThemeLabel() {
       const mode = document.documentElement.getAttribute('data-theme') || 'dark';

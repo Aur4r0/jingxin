@@ -3,7 +3,7 @@
 {% block title %}当前持仓 - 静心{% endblock %}
 {% block content %}
 {{ monitor(15) }}<div id="positionActionResult" class="jx-inline-feedback" role="status"></div><div id="monitorContent">
-<nav class="pp-section-tabs" aria-label="页面分类"><a href="/positions" aria-current="page">当前持仓</a><a href="/trades">历史交易</a><a href="/report">业绩报告</a><a href="/risk">风险控制</a></nav>
+<nav class="pp-section-tabs" aria-label="持仓与交易"><a href="/positions" aria-current="page">当前持仓</a><a href="/trades">历史交易</a><a href="/report">业绩报告</a><a href="/risk">风险控制</a></nav>
 {% call heading('当前持仓','查看本地同步记录，平仓前请核对交易所实际仓位','账户 / 持仓') %}{{ status('模拟盘' if is_simulated else '实盘 · 涉及真实资金','neutral' if is_simulated else 'negative') }}<button class="btn btn-sm btn-outline-secondary" id="syncBtn" onclick="syncPositions(this)">同步持仓</button>{% endcall %}
 {% if not is_simulated %}<p class="jx-alert" role="alert">当前使用实盘配置，平仓操作会涉及真实资金。页面记录不替代交易所核对。</p>{% endif %}
 <div class="jx-metrics jx-three"><article><span>持仓记录</span><div>{{ positions|length }} <small>条</small></div><small>本地记录，不代表实时交易所全量仓位</small></article><article class="jx-metric-focus"><span>浮动盈亏 <small>USDT</small></span><div>{{ number(pnl,4,true) }}</div><small>不含已实现盈亏</small></article><article><span>记录更新时间</span><div class="jx-time-value">{{ position_time|bj_time }}</div><small>页面自动刷新不会重新请求交易所</small></article></div>

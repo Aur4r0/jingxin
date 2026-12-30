@@ -267,3 +267,216 @@ if (typeof window !== 'undefined') {
   window.syncSegmentedControl = syncSegmentedControl;
 }
 _bindSegmentedGlobals();
+
+/* 双平台自适应键位系统与全局 ⌘S / Ctrl+S 上下文保存路由 */
+let _jxShortcutGlobalsBound = false;
+
+function jxIsApplePlatform(nav) {
+  const n = nav || (typeof navigator !== 'undefined' ? navigator : null);
+  if (!n) return false;
+  const uadPlatform = n.userAgentData && typeof n.userAgentData.platform === 'string'
+    ? n.userAgentData.platform
+    : '';
+  const platform = uadPlatform || (typeof n.platform === 'string' ? n.platform : '');
+  const ua = typeof n.userAgent === 'string' ? n.userAgent : '';
+  return /mac|iphone|ipad|ipod/i.test(platform) || /macintosh|iphone|ipad|ipod/i.test(ua);
+}
+
+function jxFormatShortcut(key, opts) {
+  const k = String(key || '').trim().toUpperCase();
+  if (!k) return '';
+  const isApple = (opts && typeof opts.isApple === 'boolean')
+    ? opts.isApple
+    : jxIsApplePlatform(opts && opts.navigator);
+  return isApple ? `⌘${k}` : `Ctrl+${k}`;
+}
+
+function syncShortcutKeycaps(root, opts) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+  const isApple = (opts && typeof opts.isApple === 'boolean')
+    ? opts.isApple
+    : jxIsApplePlatform(opts && opts.navigator);
+  scope.querySelectorAll('[data-jx-shortcut]').forEach(el => {
+    const key = (el.dataset && el.dataset.jxShortcut)
+      || (typeof el.getAttribute === 'function' ? el.getAttribute('data-jx-shortcut') : '');
+    if (!key) return;
+    el.textContent = jxFormatShortcut(key, { isApple });
+  });
+  scope.querySelectorAll('[data-jx-shortcut-title]').forEach(el => {
+    const tpl = (el.dataset && el.dataset.jxShortcutTitle)
+      || (typeof el.getAttribute === 'function' ? el.getAttribute('data-jx-shortcut-title') : '');
+    if (!tpl) return;
+    const key = (el.dataset && el.dataset.jxShortcutKey)
+      || (typeof el.getAttribute === 'function' ? el.getAttribute('data-jx-shortcut-key') : '')
+      || 'S';
+    el.title = tpl.replace(/\{shortcut\}/g, jxFormatShortcut(key, { isApple }));
+  });
+}
+
+function _pulseShortcutButton(btn) {
+  if (!btn || !btn.classList || typeof btn.classList.add !== 'function') return;
+  btn.classList.add('is-shortcut-active');
+  setTimeout(() => {
+    if (btn && btn.classList && typeof btn.classList.remove === 'function') {
+      btn.classList.remove('is-shortcut-active');
+    }
+  }, 180);
+}
+
+function _submitFormSafely(form, btn) {
+  if (!form) return false;
+  if (btn && btn.disabled) return false;
+  if (btn) _pulseShortcutButton(btn);
+  if (typeof form.requestSubmit === 'function') {
+    const isInternalSubmit = !!(btn && btn.type === 'submit' && typeof form.contains === 'function' && form.contains(btn));
+    form.requestSubmit(isInternalSubmit ? btn : undefined);
+    return true;
+  }
+  if (btn && typeof btn.click === 'function') {
+    btn.click();
+    return true;
+  }
+  return false;
+}
+
+function _isFormVisibleInDetails(form) {
+  if (!form) return false;
+  if (typeof form.closest === 'function') {
+    const details = form.closest('details');
+    if (details && !details.open) return false;
+  }
+  return true;
+}
+
+function isSaveShortcutEvent(e) {
+  if (!e) return false;
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return false;
+  const key = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+  return key === 's' || e.code === 'KeyS';
+}
+
+function jxHandleSaveShortcut(e) {
+  if (!isSaveShortcutEvent(e)) return false;
+  if (typeof document === 'undefined') return false;
+
+  // 1. 命令面板或原生确认弹窗打开时，仅阻止浏览器保存网页，不误触底层表单
+  const cmdkOpen = typeof document.querySelector === 'function'
+    && document.querySelector('#jxCommandPalette[open]');
+  if (cmdkOpen) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    return true;
+  }
+  const anyDialogOpen = typeof document.querySelector === 'function'
+    && document.querySelector('dialog[open]');
+  if (anyDialogOpen) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    return true;
+  }
+
+  // 2. /prompt-templates：编辑弹窗打开时触发保存；未打开时仅阻止浏览器存网页
+  const editorModal = typeof document.getElementById === 'function'
+    ? document.getElementById('editorModal')
+    : null;
+  if (editorModal) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    const isShown = !!(editorModal.classList && editorModal.classList.contains('show'));
+    if (isShown) {
+      const btn = (typeof editorModal.querySelector === 'function' && editorModal.querySelector('#saveBtn'))
+        || (typeof document.getElementById === 'function' ? document.getElementById('saveBtn') : null);
+      if (btn && btn.disabled) return true;
+      if (btn) _pulseShortcutButton(btn);
+      if (typeof window !== 'undefined' && typeof window.saveTemplate === 'function') {
+        window.saveTemplate();
+      } else if (btn && typeof btn.click === 'function') {
+        btn.click();
+      }
+    }
+    return true;
+  }
+
+  // 3. /strategies/new 与 /strategies/{id}/edit：实时查找 #strategyForm，保留原生校验与实盘二次确认
+  const strategyForm = typeof document.getElementById === 'function'
+    ? document.getElementById('strategyForm')
+    : null;
+  if (strategyForm) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    const btn = (typeof strategyForm.querySelector === 'function' && strategyForm.querySelector('#saveBtn'))
+      || (typeof document.getElementById === 'function' ? document.getElementById('saveBtn') : null);
+    _submitFormSafely(strategyForm, btn);
+    return true;
+  }
+
+  // 4. /strategy-docs：实时查找 #docForm 与 #saveDocBtn，走与点击主保存按钮完全一致的流程
+  const docForm = typeof document.getElementById === 'function'
+    ? document.getElementById('docForm')
+    : null;
+  if (docForm) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    const btn = typeof document.getElementById === 'function'
+      ? document.getElementById('saveDocBtn')
+      : null;
+    if (btn && btn.disabled) return true;
+    if (btn && typeof btn.click === 'function') {
+      _pulseShortcutButton(btn);
+      btn.click();
+    } else {
+      _submitFormSafely(docForm, btn);
+    }
+    return true;
+  }
+
+  // 5. /settings：焦点所在分区 > 脏且可见分区 > 首个可见分区，保留切换实盘二次确认
+  const sectionForms = typeof document.querySelectorAll === 'function'
+    ? Array.from(document.querySelectorAll('form[data-section]'))
+    : [];
+  if (sectionForms.length > 0) {
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    const active = document.activeElement;
+    let targetForm = active && typeof active.closest === 'function'
+      ? active.closest('form[data-section]')
+      : null;
+    if (!targetForm) {
+      targetForm = sectionForms.find(f => f.dataset && f.dataset.dirty === 'true' && _isFormVisibleInDetails(f)) || null;
+    }
+    if (!targetForm) {
+      targetForm = sectionForms.find(f => _isFormVisibleInDetails(f)) || sectionForms[0];
+    }
+    const btn = targetForm && typeof targetForm.querySelector === 'function'
+      ? targetForm.querySelector('[type="submit"]')
+      : null;
+    _submitFormSafely(targetForm, btn);
+    return true;
+  }
+
+  return false;
+}
+
+function _bindShortcutGlobals() {
+  if (_jxShortcutGlobalsBound) return;
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  _jxShortcutGlobalsBound = true;
+
+  document.addEventListener('keydown', jxHandleSaveShortcut);
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('jx:content-refreshed', () => {
+      syncShortcutKeycaps();
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => syncShortcutKeycaps(), { once: true });
+  } else {
+    syncShortcutKeycaps();
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.jxIsApplePlatform = jxIsApplePlatform;
+  window.jxFormatShortcut = jxFormatShortcut;
+  window.syncShortcutKeycaps = syncShortcutKeycaps;
+  window.jxHandleSaveShortcut = jxHandleSaveShortcut;
+}
+_bindShortcutGlobals();

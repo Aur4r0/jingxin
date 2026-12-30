@@ -7,7 +7,7 @@
 {% block content %}
 <div class="monitor-toolbar tdb-monitor" data-monitor-interval="30"><label class="monitor-toggle"><input id="monitorAuto" type="checkbox" checked> 自动刷新 · 30 秒</label><span id="monitorStatus" role="status" aria-live="polite">已显示本次页面数据</span><button id="monitorRefresh" type="button" class="btn btn-sm btn-outline-secondary">刷新数据</button></div><div id="monitorError" class="monitor-error" role="alert" hidden></div>
 <div id="monitorContent" class="tdb">
-<nav class="pp-section-tabs" aria-label="页面分类"><a href="/positions">当前持仓</a><a href="/trades" aria-current="page">历史交易</a><a href="/report">业绩报告</a><a href="/risk">风险控制</a></nav>
+<nav class="pp-section-tabs" aria-label="持仓与交易"><a href="/positions">当前持仓</a><a href="/trades" aria-current="page">历史交易</a><a href="/report">业绩报告</a><a href="/risk">风险控制</a></nav>
 <header class="tdb-heading"><div><div class="tdb-eyebrow">交易复盘 <span class="tdb-demo">模拟盘</span></div><h1>历史交易</h1><p>{% if sync_time %}最后成功同步 {{ sync_time }} · 北京时间{% else %}尚无本次运行的成功同步记录{% endif %}</p></div><div class="tdb-actions"><a class="tdb-secondary" href="{{ '/trades' if source == 'legacy' else '/trades?source=legacy' }}">{{ '返回成交统计' if source == 'legacy' else '旧订单记录' }}{% if source != 'legacy' %} · {{ legacy_count }}{% endif %}</a><button id="syncFills" class="btn btn-sm btn-outline-secondary" type="button">同步模拟盘成交</button></div></header>
 {% if ledger_error %}<p class="tdb-warning" role="alert">{{ ledger_error }}</p>{% endif %}
 {% if sync_status and not sync_status.ok %}<p class="tdb-warning" data-runtime-fallback role="alert">{{ sync_status.message }}。已保留上次数据。</p>{% endif %}
