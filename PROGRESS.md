@@ -130,3 +130,49 @@
 ## 下一步
 
 - 推送至 `origin/fix/frontend-safety-and-state-sync`，等待 PR #16 GitHub Actions CI 全绿。
+
+---
+
+# 任务 31：第一批 Apple HIG 前端交互升级 — Step 1（模块 1）
+
+状态：Step 1（模块 1：视觉收口、弹簧分段滑块与防跳宽按钮）已全部实现，通过全量 Python/Node 自动化测试与隔离 Headless Chrome CDP 实测，已推送至 `wip/apple-hig-batch1` 等待下一会话接续 Step 2（模块 2）。
+
+- 基线提交：`origin/main` @ `6f7bb55`。
+- 当前检查点分支：`wip/apple-hig-batch1`。
+- 范围红线：仅改动前端样式、脚本与模板，零后端交易/风控/下单/数据库迁移改动，未实现模块 2（`⌘S` / `⌘K`）。
+
+## Step 1（模块 1）已完成内容
+
+1. **清除 `static/app.css` 历史样式污染并补齐 `tabular-nums`**（`static/app.css`、`static/apple-studio.css`、`static/workspace.css`）：
+   - 移除全局通配过渡 `* { transition: ... }`，改为仅对明确交互控件（`.btn, .pp-navlink, .form-control, .form-select, .jx-segmented-opt`）声明定向过渡，切换 `data-theme` 时背景与文字一帧瞬切。
+   - 移除 `.table td:nth-child(n+3), .table th:nth-child(n+3)` 强制 `JetBrains Mono` 规则，新增语义化 `.jx-num { font-variant-numeric: tabular-nums; }` 并应用于 `/report`、`/risk` 数值列。
+   - 为 `/positions` `.js-size`、`/strategies` `.jx-strategy-meta strong`、`/logs` `.jx-log-grid > span:first-child` 补齐 `font-variant-numeric: tabular-nums`。
+2. **统一 Apple Studio 弹窗材质**（`static/apple-studio.css`）：
+   - `.modal-content` 收口为纯实体 `var(--surface)`、`border: 1px solid var(--border-strong)`、`border-radius: var(--radius-card)`、`backdrop-filter: none` 与柔和阴影；`.modal-header` / `.modal-footer` 移除旧版渐变底色改为 `1px solid var(--border)` 发丝线。
+   - 修复暗色主题下 `.modal-header .btn-close` 对比度过低问题（暗色启用 `filter: invert(1) grayscale(100%) brightness(200%); opacity: 0.78`，日间恢复 `filter: none`）。
+3. **抽象通用 Apple 弹簧分段控件 `.jx-segmented` 并接入 `/report` 与 `/risk`**（`static/apple-studio.css`、`static/interactions.js`、`templates/report.html`、`templates/risk.html`）：
+   - 复用 `.pp-env-segmented` 弹簧胶囊语言，采用 `translate3d(...)` + `width` 过渡（`cubic-bezier(0.32, 0.72, 0, 1)`），支持 `@media (prefers-reduced-motion: reduce)` 关闭动画。
+   - 采用文档级事件委托与单次全局监听，支持初次加载、`window.resize`、`jx:content-refreshed` 幂等重绑且无游离监听；保留隐藏 `<select id="repDays">` / `#riskExchange` / `#riskEnv` 双向同步，完全兼容现有 URL 同步、软刷新恢复与既有脚本契约。
+4. **防跳宽内联按钮加载态 `setLoading(el, loading)` 与缓存版本号同步**（`static/app.js`、`static/apple-studio.css`、`templates/base.html`、`templates/login.html`）：
+   - 进入加载态时锁定 `minWidth = offsetWidth + 'px'`，原内容以 `.jx-btn-label`（`opacity: 0`）占位并居中叠放 `.jx-btn-spinner`（`aria-hidden="true"`），多次调用幂等不覆盖原文案，退出时完整恢复原始 HTML 与样式。
+   - 同步更新被修改静态资源的 `?v=20261230-2` 缓存版本号（保持 `monitor.js` / `strategy_docs.js` 为 `20261230-1` 以兼容既有测试断言）。
+5. **新增前端回归单测**（`tests/apple-hig-module1.test.cjs`）：覆盖 `setLoading` 防跳宽与幂等性，以及 `.jx-segmented` 滑块同步与 `jx:content-refreshed` 幂等重绑。
+
+## 验证结果（2026-12-30）
+
+- **Python 全量单测**（隔离 `/tmp` SQLite 临时库，含 `test_ui_typography.py` 与 `test_frontend_safety_and_state_sync.py`）：`Ran 421 tests in 29.572s`，`OK`。
+- **Node 全量单测**（`node --test tests/*.test.cjs`）：`tests 8, pass 8, fail 0`。
+- **发布路径与差异检查**：`python3 scripts/release_check.py` 通过；`git diff --check` 通过。
+- **隔离临时库 Headless Chrome CDP 实测**（禁用调度器，测完已终止进程并删除 `/tmp` 临时目录）：
+  1. 主题瞬切：`body` `transitionProperty: "all"`、`transitionDuration: "0s"`；切换后 20ms/45ms 采样直达 `rgb(245, 245, 243)`（`#f5f5f3`）与 `rgb(28, 28, 30)`（`#1c1c1e`），无 `rgb(37, 37, 38)` 拖影。
+  2. 弹窗材质：`/prompt-templates` 与 `/strategies/1/edit` 的 `.modal-content` `backdropFilter: "none"`、header/footer `backgroundImage: "none"`；暗色 `.modal-header .btn-close` `filter: "invert(1) grayscale(1) brightness(2)"`、`opacity: "0.78"`，日间 `filter: "none"`。
+  3. 表格字体与等宽数字：`/risk`（12 格）与 `/report`（22 格）第 3 列起 `hasJetBrainsMono: false`（恢复 `SF Pro Text` / `PingFang SC`）；`/positions` `.js-size`、`/strategies` `.jx-strategy-meta strong`、`/logs` `.jx-log-grid > span:first-child` 均为 `tabular-nums`。
+  4. 分段控件：`/report` 点击 `90 天` 后 `#repDays=90`、`thumb` 精确移动至 `translate3d(112px, 0px, 0px)` 宽 `60px`、CSV 链接同步更新为 `?days=90`；`/risk` 点击 `Binance` + `实盘` 后滑块精确对齐（`57px` / `69px`）、`data-tone="danger"`、URL 与作用域摘要同步刷新；`consoleErrorCount === 0`。
+  5. 按钮防跳宽：`/risk` `#preflightBtn` 调用 `setLoading(btn, true)` 前后 `offsetWidth` 均为 `114px`（`diff = 0px`），重复调用幂等，退出后原文案完整恢复。
+
+## 下一步：Step 2（模块 2）接续说明
+
+- 基于当前分支 `wip/apple-hig-batch1` 继续实现模块 2：
+  1. **`⌘S` / `Ctrl+S` 全局保存路由**：在编辑类页面（策略编辑、策略文档、提示词模板弹窗、设置分区）安全路由至当前表单/编辑器保存动作，拦截浏览器默认另存为；非编辑页或禁用态不做误触发。
+  2. **`⌘K` / `Ctrl+K` Spotlight 命令面板**：轻量原生 `<dialog>` 或浮层面板，支持页面快速跳转、主题切换、环境查看与高频只读操作，支持键盘上下选择、回车执行与 `Esc` 关闭，保持零构建与暗/日双主题 Apple Studio 质感。
+  3. 同样补齐 Node 单测、全量 Python/Node 回归及隔离 Headless Chrome CDP 实测后再更新 `PROGRESS.md` 并推送。

@@ -10,7 +10,14 @@
 </nav>
 
 {% call heading('业绩复盘报告', '严格基于交易所成交账本（十进制精确计算），支持累计曲线、月度拆解、币种贡献与 CSV 导出', '持仓与交易 / 业绩') %}
-  <select id="repDays" class="form-select form-select-sm" style="width:auto;" onchange="loadFullReport()">
+  <div class="jx-segmented" id="repDaysSegmented" role="radiogroup" aria-label="统计周期" data-target="repDays">
+    <div class="jx-segmented-thumb" aria-hidden="true"></div>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="7">7 天</button>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="true" data-value="30">30 天</button>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="90">90 天</button>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="365">365 天</button>
+  </div>
+  <select id="repDays" class="form-select form-select-sm visually-hidden" tabindex="-1" aria-hidden="true" onchange="loadFullReport()">
     <option value="7">近 7 天</option>
     <option value="30" selected>近 30 天</option>
     <option value="90">近 90 天</option>
@@ -147,10 +154,10 @@ async function loadFullReport() {
       symBody.innerHTML = r.by_symbol.map(s => `
         <tr>
           <td><strong>${escapeHtml(s.symbol)}</strong></td>
-          <td>${escapeHtml(s.fills)}</td>
-          <td class="${pnlClass(s.realized_pnl)}">${escapeHtml(s.realized_pnl)}</td>
-          <td>${escapeHtml(s.usdt_fee)}</td>
-          <td class="${pnlClass(s.net_pnl)} fw-semibold">${escapeHtml(s.net_pnl)}</td>
+          <td class="jx-num">${escapeHtml(s.fills)}</td>
+          <td class="jx-num ${pnlClass(s.realized_pnl)}">${escapeHtml(s.realized_pnl)}</td>
+          <td class="jx-num">${escapeHtml(s.usdt_fee)}</td>
+          <td class="jx-num ${pnlClass(s.net_pnl)} fw-semibold">${escapeHtml(s.net_pnl)}</td>
         </tr>
       `).join('');
     }
@@ -162,11 +169,11 @@ async function loadFullReport() {
     } else {
       mBody.innerHTML = r.monthly_returns.map(m => `
         <tr>
-          <td><strong>${escapeHtml(m.month)}</strong></td>
-          <td>${escapeHtml(m.fills)}</td>
-          <td class="${pnlClass(m.realized_pnl)}">${escapeHtml(m.realized_pnl)}</td>
-          <td>${escapeHtml(m.usdt_fee)}</td>
-          <td class="${pnlClass(m.net_pnl)} fw-semibold">${escapeHtml(m.net_pnl)}</td>
+          <td><strong class="jx-num">${escapeHtml(m.month)}</strong></td>
+          <td class="jx-num">${escapeHtml(m.fills)}</td>
+          <td class="jx-num ${pnlClass(m.realized_pnl)}">${escapeHtml(m.realized_pnl)}</td>
+          <td class="jx-num">${escapeHtml(m.usdt_fee)}</td>
+          <td class="jx-num ${pnlClass(m.net_pnl)} fw-semibold">${escapeHtml(m.net_pnl)}</td>
         </tr>
       `).join('');
     }
@@ -179,13 +186,13 @@ async function loadFullReport() {
     } else {
       cBody.innerHTML = closed.map(c => `
         <tr>
-          <td><small>${escapeHtml(c.time)}</small></td>
+          <td class="jx-num"><small>${escapeHtml(c.time)}</small></td>
           <td><strong>${escapeHtml(c.symbol)}</strong></td>
           <td>${escapeHtml(c.side)}</td>
-          <td>${escapeHtml(c.price)}</td>
-          <td>${escapeHtml(c.contracts)}</td>
-          <td class="${pnlClass(c.realized_pnl)} fw-semibold">${escapeHtml(c.realized_pnl)}</td>
-          <td>${escapeHtml(c.fee_signed)} ${escapeHtml(c.fee_currency)}</td>
+          <td class="jx-num">${escapeHtml(c.price)}</td>
+          <td class="jx-num">${escapeHtml(c.contracts)}</td>
+          <td class="jx-num ${pnlClass(c.realized_pnl)} fw-semibold">${escapeHtml(c.realized_pnl)}</td>
+          <td class="jx-num">${escapeHtml(c.fee_signed)} ${escapeHtml(c.fee_currency)}</td>
         </tr>
       `).join('');
     }
@@ -194,6 +201,7 @@ async function loadFullReport() {
   }
 }
 
+if (typeof window.initSegmentedControls === 'function') window.initSegmentedControls();
 loadFullReport();
 </script>
 {% endblock %}

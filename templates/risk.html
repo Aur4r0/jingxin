@@ -10,12 +10,23 @@
 </nav>
 
 {% call heading('风险控制中心', '实时监控敞口、日亏损、预占额度、保护单覆盖与紧急停机状态（风控日切口径：UTC 00:00）', '持仓与交易 / 风控') %}
-  <select id="riskExchange" class="form-select form-select-sm d-inline-block w-auto" onchange="loadRisk()" aria-label="选择交易所">
+  <div class="jx-segmented" id="riskExchangeSegmented" role="radiogroup" aria-label="选择交易所" data-target="riskExchange">
+    <div class="jx-segmented-thumb" aria-hidden="true"></div>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="true" data-value="okx">OKX</button>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="binance">Binance</button>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="bybit">Bybit</button>
+  </div>
+  <select id="riskExchange" class="form-select form-select-sm visually-hidden" tabindex="-1" aria-hidden="true" onchange="loadRisk()" aria-label="选择交易所">
     <option value="okx">OKX</option>
     <option value="binance">Binance</option>
     <option value="bybit">Bybit</option>
   </select>
-  <select id="riskEnv" class="form-select form-select-sm d-inline-block w-auto" onchange="loadRisk()" aria-label="选择执行环境">
+  <div class="jx-segmented" id="riskEnvSegmented" role="radiogroup" aria-label="选择执行环境" data-target="riskEnv">
+    <div class="jx-segmented-thumb" aria-hidden="true"></div>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="true" data-value="demo">模拟盘</button>
+    <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="live" data-tone="danger">实盘</button>
+  </div>
+  <select id="riskEnv" class="form-select form-select-sm visually-hidden" tabindex="-1" aria-hidden="true" onchange="loadRisk()" aria-label="选择执行环境">
     <option value="demo">模拟盘 (DEMO)</option>
     <option value="live">实盘 (LIVE)</option>
   </select>
@@ -341,11 +352,11 @@ async function loadRisk() {
           <tr>
             <td><strong>${escapeHtml(g.name)}</strong><br><small class="jx-muted">${escapeHtml(g.mode)} · ${escapeHtml(g.timeframe)} · <span class="jx-status ${envStatusKind(g.execution_environment)}">${escapeHtml((g.exchange || 'okx').toUpperCase())} · ${escapeHtml(formatEnvLabel(g.execution_environment))}</span></small></td>
             <td><span class="jx-status ${g.enabled ? 'positive' : 'neutral'}">${g.enabled ? '运行中' : '已暂停'}</span></td>
-            <td>${escapeHtml(g.position_usdt)} U · ${escapeHtml(g.leverage)}x</td>
-            <td>${g.min_confidence ? '≥ ' + escapeHtml(g.min_confidence) : '不限'} / ${g.min_rr_ratio ? '≥ ' + escapeHtml(g.min_rr_ratio) : '不限'}</td>
-            <td>${g.cooldown_minutes ? escapeHtml(g.cooldown_minutes) + 'm' : '不限'} / ${g.max_open_positions ? escapeHtml(g.max_open_positions) + '仓' : '不限'}</td>
-            <td>${dailyLossHtml}</td>
-            <td><span class="${tripped ? 'negative fw-semibold' : ''}">${escapeHtml(g.consecutive_errors)} / ${escapeHtml(g.max_consecutive_errors)}</span></td>
+            <td class="jx-num">${escapeHtml(g.position_usdt)} U · ${escapeHtml(g.leverage)}x</td>
+            <td class="jx-num">${g.min_confidence ? '≥ ' + escapeHtml(g.min_confidence) : '不限'} / ${g.min_rr_ratio ? '≥ ' + escapeHtml(g.min_rr_ratio) : '不限'}</td>
+            <td class="jx-num">${g.cooldown_minutes ? escapeHtml(g.cooldown_minutes) + 'm' : '不限'} / ${g.max_open_positions ? escapeHtml(g.max_open_positions) + '仓' : '不限'}</td>
+            <td class="jx-num">${dailyLossHtml}</td>
+            <td class="jx-num"><span class="${tripped ? 'negative fw-semibold' : ''}">${escapeHtml(g.consecutive_errors)} / ${escapeHtml(g.max_consecutive_errors)}</span></td>
             <td class="text-end">
               ${g.consecutive_errors > 0 ? `<button type="button" class="btn btn-sm btn-outline-secondary" onclick="resetErrors(${g.id}, this)">重置异常</button>` : ''}
               <a class="btn btn-sm btn-outline-secondary" href="/strategies/${g.id}/edit">编辑</a>
@@ -507,6 +518,7 @@ async function resetErrors(id, btn) {
 }
 
 syncRiskControlsFromUrl();
+if (typeof window.initSegmentedControls === 'function') window.initSegmentedControls();
 loadRisk();
 </script>
 {% endblock %}

@@ -88,12 +88,32 @@ function pnlText(val) {
 
 // ─── Loading overlay ───────────────────────────────
 function setLoading(el, loading) {
+  if (!el) return;
   if (loading) {
+    if (el.dataset.jxLoading === '1') return;
+    const origWidth = el.offsetWidth || 0;
+    if (origWidth > 0) {
+      el.dataset.jxOrigMinWidth = el.style.minWidth || '';
+      el.style.minWidth = `${origWidth}px`;
+    }
     el.dataset.origText = el.innerHTML;
+    el.dataset.jxLoading = '1';
+    el.classList.add('jx-btn-loading');
     el.disabled = true;
-    el.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>处理中...';
+    el.setAttribute('aria-busy', 'true');
+    el.innerHTML = `<span class="jx-btn-label" style="opacity:0">${el.dataset.origText}</span><span class="jx-btn-spinner" aria-hidden="true"><span class="spinner-border spinner-border-sm" role="status"></span></span>`;
   } else {
+    if (el.dataset.jxLoading === '1') {
+      el.innerHTML = el.dataset.origText ?? '';
+      if ('jxOrigMinWidth' in el.dataset) {
+        el.style.minWidth = el.dataset.jxOrigMinWidth;
+        delete el.dataset.jxOrigMinWidth;
+      }
+      delete el.dataset.origText;
+      delete el.dataset.jxLoading;
+    }
+    el.classList.remove('jx-btn-loading');
     el.disabled = false;
-    el.innerHTML = el.dataset.origText || el.innerHTML;
+    el.removeAttribute('aria-busy');
   }
 }
