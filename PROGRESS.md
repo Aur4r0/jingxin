@@ -335,6 +335,29 @@
   2. 首屏 CLS 实测对比（`settledH - earlyH`）：`/prompt-templates` 由 `+144px` 收敛至 **`0px`**（`1079 -> 1079`）；`/report` 由 `+197px` 收敛至 **`+20px`**（`1378 -> 1398`）；`/risk` 由 `+343px` 收敛至 **`+134px`**（`1204 -> 1338`，含动态风控警示条），且 `/risk` 页面可见文本 `hasRawStale === false`、`hasRawMissingSync === false`、`hasRawUnknown === false`（显示 `数据：已过期`、`账本不可信（未确认）`）。
   3. `/report` ↔ `/trades` 页内切换顺畅，`/trades` 准确显示 `OKX 模拟盘成交账本` 与 `同步 OKX 模拟盘成交`，`overflow: 0`；全流程 `consoleErrors: []`、`pageErrors: []`。
 
-## 下一步：第三批 Step 3B
+## Step 3B（Apple Stocks 十字准星交互图表 + 实时主题响应 + 全站去 CDN 100% 离线本地化）已完成内容
 
-- 接续 `wip/apple-hig-batch3` 完成模块 6：`chart-lite.js` / `kline-lite.js` Apple Stocks 十字准星 Scrubbing 读数、`themechange` 实时重绘、`/overview` 切换本地 `chart-lite.js` 及 Bootstrap / Icons 100% 离线本地化至 `static/vendor/`。
+状态：Step 3B 已全部实现，通过全量 Python（421 项）/ Node（30 项）自动化测试、发布路径检查与隔离 `/tmp` Headless Chrome CDP 严格断网离线 E2E 实测，已推送至 `origin/wip/apple-hig-batch3`。第三批 Apple HIG 升级（Step 3A + Step 3B）全部开发检查点均已就绪，下一步进入第三批独立只读复审与提 PR。
+
+1. **`static/chart-lite.js` 与 `static/kline-lite.js` 升级 Apple Stocks 十字准星 Scrubbing 与实时换肤**（`static/chart-lite.js`、`static/kline-lite.js`、`templates/report.html`、`templates/backtest.html`）：
+   - **悬停 / 触摸 Scrubbing**：绘制阶段缓存有效数据点/K 线坐标，绑定 `pointermove` / `pointerdown` / `pointerleave` / `pointercancel`（`requestAnimationFrame` 节流、`touch-action: pan-y`），二分查找最近数据点绘制 `1px` 虚线垂直准星、主题描边高亮圆点及防越界顶部读数胶囊（所有 Canvas `ctx.font` 严格 `>= 13px`），并支持 `onHover(pointOrNull)` 回调实时联动页内摘要栏；`pointerleave` 自动清除准星并恢复默认汇总。
+   - **实时 `themechange` 响应与零泄漏生命周期**：内置 `window` `themechange` / `resize` 与 `ResizeObserver` 监听，切换日/夜主题时无需刷新页面即刻重读 CSS 语义变量并重绘；完善幂等 `destroy()` 并在同 `<canvas>` 重新初始化前自动销毁旧实例，彻底杜绝 `monitor.js` 15s 轮询与顶栏软刷新监听器泄漏。
+2. **`/overview` 统一切换至本地增强版 `chart-lite.js`**（`templates/overview.html`、`static/overview.js`）：
+   - 移除 `Chart.js` 外网 CDN 脚本，改由本地 `/static/chart-lite.js?v=20261231-2` 驱动 `#equityChart`，100% 保留 `#chartSummary` 期初/期末汇总与悬停单点实时读数预览、15s 轮询与 `jx:content-refreshed` 软刷新重绘能力。
+3. **Bootstrap 5.3.3 & Bootstrap Icons 1.11.3 全量离线本地化**（`static/vendor/`、`templates/base.html`、`templates/login.html`）：
+   - 本地托管 `static/vendor/bootstrap/bootstrap.min.css`、`bootstrap.bundle.min.js`（已清理末尾悬空 `sourceMappingURL`）、`static/vendor/bootstrap-icons/bootstrap-icons.min.css` 及 `fonts/bootstrap-icons.woff2` / `.woff`。
+   - 全仓 `templates/` 与 `static/` 外网 CDN 引用计数清零（`0`），同步更新 `chart-lite.js`、`kline-lite.js`、`overview.js` 缓存版本号至 `?v=20261231-2`（保持 `monitor.js?v=20261231-1` 兼容既有测试断言）。
+4. **新增前端回归单测**（`tests/apple-hig-batch3-step3b.test.cjs`）：覆盖 `chart-lite.js` / `kline-lite.js` `pointermove` 最近点命中与 `pointerleave` 复位、`themechange` 即时重绘、`destroy()` 与同画布重初始化零监听器泄漏、`>= 13px` 字号护栏，以及全仓零 CDN 与本地 vendor 资产非空校验。
+
+## Step 3B 验证结果（2026-12-31）
+
+- **Python 全量单测**（隔离 `/tmp` SQLite 临时库与临时密钥，含 `test_ui_typography.py`、`test_frontend_safety_and_state_sync.py`、`test_phase_one.py`、`test_monitor.py`）：`Ran 421 tests in 34.724s`，`OK`。
+- **Node 全量单测**（`node --test tests/*.test.cjs`）：`tests 30, pass 30, fail 0`。
+- **发布路径与差异检查**：`python3 scripts/release_check.py` 通过；`git diff --check` 通过。
+- **隔离 `/tmp` 临时库 Headless Chrome CDP 严格断网离线 E2E 实测**（CDP `Fetch.enable` 拦截阻断一切非 `127.0.0.1` 外部请求，禁用调度器，测完已终止进程并删除 `/tmp` 临时目录）：
+  1. `/login` 与登录后全部 13 个页面：`blockedExternalCount === 0`、`failedRequestCount === 0`、`consoleErrorCount === 0`、`allHaveBootstrap === true`、`allHaveBootstrapIconsFont === true`、侧栏宽度恒定 `216px`、`maxOverflow === 0`。
+  2. `/overview`（`#equityChart`，`41,276` 非空像素）、`/report`（`#repCurveCanvas`，`92,083` 非空像素）、`/backtest`（`#btKlineCanvas` `17,884` 像素 & `#btEquityCanvas` `56,899` 像素）：全部 4 张画布 `pointermove` 均激活准星并实时更新摘要读数，`pointerleave` 完整复位，点击 `#themeToggleBtn` 即时同步重绘画布像素。
+
+## 下一步：第三批（Step 3A + Step 3B）独立只读复审与提 PR
+
+- `wip/apple-hig-batch3` 已包含第三批全部开发检查点（Step 3A + Step 3B），就绪进入独立只读复审与提交 PR。

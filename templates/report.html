@@ -100,7 +100,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/chart-lite.js?v=20261229-1"></script>
+<script src="/static/chart-lite.js?v=20261231-2"></script>
 <script>
 let _repChart = null;
 
@@ -135,25 +135,28 @@ async function loadFullReport() {
     // Cumulative curve
     if (_repChart) { _repChart.destroy(); _repChart = null; }
     const curve = r.cumulative_curve || [];
-    document.getElementById('rCurveCount').textContent = curve.length ? `${curve.length} 个交易日` : '暂无区间成交';
+    const defaultCurveSummary = curve.length ? `${curve.length} 个交易日` : '暂无区间成交';
+    const curveCountEl = document.getElementById('rCurveCount');
+    curveCountEl.textContent = defaultCurveSummary;
     const canvas = document.getElementById('repCurveCanvas');
     if (curve.length) {
-      const cs = getComputedStyle(document.documentElement);
-      const accent = cs.getPropertyValue('--accent').trim() || '#0066cc';
-      const text2 = cs.getPropertyValue('--text-2').trim() || '#6e6e73';
-      const grid = cs.getPropertyValue('--chart-grid').trim() || 'rgba(0,0,0,0.08)';
       _repChart = new Chart(canvas, {
         type: 'line',
         data: {
           labels: curve.map(p => p.label),
-          datasets: [{ label: '累计净盈亏 (USDT)', data: curve.map(p => p.net_pnl), borderColor: accent, fill: true, tension: 0.15, pointRadius: 2 }],
+          datasets: [{ label: '累计净盈亏 (USDT)', data: curve.map(p => p.net_pnl), fill: true, tension: 0.15, pointRadius: 2 }],
         },
         options: {
           responsive: true,
+          useThemeColors: true,
+          unit: 'USDT',
+          onHover: pt => {
+            curveCountEl.textContent = pt ? `${pt.label} · 累计 ${fmtMoney(pt.value, 2, true)} USDT` : defaultCurveSummary;
+          },
           plugins: { legend: { display: false } },
           scales: {
-            x: { ticks: { maxTicksLimit: 8, color: text2 }, grid: { color: grid } },
-            y: { ticks: { color: text2 }, grid: { color: grid } },
+            x: { ticks: { maxTicksLimit: 8 } },
+            y: {},
           },
         },
       });
