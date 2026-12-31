@@ -358,6 +358,17 @@
   1. `/login` 与登录后全部 13 个页面：`blockedExternalCount === 0`、`failedRequestCount === 0`、`consoleErrorCount === 0`、`allHaveBootstrap === true`、`allHaveBootstrapIconsFont === true`、侧栏宽度恒定 `216px`、`maxOverflow === 0`。
   2. `/overview`（`#equityChart`，`41,276` 非空像素）、`/report`（`#repCurveCanvas`，`92,083` 非空像素）、`/backtest`（`#btKlineCanvas` `17,884` 像素 & `#btEquityCanvas` `56,899` 像素）：全部 4 张画布 `pointermove` 均激活准星并实时更新摘要读数，`pointerleave` 完整复位，点击 `#themeToggleBtn` 即时同步重绘画布像素。
 
-## 下一步：第三批（Step 3A + Step 3B）独立只读复审与提 PR
+## 第三批独立复审阻塞修复（High-1 与 Low-1，2026-12-31）
 
-- `wip/apple-hig-batch3` 已包含第三批全部开发检查点（Step 3A + Step 3B），就绪进入独立只读复审与提交 PR。
+- **High-1（`/overview` 第 0 层风险横幅漏报真实引擎熔断策略）**（`app/routers/pages.py`、`tests/test_workspace_views.py`）：
+  - 将 `overview_page` 熔断告警过滤由 `enabled_strategies` 修正为全量 `strategies`（对齐 `app/engine.py` 熔断自动置 `enabled=False` 与 `app/risk_overview.py` 判定口径），并在 `tests/test_workspace_views.py` 新增 `test_overview_risk_banner_reports_engine_tripped_disabled_strategy_and_ignores_manual_pause` 回归单测，覆盖真实引擎熔断态（`enabled=False, consecutive_errors=5, max_consecutive_errors=5`）触发 `#overviewRiskBanner` 以及普通手动暂停（`enabled=False, consecutive_errors=0`）不误报。
+- **Low-1（`/backtest` 软刷新未销毁旧图表实例与监听幂等保护）**（`templates/backtest.html`、`tests/apple-hig-batch3-step3b.test.cjs`）：
+  - 新增 `disposeBacktestCharts()` 与 `onBacktestContentRefreshed()`（通过 `window._onBacktestContentRefreshed` 保证监听注册幂等不重复累积），在 `jx:content-refreshed` 触发时立即销毁 `_klineChart` 与 `_eqChart` 释放全局/画布监听及 `ResizeObserver`；在 `tests/apple-hig-batch3-step3b.test.cjs` 新增软刷新销毁与单监听器计数回归单测。
+- **复审修复后全量验证**：
+  - Python 全量单测：`Ran 422 tests in 31.022s`，`OK`。
+  - Node 全量单测：`node --test tests/*.test.cjs` -> `tests 31, pass 31, fail 0`。
+  - 发布路径与空白检查：`python3 scripts/release_check.py` 与 `git diff --check` 通过。
+
+## 下一步：第三批（Step 3A + Step 3B + 复审修复）终验与提 PR
+
+- `wip/apple-hig-batch3` 已完成第三批全部开发与复审阻塞修复，待提 PR 合并至 `main`。

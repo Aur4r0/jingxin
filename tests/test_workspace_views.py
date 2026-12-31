@@ -230,3 +230,30 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.text.count('class="jx-log-record"'),20)
         self.assertEqual(self.client.get('/logs?strategy_id=not-an-id').status_code,400)
+
+    def test_overview_risk_banner_reports_engine_tripped_disabled_strategy_and_ignores_manual_pause(self):
+        # Manually paused strategy (enabled=False, consecutive_errors=0) must NOT trigger tripped banner
+        paused = Strategy(
+            id=2, name='手动暂停策略', enabled=False, use_ai=False,
+            prompt_template='test', symbols_json='["ETH-USDT-SWAP"]',
+            consecutive_errors=0, max_consecutive_errors=5,
+        )
+        self.db.add(paused)
+        self.db.commit()
+        html_paused = self.client.get('/overview').text
+        self.assertNotIn('id="overviewRiskBanner"', html_paused)
+        self.assertNotIn('已达连续报错熔断阈值', html_paused)
+
+        # Real engine-tripped strategy: engine disables it (enabled=False) when consecutive_errors >= max_consecutive_errors
+        tripped = Strategy(
+            id=3, name='真实熔断策略Alpha', enabled=False, use_ai=False,
+            prompt_template='test', symbols_json='["SOL-USDT-SWAP"]',
+            consecutive_errors=5, max_consecutive_errors=5,
+        )
+        self.db.add(tripped)
+        self.db.commit()
+        html_tripped = self.client.get('/overview').text
+        self.assertIn('id="overviewRiskBanner"', html_tripped)
+        self.assertIn('1 个策略已达连续报错熔断阈值', html_tripped)
+        self.assertIn('真实熔断策略Alpha', html_tripped)
+        self.assertNotIn('手动暂停策略', html_tripped.split('id="overviewRiskBanner"', 1)[1].split('</section>', 1)[0])

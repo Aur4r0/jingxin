@@ -495,14 +495,11 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
 
     strategy_names = {s.id: s.name for s in strategies}
     enabled_strategies = [s for s in strategies if bool(s.enabled)]
-    tripped_enabled = [
-        s for s in enabled_strategies
+    tripped_strategies = [
+        s for s in strategies
         if int(getattr(s, "consecutive_errors", 0) or 0) >= max(1, int(getattr(s, "max_consecutive_errors", 5) or 5))
     ]
-    tripped_all_count = sum(
-        1 for s in strategies
-        if int(getattr(s, "consecutive_errors", 0) or 0) >= max(1, int(getattr(s, "max_consecutive_errors", 5) or 5))
-    )
+    tripped_all_count = len(tripped_strategies)
     critical_logs = [
         lg for lg in logs
         if (getattr(lg, "execution_status", "") or "").strip().upper() in ("PROTECTION_FAILED", "UNKNOWN")
@@ -516,11 +513,11 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
             "href": "/risk",
             "action_label": "前往风控中心",
         })
-    if tripped_enabled:
-        names_preview = "、".join(s.name for s in tripped_enabled[:3]) + (" 等" if len(tripped_enabled) > 3 else "")
+    if tripped_strategies:
+        names_preview = "、".join(s.name for s in tripped_strategies[:3]) + (" 等" if len(tripped_strategies) > 3 else "")
         overview_alerts.append({
             "kind": "negative",
-            "title": f"{len(tripped_enabled)} 个启用策略已达连续报错熔断阈值",
+            "title": f"{len(tripped_strategies)} 个策略已达连续报错熔断阈值",
             "detail": f"涉及策略：{names_preview}，请核查异常原因并决定是否重置。",
             "href": "/risk",
             "action_label": "查看风控护栏",

@@ -322,3 +322,103 @@ test('templates have zero external CDN references and local vendor assets exist 
   const bsBundle = fs.readFileSync('static/vendor/bootstrap/bootstrap.bundle.min.js', 'utf8');
   assert.equal(bsBundle.includes('sourceMappingURL'), false, 'bootstrap.bundle.min.js should not have dangling sourceMappingURL');
 });
+
+test('/backtest disposes _klineChart and _eqChart on jx:content-refreshed with idempotent listener registration', () => {
+  const html = fs.readFileSync('templates/backtest.html', 'utf8');
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>\s*\{%\s*endblock\s*%\}/);
+  assert.ok(scriptMatch, 'backtest.html should contain inline script block');
+
+  const winListeners = new Map();
+  let klineDestroyed = 0;
+  let eqDestroyed = 0;
+
+  const makeEl = () => ({
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    style: {},
+    options: [],
+    scrollIntoView() {},
+  });
+
+  const elements = new Map();
+  const getEl = id => {
+    if (!elements.has(id)) elements.set(id, makeEl());
+    return elements.get(id);
+  };
+
+  const sandbox = {
+    console,
+    URLSearchParams,
+    Array,
+    Object,
+    Math,
+    Number,
+    String,
+    escapeHtml: s => String(s ?? ''),
+    fmtMoney: v => String(v),
+    fmtPct: v => String(v),
+    showToast() {},
+    setLoading() {},
+    api: async () => ({ docs: [] }),
+    location: { search: '' },
+    document: {
+      getElementById: getEl,
+    },
+    KlineLite: class {
+      constructor() {}
+      destroy() { klineDestroyed++; }
+    },
+    Chart: class {
+      constructor() {}
+      destroy() { eqDestroyed++; }
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (winListeners.has(type)) winListeners.get(type).delete(fn);
+    },
+    dispatchEvent(type) {
+      const set = winListeners.get(type);
+      if (set) for (const fn of Array.from(set)) fn({ type });
+    },
+  };
+  sandbox.window = sandbox;
+
+  // Evaluate script once and render a backtest result mounting both charts
+  vm.runInNewContext(scriptMatch[1], sandbox);
+  sandbox.renderBacktestResult({
+    symbol: 'BTC-USDT-SWAP',
+    timeframe: '15m',
+    net_pnl: 10,
+    return_pct: 1,
+    final_equity: 1010,
+    total_trades: 1,
+    win_trades: 1,
+    loss_trades: 0,
+    win_rate_pct: 100,
+    max_drawdown_pct: 0,
+    profit_factor: 2,
+    sharpe_ratio: 1,
+    bars_tested: 10,
+    candles_preview: [[1700000000000, 100, 105, 99, 104, 1]],
+    equity_curve: [{ equity: 1000 }, { equity: 1010 }],
+    trades: [],
+    assumptions: [],
+  });
+
+  // Trigger soft refresh: both charts must be destroyed cleanly
+  sandbox.dispatchEvent('jx:content-refreshed');
+  assert.equal(klineDestroyed, 1, 'kline chart must be destroyed on jx:content-refreshed');
+  assert.equal(eqDestroyed, 1, 'equity chart must be destroyed on jx:content-refreshed');
+
+  // Second soft refresh without re-rendering must not double-destroy
+  sandbox.dispatchEvent('jx:content-refreshed');
+  assert.equal(klineDestroyed, 1);
+  assert.equal(eqDestroyed, 1);
+
+  // Listener count for jx:content-refreshed must remain 1
+  assert.equal(winListeners.get('jx:content-refreshed').size, 1);
+});

@@ -379,8 +379,23 @@ function applyBacktestQueryPrefill() {
   }
 }
 
+function disposeBacktestCharts() {
+  if (_klineChart) { _klineChart.destroy(); _klineChart = null; }
+  if (_eqChart) { _eqChart.destroy(); _eqChart = null; }
+}
+
+function onBacktestContentRefreshed() {
+  disposeBacktestCharts();
+  applyBacktestQueryPrefill();
+  loadDocPresets();
+}
+
 applyBacktestQueryPrefill();
-window.addEventListener('jx:content-refreshed', applyBacktestQueryPrefill);
+if (window._onBacktestContentRefreshed) {
+  window.removeEventListener('jx:content-refreshed', window._onBacktestContentRefreshed);
+}
+window._onBacktestContentRefreshed = onBacktestContentRefreshed;
+window.addEventListener('jx:content-refreshed', onBacktestContentRefreshed);
 loadDocPresets();
 loadRuns();
 </script>
