@@ -343,6 +343,28 @@ async function deleteRun(id) {
   }
 }
 
+function applyBacktestQueryPrefill() {
+  const params = new URLSearchParams(window.location.search || '');
+  const ex = (params.get('exchange') || '').trim().toLowerCase();
+  const sym = (params.get('symbol') || '').trim().toUpperCase();
+  const tf = (params.get('timeframe') || '').trim();
+  const exEl = document.getElementById('btExchange');
+  const symEl = document.getElementById('btSymbol');
+  const tfEl = document.getElementById('btTimeframe');
+  if (exEl && ['okx', 'binance', 'bybit'].includes(ex)) {
+    exEl.value = ex;
+  }
+  if (symEl && /^[A-Z0-9._/-]{2,40}$/.test(sym)) {
+    symEl.value = sym;
+  }
+  if (tfEl && tf) {
+    const matched = Array.from(tfEl.options || []).some(o => o.value === tf);
+    if (matched) tfEl.value = tf;
+  }
+}
+
+applyBacktestQueryPrefill();
+window.addEventListener('jx:content-refreshed', applyBacktestQueryPrefill);
 loadDocPresets();
 loadRuns();
 </script>

@@ -32,7 +32,7 @@
   }
   function drawChart(){if(window.renderTradeChart)window.renderTradeChart();const node=document.getElementById('monitorChartData');if(!node || !window.renderOverviewChart)return;const data=JSON.parse(node.textContent).map(d=>({time:d.time || d.timestamp+(d.timestamp.endsWith('Z')?'':'Z'),equity:d.equity ?? d.total_equity}));renderOverviewChart(data);}
   function schedule(){clearTimeout(timer);if(!disposed && auto && auto.checked && !document.hidden)timer=setTimeout(()=>refresh(false),interval);}
-  function busy(){const hasSelection=typeof window!=='undefined'&&typeof window.getSelection==='function'&&String(window.getSelection()||'').trim().length>0;return hasSelection || !!document.querySelector('dialog[open],.modal.show,#monitorContent button[data-orig-text]:disabled,#syncFills:disabled,#syncBtn:disabled,#monitorContent details.jx-position-record[open],#monitorContent details.jx-log-record[open],#monitorContent details.jx-note[open],#monitorContent details.tdb-fill[open],#monitorContent details.tdb-method[open],#monitorContent details.tdb-legacy-record[open]') || document.querySelector('#monitorContent')?.contains(document.activeElement);}
+  function busy(){const hasSelection=typeof window!=='undefined'&&typeof window.getSelection==='function'&&String(window.getSelection()||'').trim().length>0;return hasSelection || !!document.querySelector('dialog[open],.modal.show,.jx-inspector.is-open,#monitorContent button[data-orig-text]:disabled,#syncFills:disabled,#syncBtn:disabled,#monitorContent details.jx-position-record[open],#monitorContent details.jx-log-record[open],#monitorContent details.jx-note[open],#monitorContent details.tdb-fill[open],#monitorContent details.tdb-method[open],#monitorContent details.tdb-legacy-record[open]') || document.querySelector('#monitorContent')?.contains(document.activeElement);}
   async function refresh(manual=false){
     if(disposed || !toolbar || inFlight || document.hidden || (!manual && busy())){schedule();return;}
     clearTimeout(timer);
@@ -54,6 +54,7 @@
       if(busy())return;
       if(window.disposeOverviewChart)window.disposeOverviewChart();
       document.getElementById('monitorContent').replaceChildren(...next.childNodes);
+      if(typeof window.initSegmentedControls==='function')window.initSegmentedControls();
       if(typeof window.refreshSystemConfigReadOnly==='function')window.refreshSystemConfigReadOnly();
       else if(typeof window.syncEnvironmentBadges==='function')window.syncEnvironmentBadges();
       refreshRuntime();lastRead=new Date();failed=false;error.hidden=true;markRecordAge();

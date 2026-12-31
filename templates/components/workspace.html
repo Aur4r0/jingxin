@@ -6,3 +6,47 @@
 {% macro status(label, kind='neutral') -%}<span class="jx-status {{ kind }}">{{ label }}</span>{%- endmacro %}
 {% macro monitor(seconds=30) -%}<div class="monitor-toolbar" data-monitor-interval="{{ seconds }}"><label class="monitor-toggle"><input id="monitorAuto" type="checkbox" checked> 自动刷新 · {{ seconds }} 秒</label><span id="monitorStatus" role="status" aria-live="polite">已显示本次页面数据</span><button id="monitorRefresh" type="button" class="btn btn-sm btn-outline-secondary">刷新数据</button></div><div id="monitorError" class="monitor-error" role="alert" hidden></div>{%- endmacro %}
 {% macro pager(page, pages, total, prev, next) -%}<nav class="jx-pagination" aria-label="记录分页"><span>共 {{ total }} 条 · {{ page }} / {{ pages }} 页</span><div>{% if page > 1 %}<a class="btn btn-sm btn-outline-secondary" href="{{ prev }}">上一页</a>{% else %}<button class="btn btn-sm btn-outline-secondary" disabled>上一页</button>{% endif %}{% if page < pages %}<a class="btn btn-sm btn-outline-secondary" href="{{ next }}">下一页</a>{% else %}<button class="btn btn-sm btn-outline-secondary" disabled>下一页</button>{% endif %}</div></nav>{%- endmacro %}
+{% macro prompt_variables(target_id='promptTemplate') -%}
+{% set var_items = [
+  ('{symbol}', '交易对名称'),
+  ('{timeframe}', 'K 线周期'),
+  ('{current_time}', '当前时间'),
+  ('{current_price}', '当前最新价'),
+  ('{klines}', '最近 K 线数据'),
+  ('{bb_upper}', '布林带上轨'),
+  ('{bb_middle}', '布林带中轨'),
+  ('{bb_lower}', '布林带下轨'),
+  ('{bb_position}', '布林带位置 (0-100)'),
+  ('{bb_width_pct}', '布林带宽度 (%)'),
+  ('{rsi}', 'RSI(14) 指标'),
+  ('{macd}', 'MACD 值'),
+  ('{macd_signal}', 'MACD 信号线'),
+  ('{macd_histogram}', 'MACD 柱状图'),
+  ('{macd_cross}', 'MACD 金叉/死叉状态'),
+  ('{avg_volume}', '成交量均值'),
+  ('{last_volume}', '最新成交量'),
+  ('{volume_change}', '成交量变化'),
+  ('{volume_trend}', '成交量趋势'),
+  ('{volume_ratio}', '成交量放量比'),
+  ('{upper_shadow_ratio}', '上影线/实体比例'),
+  ('{lower_shadow_ratio}', '下影线/实体比例'),
+  ('{trend_20}', '20 根趋势判断'),
+  ('{change_20_pct}', '20 根涨跌幅 (%)'),
+  ('{equity}', '账户总权益 (USDT)'),
+  ('{available_balance}', '账户可用余额 (USDT)'),
+  ('{account_balance}', '账户权益别名'),
+  ('{position_info}', '当前该币种持仓'),
+  ('{position_notional_usdt}', '本策略名义金额 (USDT)'),
+  ('{indicators}', '全量指标 JSON'),
+] %}
+<div class="jx-var-pills-wrap" data-var-target="{{ target_id }}">
+  <div class="jx-var-pills-head">
+    <span>点击插入可用变量（单一事实源 · 共 {{ var_items|length }} 项）</span>
+  </div>
+  <div class="jx-var-pills" role="group" aria-label="可用提示词变量">
+    {% for token, desc in var_items %}
+    <button type="button" class="jx-var-pill" data-var="{{ token }}" title="{{ desc }}">{{ token }}</button>
+    {% endfor %}
+  </div>
+</div>
+{%- endmacro %}

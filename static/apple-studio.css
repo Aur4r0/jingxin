@@ -418,6 +418,8 @@ html[data-env="live"] .pp-topbar {
   .jx-cmdk,
   .jx-cmdk-trigger,
   .jx-cmdk-item,
+  .jx-inspector,
+  .jx-inspector-backdrop,
   .btn.is-shortcut-active {
     transition: none !important;
     animation: none !important;
@@ -1373,5 +1375,887 @@ body:has(.login-layout) {
     gap: 16px;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+}
+
+/* 持仓页内弹簧分段筛选工具条 */
+.jx-positions-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+}
+
+.jx-positions-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.jx-positions-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* macOS Inspector 右侧详情抽屉 */
+.jx-inspector-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1030;
+  background: rgba(0, 0, 0, 0.24);
+  transition: opacity 0.22s ease;
+}
+
+.jx-inspector-backdrop[hidden] {
+  display: none;
+}
+
+.jx-inspector {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1040;
+  width: min(520px, 46vw);
+  max-width: 100vw;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--text-0);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -16px 0 48px rgba(0, 0, 0, 0.22);
+  transform: translate3d(100%, 0, 0);
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 260ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 260ms;
+}
+
+.jx-inspector.is-open {
+  transform: translate3d(0, 0, 0);
+  visibility: visible;
+  pointer-events: auto;
+  transition: transform 260ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 0s;
+}
+
+.jx-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.jx-inspector-head-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.jx-inspector-eyebrow {
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.jx-inspector-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--fs-section);
+  font-weight: 600;
+  color: var(--text-0);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.jx-inspector-subtitle {
+  font-size: var(--fs-control);
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.jx-inspector-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.jx-inspector-icon-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+}
+
+.jx-inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.jx-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.jx-inspector-section-title {
+  margin: 0;
+  font-size: var(--fs-control);
+  font-weight: 600;
+  color: var(--text-0);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.jx-inspector-badge-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.jx-inspector-code-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  color: var(--text-1);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.jx-inspector-desc {
+  margin: 0;
+  font-size: var(--fs-control);
+  color: var(--text-1);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.jx-inspector-callout {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--fs-control);
+}
+
+.jx-inspector-callout.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+
+.jx-inspector-callout.is-warning {
+  border-color: color-mix(in srgb, var(--warning) 42%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+}
+
+.jx-inspector-callout strong {
+  color: var(--text-0);
+  font-size: var(--fs-control);
+}
+
+.jx-inspector-callout p {
+  margin: 0;
+  color: var(--text-1);
+  line-height: 1.6;
+}
+
+.jx-inspector-callout-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.jx-inspector-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+  margin: 0;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.jx-inspector-kv-item {
+  min-width: 0;
+}
+
+.jx-inspector-kv dt {
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  color: var(--text-2);
+  margin-bottom: 3px;
+}
+
+.jx-inspector-kv dd {
+  margin: 0;
+  font-size: var(--fs-control);
+  color: var(--text-0);
+  overflow-wrap: anywhere;
+}
+
+.jx-inspector-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.jx-inspector-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.jx-inspector-copy-btn {
+  padding: 3px 10px;
+  font-size: var(--fs-caption);
+}
+
+.jx-inspector-prose {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  font-size: var(--fs-control);
+  color: var(--text-0);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.jx-inspector-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-0);
+  font-size: var(--fs-caption);
+  line-height: 1.6;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.jx-inspector-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.jx-inspector-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+}
+
+.jx-inspector-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 767.98px) {
+  .jx-inspector {
+    width: 100vw;
+    border-left: 0;
+    box-shadow: none;
+  }
+  .jx-inspector-kv {
+    grid-template-columns: 1fr;
+  }
+  .jx-positions-toolbar {
+    padding: 10px 12px;
+  }
+  .jx-positions-toolbar-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+/* Step 2B: 策略编辑 7:5 双栏 Studio 工作台 + Apple Wallet 试算卡 + 可点击变量胶囊 */
+.jx .jx-strategy-studio-shell {
+  max-width: 1360px;
+}
+
+.jx-strategy-studio {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.jx-studio-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.jx-studio-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 22px 24px;
+}
+
+.jx-studio-card .strategy-section {
+  padding-bottom: 0;
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+
+.jx-studio-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.jx-studio-card-head h2 {
+  margin: 0;
+  font-size: var(--fs-section);
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.jx-studio-step-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.jx-studio-aside {
+  min-width: 0;
+  position: sticky;
+  top: 72px;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Apple Wallet 资金与风险实时试算卡 */
+.jx-wallet-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-card);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.jx-wallet-card.is-live {
+  border-left-color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--border));
+}
+
+.jx-wallet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.jx-wallet-title {
+  margin: 0;
+  font-size: var(--fs-section);
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.jx-wallet-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.jx-wallet-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.jx-wallet-metric {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.jx-wallet-metric-label {
+  display: block;
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+  margin-bottom: 4px;
+}
+
+.jx-wallet-metric-val {
+  display: block;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-0);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.jx-wallet-metric-val.is-danger {
+  color: var(--danger);
+}
+
+.jx-wallet-formula {
+  margin: 0;
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.jx-wallet-disclaimer {
+  margin: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+/* 副驾下卡：纯规则摘要 / AI 概览 */
+.jx-copilot-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.jx-copilot-card h3 {
+  margin: 0;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text-0);
+}
+
+.jx-copilot-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--fs-control);
+  color: var(--text-1);
+  line-height: 1.55;
+}
+
+.jx-copilot-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: var(--fs-control);
+}
+
+.jx-copilot-kv span {
+  color: var(--text-2);
+}
+
+.jx-copilot-kv strong {
+  color: var(--text-0);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 副驾底部保存与快捷回测动作卡 */
+.jx-studio-actions-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.jx-studio-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.jx-studio-actions-row .btn-primary {
+  flex: 1;
+}
+
+.jx-studio-backtest-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: var(--fs-control);
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.jx-studio-backtest-link:hover {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  color: var(--accent);
+}
+
+/* 单一事实源可点击变量胶囊 */
+.jx-var-pills-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.jx-var-pills-head {
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.jx-var-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.jx-var-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-0);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--fs-caption);
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.jx-var-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.jx-var-pill:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+.jx-sizing-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 1023.98px) {
+  .jx-strategy-studio {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .jx-studio-aside {
+    position: static;
+    top: auto;
+  }
+  .jx-studio-card {
+    padding: 18px 16px;
+  }
+}
+
+@media (max-width: 575.98px) {
+  .jx-wallet-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .jx-sizing-mode-bar .jx-segmented {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .jx-sizing-mode-bar .jx-segmented-opt {
+    padding: 6px 8px;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.3;
+  }
+}
+
+/* Step 2C: /settings macOS System Settings 左目录右面板双栏布局 + 密钥可见性切换 */
+.jx .jx-settings-shell {
+  max-width: 1160px;
+}
+
+.jx-settings-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.jx-settings-nav {
+  position: sticky;
+  top: 72px;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  min-width: 0;
+}
+
+.jx-settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--fs-control);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.jx-settings-nav-item:hover {
+  background: var(--surface-2);
+  color: var(--text-0);
+}
+
+.jx-settings-nav-item:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+.jx-settings-nav-item.is-active,
+.jx-settings-nav-item[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.jx-settings-nav-item > i {
+  font-size: 16px;
+  flex-shrink: 0;
+}
+
+.jx-settings-nav-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.jx-settings-nav-label {
+  font-size: var(--fs-control);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jx-settings-nav-meta {
+  font-size: var(--fs-caption);
+  font-weight: 400;
+  color: var(--text-2);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jx-settings-nav-item.is-active .jx-settings-nav-meta {
+  color: var(--accent);
+}
+
+.jx-settings-dirty-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 22%, transparent);
+  flex-shrink: 0;
+}
+
+.jx-settings-dirty-dot[hidden] {
+  display: none;
+}
+
+.jx-settings-panels {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.jx-settings-panel {
+  padding: 22px 24px;
+  min-width: 0;
+}
+
+.jx-settings-panel[hidden] {
+  display: none !important;
+}
+
+.jx-settings-panel .card {
+  border: 0;
+  background: transparent;
+  margin-bottom: 16px !important;
+}
+
+.jx-settings-panel .card-header {
+  display: none;
+}
+
+.jx-settings-panel .card-body {
+  padding: 0;
+}
+
+.jx-secret-toggle {
+  font-size: var(--fs-caption);
+  color: var(--text-1);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  padding: 6px 12px;
+  border-radius: 0;
+  white-space: nowrap;
+}
+
+.input-group > .jx-secret-toggle:last-child {
+  border-top-right-radius: var(--radius-control);
+  border-bottom-right-radius: var(--radius-control);
+}
+
+.jx-secret-toggle:hover,
+.jx-secret-toggle[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (pointer: coarse) {
+  .jx-secret-toggle,
+  .jx-settings-nav-item {
+    min-height: 44px;
+  }
+  .jx-secret-toggle {
+    min-width: 48px;
+  }
+}
+
+@media (max-width: 959.98px) {
+  .jx-settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .jx-settings-nav {
+    position: static;
+    top: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 6px;
+    padding: 6px;
+  }
+  .jx-settings-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .jx-settings-nav-item {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 8px 12px;
+    border-radius: var(--radius-pill);
+  }
+  .jx-settings-nav-meta {
+    display: none;
+  }
+  .jx-settings-panel {
+    padding: 18px 16px;
   }
 }
