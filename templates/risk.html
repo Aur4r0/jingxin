@@ -58,7 +58,13 @@
       <h2>持仓敞口集中度 <small>按名义敞口排序</small></h2>
       <span id="snapTime">—</span>
     </div>
-    <div id="concentrationBox"><div class="jx-empty"><strong>读取中…</strong></div></div>
+    <div id="concentrationBox" class="jx-cls-risk-box">
+      <div class="jx-skeleton-stack" aria-hidden="true">
+        <div class="jx-skeleton jx-skeleton-row"></div>
+        <div class="jx-skeleton jx-skeleton-row"></div>
+        <div class="jx-skeleton jx-skeleton-row is-short"></div>
+      </div>
+    </div>
   </section>
 
   <section class="jx-panel">
@@ -66,7 +72,13 @@
       <h2>近期风控拦截与异常 <small>最近 15 条</small></h2>
       <a href="/logs">查看完整运行记录</a>
     </div>
-    <div id="alertsBox"><div class="jx-empty"><strong>读取中…</strong></div></div>
+    <div id="alertsBox" class="jx-cls-risk-box">
+      <div class="jx-skeleton-stack" aria-hidden="true">
+        <div class="jx-skeleton jx-skeleton-row"></div>
+        <div class="jx-skeleton jx-skeleton-row"></div>
+        <div class="jx-skeleton jx-skeleton-row is-short"></div>
+      </div>
+    </div>
   </section>
 </div>
 
@@ -75,7 +87,7 @@
     <h2>策略风控护栏与熔断状态 <small>单策略阈值与连续异常计数</small></h2>
     <a href="/strategies">前往策略管理</a>
   </div>
-  <div class="table-responsive">
+  <div class="table-responsive jx-cls-guards-wrap">
     <table class="table align-middle mb-0">
       <thead>
         <tr>
@@ -90,7 +102,9 @@
         </tr>
       </thead>
       <tbody id="guardsBody">
-        <tr><td colspan="8" class="text-center text-muted py-4">读取中…</td></tr>
+        <tr class="jx-skeleton-tr"><td colspan="8"><div class="jx-skeleton jx-skeleton-line"></div></td></tr>
+        <tr class="jx-skeleton-tr"><td colspan="8"><div class="jx-skeleton jx-skeleton-line"></div></td></tr>
+        <tr class="jx-skeleton-tr"><td colspan="8"><div class="jx-skeleton jx-skeleton-line is-short"></div></td></tr>
       </tbody>
     </table>
   </div>
@@ -161,6 +175,63 @@ function formatEnvLabel(env) {
   if (v === 'demo' || v === 'sim') return '模拟盘';
   return '未知环境';
 }
+
+function formatDataValidityLabel(code) {
+  const key = String(code || '').trim().toUpperCase();
+  const map = {
+    VALID: '有效',
+    STALE: '已过期',
+    UNKNOWN: '未确认',
+    MISSING_SYNC: '未同步',
+    SYNC_FAILED: '同步失败',
+    SCOPE_MISMATCH: '来源不匹配',
+    NO_POSITIONS: '已确认空仓',
+    CONFIRMED: '已确认',
+    PARTIAL: '部分缺失',
+  };
+  return map[key] || '未确认';
+}
+
+function formatHealthLabel(label, status) {
+  if (label && String(label).trim()) {
+    return String(label).replace(/\s*\(\s*([A-Z_]{3,})\s*\)/g, (_, code) => `（${formatDataValidityLabel(code)}）`);
+  }
+  const key = String(status || '').trim().toUpperCase();
+  const map = {
+    NORMAL: '正常',
+    WARNING: '警告',
+    STALE: '数据过期',
+    UNKNOWN: '状态未知',
+    MANUAL_REQUIRED: '需要人工处理',
+    CIRCUIT_BROKEN: '已熔断',
+  };
+  return map[key] || '—';
+}
+
+function formatAccountMasked(acct) {
+  const raw = String(acct || '').trim();
+  if (!raw || raw.toUpperCase() === 'UNKNOWN') return '未配置账户';
+  return raw;
+}
+
+function formatExecStatusLabel(code) {
+  const key = String(code || '').trim().toUpperCase();
+  const map = {
+    PROTECTION_FAILED: '保护单失败',
+    UNKNOWN: '状态未知',
+    RISK_REJECTED: '风控拦截',
+    DATA_ERROR: '数据异常',
+    AI_ERROR: 'AI 异常',
+    ORDER_FAILED: '下单失败',
+    PARTIAL_SUCCESS: '部分成交',
+  };
+  return map[key] || (code || '异常');
+}
+
+window.formatDataValidityLabel = formatDataValidityLabel;
+window.formatHealthLabel = formatHealthLabel;
+window.formatAccountMasked = formatAccountMasked;
+window.formatExecStatusLabel = formatExecStatusLabel;
 
 function envStatusKind(env) {
   const v = String(env || '').trim().toLowerCase();
@@ -258,28 +329,28 @@ async function loadRisk() {
     if (!r.today_pnl_confirmed) {
       pnlEl.textContent = '未同步';
       pnlEl.className = 'jx-number negative';
-      document.getElementById('mTodayPnlPct').textContent = r.today_pnl_unknown_reason || '账本未同步或不可信（不显示为零，Fail Closed）';
+      document.getElementById('mTodayPnlPct').textContent = r.today_pnl_unknown_reason || '账本未同步或不可信（不显示为零，保守拒单）';
     } else {
       const pnlVal = Number(r.today_net_pnl || 0);
-      pnlEl.textContent = `${pnlVal > 0 ? '+' : ''}${pnlVal} U`;
+      pnlEl.textContent = `${fmtMoney(pnlVal, 2, true)} U`;
       pnlEl.className = 'jx-number ' + (pnlVal > 0 ? 'positive' : pnlVal < 0 ? 'negative' : 'neutral');
-      const pctText = r.today_pnl_pct_confirmed ? `${r.today_pnl_pct}%` : '—';
+      const pctText = r.today_pnl_pct_confirmed ? fmtPct(r.today_pnl_pct, 2, true) : '—';
       document.getElementById('mTodayPnlPct').textContent = r.equity_known
-        ? `占账户权益 ${pctText} · 权益 ${r.equity} U · 杠杆 ${r.effective_leverage}x`
+        ? `占账户权益 ${pctText} · 权益 ${fmtMoney(r.equity, 2)} U · 杠杆 ${fmtMoney(r.effective_leverage, 2)}x`
         : '权益快照未知（请先同步账户）';
     }
 
     const healthEl = document.getElementById('mHealth');
-    healthEl.textContent = r.health_label || r.health_status || '—';
+    healthEl.textContent = formatHealthLabel(r.health_label, r.health_status);
     healthEl.className = 'jx-number ' + (r.health_status === 'NORMAL' ? 'positive' : (['CIRCUIT_BROKEN', 'MANUAL_REQUIRED', 'UNKNOWN'].includes(r.health_status) ? 'negative' : 'neutral'));
-    document.getElementById('mScope').textContent = `${(r.exchange || ex).toUpperCase()} · ${formatEnvLabel(r.environment)} · ${r.account_id_masked || 'UNKNOWN'} · 数据:${r.data_validity}`;
+    document.getElementById('mScope').textContent = `${(r.exchange || ex).toUpperCase()} · ${formatEnvLabel(r.environment)} · ${formatAccountMasked(r.account_id_masked)} · 数据：${formatDataValidityLabel(r.data_validity)}`;
 
     const posCountText = r.positions_source_confirmed === true ? String(r.open_positions_count) : '未知';
     document.getElementById('mPositions').textContent = `${posCountText} / ${r.unknown_orders_count || 0} / ${r.unprotected_positions_count}`;
-    document.getElementById('mUnprotected').textContent = `挂单 ${r.pending_entry_orders_count || 0} · 硬杠杆上限 ${r.hard_leverage_cap}x · 对账:${(r.last_reconciliation && r.last_reconciliation.time) || '—'}`;
+    document.getElementById('mUnprotected').textContent = `挂单 ${r.pending_entry_orders_count || 0} · 硬杠杆上限 ${r.hard_leverage_cap}x · 对账：${(r.last_reconciliation && r.last_reconciliation.time) || '—'}`;
 
     document.getElementById('mStrategies').textContent = `${r.enabled_strategies_count} / ${r.total_strategies_count}`;
-    document.getElementById('mTripped').textContent = `熔断 ${r.tripped_strategies_count} 个 · 风险预占 ${r.reserved_notional_usdt || 0} U`;
+    document.getElementById('mTripped').textContent = `熔断 ${r.tripped_strategies_count} 个 · 风险预占 ${fmtMoney(r.reserved_notional_usdt || 0, 2)} U`;
 
     document.getElementById('snapTime').textContent = `权益快照：${r.snapshot_time}`;
 
@@ -302,13 +373,13 @@ async function loadRisk() {
         const pnlVal = Number(p.unrealized_pnl || 0);
         const unknownLabel = p.unrealized_pnl_status === 'STALE' ? '已过期' : '未确认';
         const pnlHtml = pnlKnown
-          ? `<span class="jx-number ${pnlVal > 0 ? 'positive' : pnlVal < 0 ? 'negative' : 'neutral'}">${pnlVal > 0 ? '+' : ''}${escapeHtml(pnlVal)} U</span>`
+          ? `<span class="jx-number ${pnlVal > 0 ? 'positive' : pnlVal < 0 ? 'negative' : 'neutral'}">${escapeHtml(fmtMoney(pnlVal, 2, true))} U</span>`
           : `<span class="jx-number neutral">${unknownLabel}</span>`;
         return `
         <div class="jx-compact-row">
           <div>
             <strong>${escapeHtml(p.symbol)} · ${p.side === 'long' ? '多' : '空'} ${escapeHtml(p.leverage)}x</strong>
-            <small>${escapeHtml((p.exchange || '').toUpperCase())} · ${escapeHtml(formatEnvLabel(p.environment))} · 估算名义 ${escapeHtml(p.notional_est)} U（占比 ${escapeHtml(p.share_pct)}%）· 保证金 ${escapeHtml(p.margin)} U</small>
+            <small>${escapeHtml((p.exchange || '').toUpperCase())} · ${escapeHtml(formatEnvLabel(p.environment))} · 估算名义 ${escapeHtml(fmtMoney(p.notional_est, 2))} U（占比 ${escapeHtml(fmtPct(p.share_pct, 1))}）· 保证金 ${escapeHtml(fmtMoney(p.margin, 2))} U</small>
           </div>
           <div>
             ${pnlHtml}
@@ -326,7 +397,7 @@ async function loadRisk() {
       alertsEl.innerHTML = r.recent_alerts.map(a => `
         <div class="jx-compact-row">
           <div>
-            <strong>${escapeHtml(a.strategy_name)} · ${escapeHtml(a.symbol)}${a.needs_manual_attention ? ` <span class="jx-status negative">${escapeHtml(a.severity_label || a.execution_status)}</span>` : ''}</strong>
+            <strong>${escapeHtml(a.strategy_name)} · ${escapeHtml(a.symbol)}${a.needs_manual_attention ? ` <span class="jx-status negative">${escapeHtml(a.severity_label || formatExecStatusLabel(a.execution_status))}</span>` : ''}</strong>
             <small>${escapeHtml(a.message)}</small>
           </div>
           <div><small>${escapeHtml(a.time)}</small></div>
@@ -344,7 +415,7 @@ async function loadRisk() {
         if (g.daily_loss_protection_active === false) {
           dailyLossHtml = '<span class="jx-status warning">已关闭 · 无日亏保护</span>';
         } else if (g.max_daily_loss_pct > 0) {
-          dailyLossHtml = `${escapeHtml(g.max_daily_loss_pct)}%`;
+          dailyLossHtml = escapeHtml(fmtPct(g.max_daily_loss_pct, 2));
         } else {
           dailyLossHtml = '<span class="jx-status neutral">已启用（账本校验生效）</span>';
         }
@@ -352,7 +423,7 @@ async function loadRisk() {
           <tr>
             <td><strong>${escapeHtml(g.name)}</strong><br><small class="jx-muted">${escapeHtml(g.mode)} · ${escapeHtml(g.timeframe)} · <span class="jx-status ${envStatusKind(g.execution_environment)}">${escapeHtml((g.exchange || 'okx').toUpperCase())} · ${escapeHtml(formatEnvLabel(g.execution_environment))}</span></small></td>
             <td><span class="jx-status ${g.enabled ? 'positive' : 'neutral'}">${g.enabled ? '运行中' : '已暂停'}</span></td>
-            <td class="jx-num">${escapeHtml(g.position_usdt)} U · ${escapeHtml(g.leverage)}x</td>
+            <td class="jx-num">${escapeHtml(fmtMoney(g.position_usdt, 2))} U · ${escapeHtml(g.leverage)}x</td>
             <td class="jx-num">${g.min_confidence ? '≥ ' + escapeHtml(g.min_confidence) : '不限'} / ${g.min_rr_ratio ? '≥ ' + escapeHtml(g.min_rr_ratio) : '不限'}</td>
             <td class="jx-num">${g.cooldown_minutes ? escapeHtml(g.cooldown_minutes) + 'm' : '不限'} / ${g.max_open_positions ? escapeHtml(g.max_open_positions) + '仓' : '不限'}</td>
             <td class="jx-num">${dailyLossHtml}</td>

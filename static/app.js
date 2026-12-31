@@ -86,6 +86,31 @@ function pnlText(val) {
   return (val >= 0 ? '+' : '') + val.toFixed(4);
 }
 
+function fmtMoney(val, digits = 2, signed = false) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return '—';
+  const n = Number(val);
+  if (!Number.isFinite(n)) return '—';
+  const d = Number.isInteger(digits) && digits >= 0 ? digits : 2;
+  const normalized = Math.abs(n) < Math.pow(10, -(d + 1)) ? 0 : n;
+  const absStr = Math.abs(normalized).toLocaleString('en-US', {
+    minimumFractionDigits: d,
+    maximumFractionDigits: d,
+  });
+  if (normalized < 0) return `-${absStr}`;
+  if (signed && normalized > 0) return `+${absStr}`;
+  return absStr;
+}
+
+function fmtPct(val, digits = 2, signed = false) {
+  const formatted = fmtMoney(val, digits, signed);
+  return formatted === '—' ? '—' : `${formatted}%`;
+}
+
+if (typeof window !== 'undefined') {
+  window.fmtMoney = fmtMoney;
+  window.fmtPct = fmtPct;
+}
+
 // ─── Loading overlay ───────────────────────────────
 function setLoading(el, loading) {
   if (!el) return;

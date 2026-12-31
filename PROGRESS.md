@@ -296,4 +296,45 @@
 
 ## 下一步：第二批（Step 2A + 2B + 2C）独立只读复审与提 PR
 
-- `wip/apple-hig-batch2` 已包含 Step 2A、Step 2B、Step 2C 全部检查点，准备进入独立只读复审与提交 PR。
+- `wip/apple-hig-batch2` 已包含 Step 2A、Step 2B、Step 2C 全部检查点，PR #18 已通过复审并合并至 `origin/main`（合并提交 `882add0`）。
+
+---
+
+# 任务 33：第三批 Apple HIG 最终收口 — Step 3A（概览 8:4 一屏 Bento 驾驶舱 + 零 CLS 骨架屏 + 轮询微高亮与金融数字/中文口径统一）
+
+状态：Step 3A 已全部实现，通过全量 Python（421 项）/ Node（27 项）自动化测试、发布路径检查与隔离 `/tmp` Headless Chrome CDP E2E 实测，已推送至 `origin/wip/apple-hig-batch3`，待下一会话接续 Step 3B。
+
+- 基线提交：`origin/main` @ `882add0`（PR #18 合并基线）。
+- 当前检查点分支：`wip/apple-hig-batch3`。
+- 范围红线：零后端交易/风控/下单/数据库结构改动（`app/routers/pages.py` 仅增加只读本地表查询用于概览告警与 `/trades` 口径诚实展示），100% 保留既有测试断言与 Fail-Closed 数据诚实度。
+
+## Step 3A 已完成内容
+
+1. **`/overview` 升级为 `8 : 4` 黄金一屏 Bento 驾驶舱**（`templates/overview.html`、`app/routers/pages.py`、`static/apple-studio.css`）：
+   - **第 0 层（按需置顶风险警示横幅 `#overviewRiskBanner`）**：正常无异常时不渲染（`0px` 占位）；当本地数据库存在全局紧急停止激活、启用策略连续报错达熔断阈值、或近期运行日志存在 `PROTECTION_FAILED` / `UNKNOWN` 时，只读查表置顶展示高对比度红灯警示并附 `/risk`、`/logs` 直达入口。
+   - **第 1 层（4 列紧凑核心指标带）**：保留全部既有 Fail-Closed 语义文案与 `data-okx-env-badge` / `全环境汇总` 徽章，为 4 项核心数值标注稳定 `data-metric-key` 属性。
+   - **第 2 层（`8 : 4` 非对称双栏 Bento，`< 1024px` 单列折叠）**：左 `1.75fr` 账户权益曲线（保持 `#equityChart` 与 `#chartSummary` 契约，紧凑高度 `220px`），右 `1fr`「策略脉冲 & 最近执行」紧凑卡片（展示运行中/已暂停/熔断计数及最近 5 条执行记录，点击直达 `/strategies` 或 `/logs`）。
+   - **第 3 层（首屏收底 · 当前持仓紧凑快览）**：展示前 5 条本地持仓摘要，直出本地 TP/SL 记录提示（`已记 TP/SL` / `仅记止盈` / `仅记止损` / `未记 TP/SL`，不宣称「已保护」），保留空仓/未同步 Fail-Closed 提示与 `/positions` 入口。
+2. **业绩账本（`/report` ↔ `/trades`）页内互通与 `/trades` 口径收口**（`templates/report.html`、`templates/trades.html`、`static/trades.js`、`app/routers/pages.py`、`static/apple-studio.css`）：
+   - 在 `/report` 与 `/trades` 顶部工具条新增统一 `.jx-ledger-switch` 胶囊视图切换（「业绩归因报告」↔「历史成交账本」），100% 兼容原有双路由与 `.pp-section-tabs`。
+   - 修正 `/trades` 与 `static/trades.js` 硬编码文案为「OKX 模拟盘成交账本」与「同步 OKX 模拟盘成交」；当顶栏处于实盘模式时额外显示诚实作用域提示，消除与顶栏实盘状态的矛盾感。
+3. **模块 5：零 CLS 骨架屏、轮询数值微高亮、金融数字格式化与 `/risk` 中文映射、版本号同步**（`static/apple-studio.css`、`static/monitor.js`、`static/app.js`、`templates/risk.html`、`templates/report.html`、`templates/backtest.html`、`templates/prompt_templates.html`、`templates/positions.html`、`templates/base.html`、`templates/login.html`、`templates/logs.html`）：
+   - **零 CLS 骨架屏与定高容器**：新增 `.jx-skeleton`（`prefers-reduced-motion: reduce` 下静止）与稳态 `min-height` 容器，接入 `/risk`（`#concentrationBox`、`#alertsBox`、`#guardsBody`）、`/report`（拆解表与明细表）与 `/prompt-templates`（`#templateList`）。
+   - **15s / 30s 轮询数值微高亮**：`static/monitor.js` 软刷新替换 `#monitorContent` 前后比对 `[data-metric-key]` 文本，仅对值发生变化的节点施加 `600ms` `.jx-metric-pulse` 主题色微闪（未变节点不闪，`prefers-reduced-motion: reduce` 禁用），已标注 `/overview` 与 `/positions` 核心指标。
+   - **全局 `fmtMoney` / `fmtPct` 与 `/risk` 状态中文化**：在 `static/app.js` 新增千分位格式化工具（非有限数/`null`/`NaN` 统一返回 `—`），接入 `/risk`、`/report`、`/backtest`；在 `templates/risk.html` 渲染层完整映射 `VALID` / `STALE` / `UNKNOWN` / `MISSING_SYNC` / `PROTECTION_FAILED` 为中文表述（后端 API JSON 枚举值 100% 不变）。
+   - **收口第二批复审 `Low-1`**：将 `templates/login.html`、`templates/base.html` 及所有模板引用的被修改静态资源（`apple-studio.css`、`app.js`、`monitor.js`、`trades.js`）缓存版本号统一同步至 `?v=20261231-1`（同步更新 `tests/test_monitor.py` 与 `tests/test_frontend_safety_and_state_sync.py` 版本断言）。
+4. **新增前端回归单测**（`tests/apple-hig-batch3-step3a.test.cjs`）：覆盖 `fmtMoney`/`fmtPct`、`monitor.js` 仅变化指标微高亮、`/risk` 中文状态映射以及 `login.html` / `base.html` 样式版本号一致性。
+
+## Step 3A 验证结果（2026-12-31）
+
+- **Python 全量单测**（隔离 `/tmp` SQLite 临时库与临时密钥，含 `test_ui_typography.py`、`test_frontend_safety_and_state_sync.py`、`test_phase_one.py`、`test_monitor.py`、`test_workspace_views.py`、`test_preview_and_risk_display.py`）：`Ran 421 tests`，`OK`。
+- **Node 全量单测**（`node --test tests/*.test.cjs`）：`tests 27, pass 27, fail 0`。
+- **发布路径与差异检查**：`scripts/release_check.py` 通过；`git diff --check` 通过。
+- **隔离 `/tmp` 临时库 Headless Chrome CDP E2E 实测**（禁用调度器，测完已终止进程并清理 `/tmp` 目录）：
+  1. `/overview`（`1440×900`）：正常态无警示横幅（`hasBanner: false`）、`8 : 4` 双栏并排（列宽比 `1.75`，`bentoBottom: 822px`，持仓卡首屏起底 `838px`）、`overflow: 0`；注入全局紧急停止与 `PROTECTION_FAILED` 后 `#overviewRiskBanner` 准确置顶现身（`height: 152px`，含 `/risk` 与 `/logs` 链接）；`820×900` 与 `390×844` × 暗/亮 4 组合均 `overflow: 0`。
+  2. 首屏 CLS 实测对比（`settledH - earlyH`）：`/prompt-templates` 由 `+144px` 收敛至 **`0px`**（`1079 -> 1079`）；`/report` 由 `+197px` 收敛至 **`+20px`**（`1378 -> 1398`）；`/risk` 由 `+343px` 收敛至 **`+134px`**（`1204 -> 1338`，含动态风控警示条），且 `/risk` 页面可见文本 `hasRawStale === false`、`hasRawMissingSync === false`、`hasRawUnknown === false`（显示 `数据：已过期`、`账本不可信（未确认）`）。
+  3. `/report` ↔ `/trades` 页内切换顺畅，`/trades` 准确显示 `OKX 模拟盘成交账本` 与 `同步 OKX 模拟盘成交`，`overflow: 0`；全流程 `consoleErrors: []`、`pageErrors: []`。
+
+## 下一步：第三批 Step 3B
+
+- 接续 `wip/apple-hig-batch3` 完成模块 6：`chart-lite.js` / `kline-lite.js` Apple Stocks 十字准星 Scrubbing 读数、`themechange` 实时重绘、`/overview` 切换本地 `chart-lite.js` 及 Bootstrap / Icons 100% 离线本地化至 `static/vendor/`。

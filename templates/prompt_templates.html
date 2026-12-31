@@ -6,7 +6,19 @@
 <nav class="pp-section-tabs" aria-label="策略"><a href="/strategies">交易策略</a><a href="/strategy-docs">策略文档库</a><a href="/backtest">策略回测</a><a href="/prompt-templates" aria-current="page">提示词模板</a></nav>
 {% call heading('提示词模板','管理可复用的决策文本，修改前请核对实际策略是否使用该内容','策略 / 模板') %}<button type="button" class="btn btn-sm btn-primary" onclick="openEditor()">新建模板</button>{% endcall %}
 <div id="templateLoadError" class="jx-inline-feedback negative" role="alert"></div>
-<div class="jx-template-list" id="templateList"><div class="jx-empty" id="emptyHint"><strong>正在读取模板…</strong><p>模板内容只在主动预览或编辑时展开。</p></div></div>
+<div class="jx-template-list jx-cls-template-list" id="templateList">
+  <div class="jx-empty" id="emptyHint" style="display:none"><strong>正在读取模板…</strong><p>模板内容只在主动预览或编辑时展开。</p></div>
+  <article class="jx-panel jx-template-card jx-tpl-skeleton" aria-hidden="true">
+    <div class="jx-skeleton jx-skeleton-line is-title"></div>
+    <div class="jx-skeleton jx-skeleton-line"></div>
+    <div class="jx-skeleton jx-skeleton-line is-short"></div>
+  </article>
+  <article class="jx-panel jx-template-card jx-tpl-skeleton" aria-hidden="true">
+    <div class="jx-skeleton jx-skeleton-line is-title"></div>
+    <div class="jx-skeleton jx-skeleton-line"></div>
+    <div class="jx-skeleton jx-skeleton-line is-short"></div>
+  </article>
+</div>
 <!-- 编辑弹窗 -->
 <div class="modal fade" id="editorModal" tabindex="-1">
   <div class="modal-dialog modal-xl">
@@ -87,14 +99,16 @@ async function loadTemplates() {
     renderList();
   } catch (e) {
     document.getElementById('templateLoadError').textContent='模板读取失败：'+e.message+'。已有内容保留。';
-    const empty=document.getElementById('emptyHint');if(!templates.length){empty.querySelector('strong').textContent='模板暂时无法读取';empty.querySelector('p').textContent='请检查登录和网络后刷新，不能据此判断没有模板。';}
+    const container=document.getElementById('templateList');
+    if (container) container.querySelectorAll('.jx-tpl-skeleton').forEach(el=>el.remove());
+    const empty=document.getElementById('emptyHint');if(!templates.length){empty.style.display='';empty.querySelector('strong').textContent='模板暂时无法读取';empty.querySelector('p').textContent='请检查登录和网络后刷新，不能据此判断没有模板。';}
   }
 }
 
 function renderList() {
   const container=document.getElementById('templateList');
   const empty=document.getElementById('emptyHint');
-  container.querySelectorAll('.tpl-card').forEach(el=>el.remove());
+  container.querySelectorAll('.tpl-card, .jx-tpl-skeleton').forEach(el=>el.remove());
   empty.style.display=templates.length?'none':'';
   if(!templates.length){empty.querySelector('strong').textContent='暂无提示词模板';empty.querySelector('p').textContent='可新建模板；不会自动修改已有策略内容。';}
   templates.forEach(t=>{

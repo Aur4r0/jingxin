@@ -225,10 +225,10 @@ function renderBacktestResult(r) {
   document.getElementById('btResultWrap').style.display = '';
   const pnlCls = r.net_pnl > 0 ? 'positive' : r.net_pnl < 0 ? 'negative' : 'neutral';
   document.getElementById('btSummaryMetrics').innerHTML = `
-    <article class="jx-metric-focus"><span>净盈亏</span><div class="jx-number ${pnlCls}">${r.net_pnl >= 0 ? '+' : ''}${escapeHtml(r.net_pnl)} U</div><small>收益率 ${escapeHtml(r.return_pct)}% · 终值 ${escapeHtml(r.final_equity)} U</small></article>
-    <article><span>成交笔数 / 胜率</span><div class="jx-number">${escapeHtml(r.total_trades)} 笔</div><small>胜率 ${escapeHtml(r.win_rate_pct)}%（盈 ${escapeHtml(r.win_trades)} / 亏 ${escapeHtml(r.loss_trades)}）</small></article>
-    <article><span>最大回撤</span><div class="jx-number">${escapeHtml(r.max_drawdown_pct)}%</div><small>盈亏因子 ${escapeHtml(r.profit_factor)}</small></article>
-    <article><span>夏普比率</span><div class="jx-number">${escapeHtml(r.sharpe_ratio)}</div><small>样本 ${escapeHtml(r.bars_tested)} 根 ${escapeHtml(r.timeframe || '')}</small></article>
+    <article class="jx-metric-focus"><span>净盈亏</span><div class="jx-number ${pnlCls}">${escapeHtml(fmtMoney(r.net_pnl, 2, true))} U</div><small>收益率 ${escapeHtml(fmtPct(r.return_pct, 2, true))} · 终值 ${escapeHtml(fmtMoney(r.final_equity, 2))} U</small></article>
+    <article><span>成交笔数 / 胜率</span><div class="jx-number">${escapeHtml(fmtMoney(r.total_trades, 0))} 笔</div><small>胜率 ${escapeHtml(fmtPct(r.win_rate_pct, 2))}（盈 ${escapeHtml(r.win_trades)} / 亏 ${escapeHtml(r.loss_trades)}）</small></article>
+    <article><span>最大回撤</span><div class="jx-number">${escapeHtml(fmtPct(r.max_drawdown_pct, 2))}</div><small>盈亏因子 ${escapeHtml(fmtMoney(r.profit_factor, 2))}</small></article>
+    <article><span>夏普比率</span><div class="jx-number">${escapeHtml(fmtMoney(r.sharpe_ratio, 2))}</div><small>样本 ${escapeHtml(fmtMoney(r.bars_tested, 0))} 根 ${escapeHtml(r.timeframe || '')}</small></article>
   `;
   document.getElementById('btKlineTitle').textContent = `${r.symbol} · ${r.timeframe || ''}`;
   const rej = r.rejected_counts || {};
@@ -280,11 +280,11 @@ function renderBacktestResult(r) {
     tbody.innerHTML = trades.slice().reverse().map(t => `
       <tr>
         <td><span class="jx-status ${t.side === 'long' ? 'positive' : 'negative'}">${t.side === 'long' ? '做多' : '做空'}</span></td>
-        <td>${escapeHtml(t.entry_price)}</td>
-        <td>${escapeHtml(t.exit_price)}</td>
-        <td>${escapeHtml(t.notional_usdt)} U</td>
-        <td>${escapeHtml(t.fee)} U</td>
-        <td class="${t.net_pnl >= 0 ? 'positive' : 'negative'} fw-semibold">${t.net_pnl >= 0 ? '+' : ''}${escapeHtml(t.net_pnl)} U</td>
+        <td class="jx-num">${escapeHtml(fmtMoney(t.entry_price, 2))}</td>
+        <td class="jx-num">${escapeHtml(fmtMoney(t.exit_price, 2))}</td>
+        <td class="jx-num">${escapeHtml(fmtMoney(t.notional_usdt, 2))} U</td>
+        <td class="jx-num">${escapeHtml(fmtMoney(t.fee, 4))} U</td>
+        <td class="jx-num ${t.net_pnl >= 0 ? 'positive' : 'negative'} fw-semibold">${escapeHtml(fmtMoney(t.net_pnl, 2, true))} U</td>
         <td>${escapeHtml(reasonMap[t.reason] || t.reason)}</td>
       </tr>
     `).join('');
@@ -305,13 +305,13 @@ async function loadRuns() {
     }
     tbody.innerHTML = rows.map(r => `
       <tr>
-        <td><small>${escapeHtml(r.created_at)}</small></td>
+        <td class="jx-num"><small>${escapeHtml(r.created_at)}</small></td>
         <td><strong>${escapeHtml(r.symbol)}</strong> · ${escapeHtml(r.timeframe)}${r.doc_slug ? `<br><small class="jx-muted">${escapeHtml(r.doc_slug)}.md</small>` : ''}</td>
-        <td>${escapeHtml(r.bars_tested)} 根</td>
-        <td class="${r.net_pnl >= 0 ? 'positive' : 'negative'} fw-semibold">${r.net_pnl >= 0 ? '+' : ''}${escapeHtml(r.net_pnl)} U (${escapeHtml(r.return_pct)}%)</td>
-        <td>${escapeHtml(r.win_rate_pct)}%</td>
-        <td>${escapeHtml(r.max_drawdown_pct)}%</td>
-        <td>${escapeHtml(r.total_trades)}</td>
+        <td class="jx-num">${escapeHtml(fmtMoney(r.bars_tested, 0))} 根</td>
+        <td class="jx-num ${r.net_pnl >= 0 ? 'positive' : 'negative'} fw-semibold">${escapeHtml(fmtMoney(r.net_pnl, 2, true))} U (${escapeHtml(fmtPct(r.return_pct, 2, true))})</td>
+        <td class="jx-num">${escapeHtml(fmtPct(r.win_rate_pct, 2))}</td>
+        <td class="jx-num">${escapeHtml(fmtPct(r.max_drawdown_pct, 2))}</td>
+        <td class="jx-num">${escapeHtml(fmtMoney(r.total_trades, 0))}</td>
         <td class="text-end">
           <button type="button" class="btn btn-sm btn-outline-secondary" onclick="viewRun(${r.id})">查看复盘</button>
           <button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteRun(${r.id})">删除</button>

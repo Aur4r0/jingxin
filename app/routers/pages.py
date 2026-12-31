@@ -341,9 +341,12 @@ def trades_page(
             sync_time = datetime.fromisoformat(last_success).astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
         except ValueError:
             pass
+    cfg = db.query(SystemConfig).first()
+    okx_simulated = bool(cfg.okx_simulated) if (cfg is not None and cfg.okx_simulated is not None) else True
     return templates.TemplateResponse(request, "trades.html", {
         **state, "active_page":"trades", "trades":trades,
         "source":source, "ledger_error":error, "sync_status":sync, "sync_time":sync_time,
+        "okx_simulated": okx_simulated,
         "strategies":strategies,
         "strategy_names":{s.id: s.name for s in strategies}, "filter_strategy_id":selected_id,
         "legacy_count":legacy_count, "money":money, "tone":tone, "periods":PERIODS,
@@ -489,17 +492,64 @@ def overview_page(request: Request, db: Session = Depends(get_db)):
     from app.runtime_status import evaluate_positions_pnl_trust, snapshot
     pnl_trust = evaluate_positions_pnl_trust(positions, db=db)
     position_pnl_trust = {p.id: pnl_trust["per_position"][id(p)] for p in positions}
+
+    strategy_names = {s.id: s.name for s in strategies}
+    enabled_strategies = [s for s in strategies if bool(s.enabled)]
+    tripped_enabled = [
+        s for s in enabled_strategies
+        if int(getattr(s, "consecutive_errors", 0) or 0) >= max(1, int(getattr(s, "max_consecutive_errors", 5) or 5))
+    ]
+    tripped_all_count = sum(
+        1 for s in strategies
+        if int(getattr(s, "consecutive_errors", 0) or 0) >= max(1, int(getattr(s, "max_consecutive_errors", 5) or 5))
+    )
+    critical_logs = [
+        lg for lg in logs
+        if (getattr(lg, "execution_status", "") or "").strip().upper() in ("PROTECTION_FAILED", "UNKNOWN")
+    ]
+    overview_alerts = []
+    if cfg is not None and bool(getattr(cfg, "emergency_stop_active", False)):
+        overview_alerts.append({
+            "kind": "negative",
+            "title": "全局紧急停止已激活",
+            "detail": (getattr(cfg, "emergency_stop_reason", "") or "").strip() or "已阻断新开仓，请核实后在风控中心解除。",
+            "href": "/risk",
+            "action_label": "前往风控中心",
+        })
+    if tripped_enabled:
+        names_preview = "、".join(s.name for s in tripped_enabled[:3]) + (" 等" if len(tripped_enabled) > 3 else "")
+        overview_alerts.append({
+            "kind": "negative",
+            "title": f"{len(tripped_enabled)} 个启用策略已达连续报错熔断阈值",
+            "detail": f"涉及策略：{names_preview}，请核查异常原因并决定是否重置。",
+            "href": "/risk",
+            "action_label": "查看风控护栏",
+        })
+    if critical_logs:
+        first_critical = critical_logs[0]
+        first_status = (getattr(first_critical, "execution_status", "") or "").strip().upper()
+        status_desc = "保护单失败" if first_status == "PROTECTION_FAILED" else "执行状态未知"
+        overview_alerts.append({
+            "kind": "negative",
+            "title": f"近期存在 {len(critical_logs)} 条需人工核实的异常记录（{status_desc}）",
+            "detail": f"{strategy_names.get(first_critical.strategy_id, '已删除策略')} · {first_critical.symbol}",
+            "href": "/logs",
+            "action_label": "立即核查日志",
+        })
+
     return templates.TemplateResponse(request, "overview.html", {
         "active_page": "overview", "latest": latest,
         "okx_env_mode": okx_env_mode, "overview_scope": overview_scope,
         "chart_mixed": chart_mixed,
+        "overview_alerts": overview_alerts,
+        "tripped_count": tripped_all_count,
         "positions": positions, "strategy_count": len(strategies),
-        "enabled_count": sum(bool(s.enabled) for s in strategies),
+        "enabled_count": len(enabled_strategies),
         "pnl": pnl_trust["total_pnl"],
         "pnl_status": pnl_trust["status"],
         "position_pnl_trust": position_pnl_trust,
         "runtime": snapshot(),
-        "logs": logs, "strategy_names": {s.id: s.name for s in strategies},
+        "logs": logs, "strategy_names": strategy_names,
         "chart_data": [] if chart_mixed else [{"time": s.timestamp.isoformat() + "Z", "equity": s.total_equity} for s in snapshots],
         "position_time": max((p.updated_at for p in positions if p.updated_at), default=None),
     })

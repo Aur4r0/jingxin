@@ -10,6 +10,10 @@
 </nav>
 
 {% call heading('业绩复盘报告', '严格基于交易所成交账本（十进制精确计算），支持累计曲线、月度拆解、币种贡献与 CSV 导出', '持仓与交易 / 业绩') %}
+  <nav class="jx-ledger-switch" aria-label="业绩账本视图切换">
+    <a href="/report" class="jx-ledger-switch-opt is-active" aria-current="page">业绩归因报告</a>
+    <a href="/trades" class="jx-ledger-switch-opt">历史成交账本</a>
+  </nav>
   <div class="jx-segmented" id="repDaysSegmented" role="radiogroup" aria-label="统计周期" data-target="repDays">
     <div class="jx-segmented-thumb" aria-hidden="true"></div>
     <button type="button" class="jx-segmented-opt" role="radio" aria-checked="false" data-value="7">7 天</button>
@@ -51,10 +55,13 @@
     <div class="jx-section-head">
       <h2>按交易对拆解 <small>净盈亏降序</small></h2>
     </div>
-    <div class="table-responsive">
+    <div class="table-responsive jx-cls-table-wrap">
       <table class="table align-middle mb-0">
         <thead><tr><th>交易对</th><th>成交数</th><th>已实现盈亏</th><th>手续费</th><th>净盈亏</th></tr></thead>
-        <tbody id="rSymbolBody"><tr><td colspan="5" class="text-center text-muted py-3">读取中…</td></tr></tbody>
+        <tbody id="rSymbolBody">
+          <tr class="jx-skeleton-tr"><td colspan="5"><div class="jx-skeleton jx-skeleton-line"></div></td></tr>
+          <tr class="jx-skeleton-tr"><td colspan="5"><div class="jx-skeleton jx-skeleton-line is-short"></div></td></tr>
+        </tbody>
       </table>
     </div>
   </section>
@@ -63,10 +70,13 @@
     <div class="jx-section-head">
       <h2>月度收益拆解 <small>按北京时间月份</small></h2>
     </div>
-    <div class="table-responsive">
+    <div class="table-responsive jx-cls-table-wrap">
       <table class="table align-middle mb-0">
         <thead><tr><th>月份</th><th>成交数</th><th>已实现盈亏</th><th>手续费</th><th>净盈亏</th></tr></thead>
-        <tbody id="rMonthBody"><tr><td colspan="5" class="text-center text-muted py-3">读取中…</td></tr></tbody>
+        <tbody id="rMonthBody">
+          <tr class="jx-skeleton-tr"><td colspan="5"><div class="jx-skeleton jx-skeleton-line"></div></td></tr>
+          <tr class="jx-skeleton-tr"><td colspan="5"><div class="jx-skeleton jx-skeleton-line is-short"></div></td></tr>
+        </tbody>
       </table>
     </div>
   </section>
@@ -77,10 +87,13 @@
     <h2>近期已实现盈亏明细 <small>最近 20 笔产生已实现盈亏的成交</small></h2>
     <a href="/trades">前往完整成交账本</a>
   </div>
-  <div class="table-responsive">
+  <div class="table-responsive jx-cls-table-wrap">
     <table class="table align-middle mb-0">
       <thead><tr><th>时间</th><th>交易对</th><th>方向</th><th>成交价</th><th>张数</th><th>已实现盈亏</th><th>手续费</th></tr></thead>
-      <tbody id="rClosedBody"><tr><td colspan="7" class="text-center text-muted py-3">读取中…</td></tr></tbody>
+      <tbody id="rClosedBody">
+        <tr class="jx-skeleton-tr"><td colspan="7"><div class="jx-skeleton jx-skeleton-line"></div></td></tr>
+        <tr class="jx-skeleton-tr"><td colspan="7"><div class="jx-skeleton jx-skeleton-line is-short"></div></td></tr>
+      </tbody>
     </table>
   </div>
 </section>
@@ -105,18 +118,18 @@ async function loadFullReport() {
   try {
     const r = await api('GET', `/reports/summary?days=${encodeURIComponent(days)}`);
     const netEl = document.getElementById('rNetPnl');
-    netEl.textContent = `${r.net_pnl_usdt} U`;
+    netEl.textContent = `${fmtMoney(r.net_pnl_usdt, 2, true)} U`;
     netEl.className = 'jx-number ' + pnlClass(r.net_pnl_usdt);
-    document.getElementById('rPnlSub').textContent = `已实现 ${r.realized_pnl_usdt} · 费用 ${r.usdt_fee_signed}`;
+    document.getElementById('rPnlSub').textContent = `已实现 ${fmtMoney(r.realized_pnl_usdt, 2, true)} · 费用 ${fmtMoney(r.usdt_fee_signed, 2, true)}`;
 
-    document.getElementById('rWinRate').textContent = r.win_rate_pct === null ? '—' : `${r.win_rate_pct}%`;
-    document.getElementById('rWinSub').textContent = `盈 ${r.win_count} / 亏 ${r.loss_count} · 因子 ${r.profit_factor === null ? '—' : r.profit_factor}`;
+    document.getElementById('rWinRate').textContent = r.win_rate_pct === null ? '—' : fmtPct(r.win_rate_pct, 2);
+    document.getElementById('rWinSub').textContent = `盈 ${r.win_count} / 亏 ${r.loss_count} · 因子 ${r.profit_factor === null ? '—' : fmtMoney(r.profit_factor, 2)}`;
 
-    document.getElementById('rMaxDd').textContent = `${r.equity_max_drawdown_pct}%`;
-    document.getElementById('rDdSub').textContent = `账本最大回撤 ${r.max_realized_drawdown_usdt} U`;
+    document.getElementById('rMaxDd').textContent = fmtPct(r.equity_max_drawdown_pct, 2);
+    document.getElementById('rDdSub').textContent = `账本最大回撤 ${fmtMoney(r.max_realized_drawdown_usdt, 2)} U`;
 
-    document.getElementById('rFills').textContent = `${r.fills_count} 笔`;
-    document.getElementById('rSnaps').textContent = `权益快照 ${r.equity_snapshots_count} 条`;
+    document.getElementById('rFills').textContent = `${fmtMoney(r.fills_count, 0)} 笔`;
+    document.getElementById('rSnaps').textContent = `权益快照 ${fmtMoney(r.equity_snapshots_count, 0)} 条`;
     document.getElementById('rNote').textContent = r.note || '';
 
     // Cumulative curve
@@ -154,10 +167,10 @@ async function loadFullReport() {
       symBody.innerHTML = r.by_symbol.map(s => `
         <tr>
           <td><strong>${escapeHtml(s.symbol)}</strong></td>
-          <td class="jx-num">${escapeHtml(s.fills)}</td>
-          <td class="jx-num ${pnlClass(s.realized_pnl)}">${escapeHtml(s.realized_pnl)}</td>
-          <td class="jx-num">${escapeHtml(s.usdt_fee)}</td>
-          <td class="jx-num ${pnlClass(s.net_pnl)} fw-semibold">${escapeHtml(s.net_pnl)}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(s.fills, 0))}</td>
+          <td class="jx-num ${pnlClass(s.realized_pnl)}">${escapeHtml(fmtMoney(s.realized_pnl, 2, true))}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(s.usdt_fee, 2, true))}</td>
+          <td class="jx-num ${pnlClass(s.net_pnl)} fw-semibold">${escapeHtml(fmtMoney(s.net_pnl, 2, true))}</td>
         </tr>
       `).join('');
     }
@@ -170,10 +183,10 @@ async function loadFullReport() {
       mBody.innerHTML = r.monthly_returns.map(m => `
         <tr>
           <td><strong class="jx-num">${escapeHtml(m.month)}</strong></td>
-          <td class="jx-num">${escapeHtml(m.fills)}</td>
-          <td class="jx-num ${pnlClass(m.realized_pnl)}">${escapeHtml(m.realized_pnl)}</td>
-          <td class="jx-num">${escapeHtml(m.usdt_fee)}</td>
-          <td class="jx-num ${pnlClass(m.net_pnl)} fw-semibold">${escapeHtml(m.net_pnl)}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(m.fills, 0))}</td>
+          <td class="jx-num ${pnlClass(m.realized_pnl)}">${escapeHtml(fmtMoney(m.realized_pnl, 2, true))}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(m.usdt_fee, 2, true))}</td>
+          <td class="jx-num ${pnlClass(m.net_pnl)} fw-semibold">${escapeHtml(fmtMoney(m.net_pnl, 2, true))}</td>
         </tr>
       `).join('');
     }
@@ -189,10 +202,10 @@ async function loadFullReport() {
           <td class="jx-num"><small>${escapeHtml(c.time)}</small></td>
           <td><strong>${escapeHtml(c.symbol)}</strong></td>
           <td>${escapeHtml(c.side)}</td>
-          <td class="jx-num">${escapeHtml(c.price)}</td>
-          <td class="jx-num">${escapeHtml(c.contracts)}</td>
-          <td class="jx-num ${pnlClass(c.realized_pnl)} fw-semibold">${escapeHtml(c.realized_pnl)}</td>
-          <td class="jx-num">${escapeHtml(c.fee_signed)} ${escapeHtml(c.fee_currency)}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(c.price, 2))}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(c.contracts, 4))}</td>
+          <td class="jx-num ${pnlClass(c.realized_pnl)} fw-semibold">${escapeHtml(fmtMoney(c.realized_pnl, 2, true))}</td>
+          <td class="jx-num">${escapeHtml(fmtMoney(c.fee_signed, 4, true))} ${escapeHtml(c.fee_currency)}</td>
         </tr>
       `).join('');
     }

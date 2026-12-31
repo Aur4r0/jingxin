@@ -393,7 +393,7 @@ class FrontendSafetyAndStateSyncTests(unittest.TestCase):
 
         # L-1: modified static scripts carry updated cache-busting query version
         for path in ("/positions", "/logs", "/overview", "/trades"):
-            self.assertIn("/static/monitor.js?v=20261230-1", self.client.get(path).text, path)
+            self.assertIn("/static/monitor.js?v=20261231-1", self.client.get(path).text, path)
         self.assertIn("/static/strategy_docs.js?v=20261230-1", self.client.get("/strategy-docs").text)
 
 

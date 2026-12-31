@@ -53,7 +53,27 @@
       // 请求期间用户打开了详情或准备操作时，不替换其正在查看的内容。
       if(busy())return;
       if(window.disposeOverviewChart)window.disposeOverviewChart();
-      document.getElementById('monitorContent').replaceChildren(...next.childNodes);
+      const monitorEl=document.getElementById('monitorContent');
+      const prevMetrics=new Map();
+      if(monitorEl && typeof monitorEl.querySelectorAll==='function'){
+        monitorEl.querySelectorAll('[data-metric-key]').forEach(el=>{
+          const key=el.dataset && el.dataset.metricKey;
+          if(key)prevMetrics.set(key,(el.textContent||'').trim());
+        });
+      }
+      monitorEl.replaceChildren(...next.childNodes);
+      if(prevMetrics.size && monitorEl && typeof monitorEl.querySelectorAll==='function'){
+        monitorEl.querySelectorAll('[data-metric-key]').forEach(el=>{
+          const key=el.dataset && el.dataset.metricKey;
+          if(!key || !prevMetrics.has(key))return;
+          const nextText=(el.textContent||'').trim();
+          if(prevMetrics.get(key)!==nextText){
+            el.classList.remove('jx-metric-pulse');
+            el.classList.add('jx-metric-pulse');
+            setTimeout(()=>{if(el.classList)el.classList.remove('jx-metric-pulse');},650);
+          }
+        });
+      }
       if(typeof window.initSegmentedControls==='function')window.initSegmentedControls();
       if(typeof window.refreshSystemConfigReadOnly==='function')window.refreshSystemConfigReadOnly();
       else if(typeof window.syncEnvironmentBadges==='function')window.syncEnvironmentBadges();
