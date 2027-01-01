@@ -16,7 +16,7 @@ class MonitorTests(unittest.TestCase):
             html=response.text
             self.assertEqual(html.count('id="monitorContent"'),1)
             self.assertLess(html.index('id="monitorStatus"'),html.index('id="monitorContent"'))
-            self.assertIn('/static/monitor.js?v=20261230-1',html)
+            self.assertIn('/static/monitor.js?v=20261231-1',html)
             self.assertNotIn('setInterval(refreshPositionsLive',html)
             parser=Scripts();parser.feed(html)
             # application/json 数据块由 DOM 单独读取，不作为代码检查。

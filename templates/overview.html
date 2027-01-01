@@ -9,22 +9,138 @@
 {% set okx_env = okx_env_mode if okx_env_mode is defined else 'unknown' %}
 {% set okx_label = 'OKX 切换：模拟盘' if okx_env == 'demo' else 'OKX 切换：实盘 · 真实资金' if okx_env == 'live' else 'OKX 切换：实盘（未配置凭据）' if okx_env == 'live_unconfigured' else 'OKX 切换：实盘（凭据解密异常）' if okx_env == 'live_decrypt_failed' else 'OKX 切换：未配置（默认模拟）' if okx_env == 'unconfigured_default_demo' else 'OKX 切换：模拟盘（凭据解密异常）' if okx_env == 'sim_decrypt_failed' else 'OKX 切换：未知' %}
 {% set okx_kind = 'neutral' if okx_env == 'demo' else 'negative' if okx_env in ('live', 'live_unconfigured', 'live_decrypt_failed') else 'warning' %}
-{% call heading('账户概览','账户快照、持仓与运行摘要（以下数据为本地全环境汇总，未按单环境筛选）','账户 / 概览') %}{{ status(scope_label, scope_kind) }}<span class="jx-status {{ okx_kind }}" data-okx-env-badge>{{ okx_label }}</span><a class="btn btn-sm btn-outline-secondary" href="/settings">账户设置</a>{% endcall %}
-<div class="jx-metrics jx-four">
-<article><span>账户权益 <small>USDT</small></span><div>{{ number(latest.total_equity if latest else none) }}</div><small>{% if latest %}最新单条快照 <span data-record-time="{{ latest.timestamp|utc_iso }}">{{ latest.timestamp|bj_time }}</span>{% if scope_mode == 'mixed' %}（非跨账户汇总总权益）{% endif %}{% else %}尚无权益快照{% endif %}</small></article>
-<article><span>可用余额 <small>USDT</small></span><div>{{ number(latest.available_balance if latest else none) }}</div><small>与权益快照同时记录</small></article>
-<article class="jx-metric-focus"><span>浮动盈亏 <small>USDT</small></span><div>{{ number(pnl,2,true) }}</div><small>{% if pnl is not none %}持仓未实现盈亏，不是已结算收益{% elif pnl_status is defined and pnl_status == 'PARTIAL' %}部分作用域持仓记录缺失，聚合合计未确认（不按完整汇总计）{% elif pnl_status is defined and pnl_status == 'SCOPE_MISMATCH' %}存在跨环境来源不匹配的持仓（未确认，不按零计）{% elif pnl_status is defined and pnl_status == 'SYNC_FAILED' %}持仓同步失败，当前保留旧记录（盈亏已过期）{% elif pnl_status is defined and pnl_status == 'STALE' %}持仓同步已过期（超过新鲜期，盈亏未确认）{% elif pnl_status is defined and pnl_status == 'MISSING_VALUE' %}存在缺失盈亏的持仓（未确认，汇总不按零计）{% elif pnl_status is defined and pnl_status == 'UNKNOWN' %}存在无完整同步来源证据的持仓（未确认，不按零计）{% else %}尚未同步持仓盈亏（不按零计）{% endif %}</small></article>
-<article><span>启用策略</span><div>{{ number(enabled_count,0) }} <small>/ {{ strategy_count }}</small></div><small>启用不代表每轮执行成功</small></article>
-</div>
-<section class="jx-panel"><div class="jx-section-head"><h2>账户权益曲线</h2><span>最近 288 个数据库快照 · USDT</span></div>
-{% if chart_mixed is defined and chart_mixed %}{{ empty('多账户/未归属权益快照不绘制混合曲线','数据库快照跨越多个账户或含历史未归属记录，暂不绘制混合收益曲线，请按单账户在风控中心核对。') }}{% elif chart_data %}<div class="overview-chart-summary" id="chartSummary"></div><div class="overview-chart"><canvas id="equityChart" role="img" aria-label="账户权益随时间变化"></canvas></div><p class="jx-caption">账户总权益变化，包含出入金影响，不代表策略收益。</p>{% else %}{{ empty('还没有权益数据','后台产生快照后将在此显示，不使用示例数值填充。') }}<a class="jx-link" href="/settings">前往账户配置</a>{% endif %}
+{% set alerts_list = overview_alerts if overview_alerts is defined else [] %}
+{% set paused_count = strategy_count - enabled_count %}
+{% set tripped_total = tripped_count if tripped_count is defined else 0 %}
+
+{% call heading('账户概览','本地全环境汇总快照 · 策略脉冲与活跃持仓一览','账户 / 概览') %}{{ status(scope_label, scope_kind) }}<span class="jx-status {{ okx_kind }}" data-okx-env-badge>{{ okx_label }}</span><a class="btn btn-sm btn-outline-secondary" href="/settings">账户设置</a>{% endcall %}
+
+{% if alerts_list %}
+<section class="jx-overview-alerts" id="overviewRiskBanner" aria-label="高优风险警示" role="alert">
+  {% for item in alerts_list %}
+  <div class="jx-overview-alert-item is-{{ item.kind }}">
+    <div class="jx-overview-alert-body">
+      <span class="jx-overview-alert-dot" aria-hidden="true"></span>
+      <div class="jx-overview-alert-text">
+        <strong>{{ item.title }}</strong>
+        <span>{{ item.detail }}</span>
+      </div>
+    </div>
+    <a class="btn btn-sm btn-outline-danger jx-overview-alert-action" href="{{ item.href }}">{{ item.action_label }}</a>
+  </div>
+  {% endfor %}
 </section>
-<div class="jx-two-panels"><section class="jx-panel"><div class="jx-section-head"><h2>当前持仓 <small>{{ positions|length }} 条本地记录</small></h2><a href="/positions">查看全部</a></div>
-{% for p in positions[:5] %}{% set pt = position_pnl_trust.get(p.id) if position_pnl_trust is defined else none %}<div class="jx-compact-row"><div><strong>{{ p.symbol }}</strong><small>{{ '多仓' if p.side == 'long' else '空仓' if p.side == 'short' else '方向待核实' }} · {{ p.size|ui_number(4) }} 张{% if pt is not none and not pt.source_trusted %} · 待核实本地记录（{{ '来源不匹配' if pt.source_status == 'SCOPE_MISMATCH' else '同步失败' if pt.source_status == 'SYNC_FAILED' else '已过期' if pt.source_status == 'STALE' else '来源未核实' }}）{% endif %}</small></div><div>{% if pt is none or pt.known %}{{ number(p.unrealized_pnl,2,true) }}<small>浮动盈亏 · USDT</small>{% else %}{{ number(none,2,true) }}<small>浮动盈亏 · {{ '来源不匹配' if pt.status == 'SCOPE_MISMATCH' else '同步失败/已过期' if pt.status == 'SYNC_FAILED' else '已过期' if pt.status == 'STALE' else '未确认' }}</small>{% endif %}</div></div>{% else %}{{ empty('暂无本地持仓记录','未配置或同步失败也可能没有记录，不能据此确认交易所空仓。') }}{% endfor %}
-<p class="jx-caption">记录更新 {{ position_time|bj_time }} · 保护单状态请在持仓页核对。</p></section>
-<section class="jx-panel"><div class="jx-section-head"><h2>最近执行</h2><a href="/logs">查看全部</a></div>{% for log in logs %}{% set state=execution_state(log) %}<div class="jx-compact-row"><div><strong>{{ strategy_names.get(log.strategy_id,'已删除策略') }}</strong><small>{{ log.created_at|bj_time }} · {{ log.symbol }}</small></div>{{ status(state.label,state.kind) }}</div>{% else %}{{ empty('暂无策略执行记录','不会因查看此页面而启动策略。') }}{% endfor %}</section></div>
+{% endif %}
+
+<div class="jx-metrics jx-four jx-overview-metrics">
+  <article>
+    <span>账户权益 <small>USDT</small></span>
+    <div data-metric-key="overview.total_equity">{{ number(latest.total_equity if latest else none) }}</div>
+    <small>{% if latest %}最新快照 <span data-record-time="{{ latest.timestamp|utc_iso }}">{{ latest.timestamp|bj_time }}</span>{% if scope_mode == 'mixed' %}（非跨账户汇总总权益）{% endif %}{% else %}尚无权益快照{% endif %}</small>
+  </article>
+  <article>
+    <span>可用余额 <small>USDT</small></span>
+    <div data-metric-key="overview.available_balance">{{ number(latest.available_balance if latest else none) }}</div>
+    <small>与权益快照同时记录</small>
+  </article>
+  <article class="jx-metric-focus">
+    <span>浮动盈亏 <small>USDT</small></span>
+    <div data-metric-key="overview.unrealized_pnl">{{ number(pnl,2,true) }}</div>
+    <small>{% if pnl is not none %}持仓未实现盈亏，不是已结算收益{% elif pnl_status is defined and pnl_status == 'PARTIAL' %}部分作用域持仓记录缺失，聚合合计未确认（不按完整汇总计）{% elif pnl_status is defined and pnl_status == 'SCOPE_MISMATCH' %}存在跨环境来源不匹配的持仓（未确认，不按零计）{% elif pnl_status is defined and pnl_status == 'SYNC_FAILED' %}持仓同步失败，当前保留旧记录（盈亏已过期）{% elif pnl_status is defined and pnl_status == 'STALE' %}持仓同步已过期（超过新鲜期，盈亏未确认）{% elif pnl_status is defined and pnl_status == 'MISSING_VALUE' %}存在缺失盈亏的持仓（未确认，汇总不按零计）{% elif pnl_status is defined and pnl_status == 'UNKNOWN' %}存在无完整同步来源证据的持仓（未确认，不按零计）{% else %}尚未同步持仓盈亏（不按零计）{% endif %}</small>
+  </article>
+  <article>
+    <span>启用策略</span>
+    <div data-metric-key="overview.enabled_strategies">{{ number(enabled_count,0) }} <small>/ {{ strategy_count }}</small></div>
+    <small>启用不代表每轮执行成功</small>
+  </article>
+</div>
+
+<div class="jx-overview-bento">
+  <section class="jx-panel jx-overview-chart-panel">
+    <div class="jx-section-head">
+      <h2>账户权益曲线</h2>
+      <span>最近 288 个数据库快照 · USDT</span>
+    </div>
+    {% if chart_mixed is defined and chart_mixed %}
+      {{ empty('多账户/未归属权益快照不绘制混合曲线','数据库快照跨越多个账户或含历史未归属记录，暂不绘制混合收益曲线，请按单账户在风控中心核对。') }}
+    {% elif chart_data %}
+      <div class="overview-chart-summary" id="chartSummary"></div>
+      <div class="overview-chart jx-overview-chart-box"><canvas id="equityChart" role="img" aria-label="账户权益随时间变化"></canvas></div>
+      <p class="jx-caption">账户总权益变化，包含出入金影响，不代表策略收益。</p>
+    {% else %}
+      {{ empty('还没有权益数据','后台产生快照后将在此显示，不使用示例数值填充。') }}
+      <div class="text-center mt-2"><a class="jx-link" href="/settings">前往账户配置</a></div>
+    {% endif %}
+  </section>
+
+  <section class="jx-panel jx-overview-pulse-panel">
+    <div class="jx-section-head">
+      <h2>策略脉冲 &amp; 最近执行</h2>
+      <div class="jx-overview-head-links">
+        <a href="/strategies">策略</a>
+        <a href="/logs">查看全部</a>
+      </div>
+    </div>
+    <div class="jx-overview-pulse-strip">
+      <span>运行中 <strong class="jx-num">{{ enabled_count }}</strong></span>
+      <span>已暂停 <strong class="jx-num">{{ paused_count if paused_count > 0 else 0 }}</strong></span>
+      {% if tripped_total > 0 %}
+      <span class="negative">熔断 <strong class="jx-num">{{ tripped_total }}</strong></span>
+      {% endif %}
+    </div>
+    <div class="jx-overview-pulse-list">
+      {% for log in logs %}
+      {% set state=execution_state(log) %}
+      <a class="jx-compact-row jx-overview-pulse-row" href="/logs">
+        <div>
+          <strong>{{ strategy_names.get(log.strategy_id,'已删除策略') }}</strong>
+          <small class="jx-num">{{ log.created_at|bj_time }} · {{ log.symbol }}</small>
+        </div>
+        {{ status(state.label,state.kind) }}
+      </a>
+      {% else %}
+      {{ empty('暂无策略执行记录','不会因查看此页面而启动策略。') }}
+      {% endfor %}
+    </div>
+  </section>
+</div>
+
+<section class="jx-panel jx-overview-positions-panel">
+  <div class="jx-section-head">
+    <h2>当前持仓 <small>{{ positions|length }} 条本地记录</small></h2>
+    <a href="/positions">查看全部</a>
+  </div>
+  {% for p in positions[:5] %}
+  {% set pt = position_pnl_trust.get(p.id) if position_pnl_trust is defined else none %}
+  {% set has_tp = p.tp_price is not none %}
+  {% set has_sl = p.sl_price is not none %}
+  {% if has_tp and has_sl %}{% set prot_label = '已记 TP/SL' %}{% set prot_kind = 'neutral' %}
+  {% elif has_tp %}{% set prot_label = '仅记止盈' %}{% set prot_kind = 'warning' %}
+  {% elif has_sl %}{% set prot_label = '仅记止损' %}{% set prot_kind = 'warning' %}
+  {% else %}{% set prot_label = '未记 TP/SL' %}{% set prot_kind = 'warning' %}{% endif %}
+  <div class="jx-compact-row jx-overview-pos-row">
+    <div>
+      <strong>{{ p.symbol }}</strong>
+      <small>{{ '多仓' if p.side == 'long' else '空仓' if p.side == 'short' else '方向待核实' }} · <span class="jx-num">{{ p.size|ui_number(4) }}</span> 张 · <span class="jx-status {{ prot_kind }}">{{ prot_label }}</span>{% if pt is not none and not pt.source_trusted %} · 待核实本地记录（{{ '来源不匹配' if pt.source_status == 'SCOPE_MISMATCH' else '同步失败' if pt.source_status == 'SYNC_FAILED' else '已过期' if pt.source_status == 'STALE' else '来源未核实' }}）{% endif %}</small>
+    </div>
+    <div>
+      {% if pt is none or pt.known %}
+        {{ number(p.unrealized_pnl,2,true) }}
+        <small>浮动盈亏 · USDT</small>
+      {% else %}
+        {{ number(none,2,true) }}
+        <small>浮动盈亏 · {{ '来源不匹配' if pt.status == 'SCOPE_MISMATCH' else '同步失败/已过期' if pt.status == 'SYNC_FAILED' else '已过期' if pt.status == 'STALE' else '未确认' }}</small>
+      {% endif %}
+    </div>
+  </div>
+  {% else %}
+  {{ empty('暂无本地持仓记录','未配置或同步失败也可能没有记录，不能据此确认交易所空仓。') }}
+  {% endfor %}
+  <p class="jx-caption">记录更新 {{ position_time|bj_time }} · 保护单状态仅反映本地价格记录，请在持仓页核对交易所挂单。</p>
+</section>
+
 <details class="jx-note"><summary>数据来源与时间说明</summary><p>本页只读取数据库。持仓约每2分钟同步，权益约每5分钟记录；页面刷新时间不等于交易所数据时间。旧快照没有保存账户环境归属，切换账户或实盘/模拟盘后需人工核对。浮动盈亏与历史成交净盈亏分别统计，不合并为策略收益。</p></details>
 <script type="application/json" id="monitorChartData">{{ chart_data|tojson }}</script>
 </div>
 {% endblock %}
-{% block scripts %}<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js"></script><script src="/static/overview.js?v=20261229-1"></script><script src="/static/monitor.js?v=20261230-1"></script>{% endblock %}
+{% block scripts %}<script src="/static/chart-lite.js?v=20261231-2"></script><script src="/static/overview.js?v=20261231-2"></script><script src="/static/monitor.js?v=20261231-1"></script>{% endblock %}

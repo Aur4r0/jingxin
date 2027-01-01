@@ -98,7 +98,7 @@
       window.location.reload();
     } catch (error) {
       const message = $('monitorError'); message.hidden = false; message.textContent = error.message;
-      button.disabled = false; button.textContent = '重试同步模拟盘成交';
+      button.disabled = false; button.textContent = '重试同步 OKX 模拟盘成交';
     }
   });
   initialize();
