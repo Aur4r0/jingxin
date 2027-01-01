@@ -58,7 +58,7 @@ class FakeOkxClient:
     def add(self, algo_id, **fields):
         self.algos.append({"instId": SYMBOL, "posSide": "net", "state": "live", "actualSz": "0", **fields, "algoId": algo_id})
 
-    def privateGetTradePendingAlgoOrders(self, query):
+    def privateGetTradeOrdersAlgoPending(self, query):
         return {"data": [
             a for a in self.algos
             if a["ordType"] == query["ordType"] and query.get("instId", a["instId"]) == a["instId"]
@@ -529,6 +529,18 @@ class OrphanProtectionCleanupTests(unittest.TestCase):
             )
         self.assertEqual(self.db.query(Trade).filter_by(action="close").count(), 1)
         self.assertIn("清理保护单失败", log.error_message)
+
+    def test_ccxt_okx_implicit_methods_exist(self):
+        client = ccxt.okx()
+        for method_name in (
+            "publicGetPublicInstruments",
+            "privateGetAccountConfig",
+            "privatePostAccountSetPositionMode",
+            "privateGetTradeOrdersAlgoPending",
+            "privatePostTradeOrderAlgo",
+            "privatePostTradeCancelAlgos",
+        ):
+            self.assertTrue(callable(getattr(client, method_name, None)), f"ccxt.okx missing {method_name}")
 
 
 if __name__ == "__main__":

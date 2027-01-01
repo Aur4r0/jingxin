@@ -392,7 +392,7 @@ class Round2CounterexampleTests(unittest.TestCase):
         okx = object.__new__(OKXAdapter)
         okx._client = MagicMock()
         same_row = {"algoId": "okx-dup-1", "posSide": "long", "sz": "1", "actualSz": "0", "slTriggerPx": "90", "state": "live"}
-        okx._client.privateGetTradePendingAlgoOrders.side_effect = [{"data": [same_row]}, {"data": [same_row]}]
+        okx._client.privateGetTradeOrdersAlgoPending.side_effect = [{"data": [same_row]}, {"data": [same_row]}]
         okx_orders = okx.fetch_protection_orders("BTC-USDT-SWAP", "long")
         self.assertEqual(len(okx_orders), 1, "OKXAdapter MUST deduplicate identical (algoId, leg) across conditional/oco queries!")
         db.close()

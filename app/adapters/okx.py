@@ -460,7 +460,7 @@ class OKXAdapter(ExchangeAdapter):
         seen: set[tuple[str, str]] = set()
         for ord_type in PROTECTION_ORDER_TYPES:
             try:
-                resp = self._client.privateGetTradePendingAlgoOrders({
+                resp = self._client.privateGetTradeOrdersAlgoPending({
                     "instType": "SWAP",
                     "instId": target,
                     "ordType": ord_type,
@@ -514,7 +514,7 @@ class OKXAdapter(ExchangeAdapter):
         to_cancel: list[str] = []
         for ord_type in PROTECTION_ORDER_TYPES:
             try:
-                resp = self._client.privateGetTradePendingAlgoOrders({
+                resp = self._client.privateGetTradeOrdersAlgoPending({
                     "instType": "SWAP",
                     "instId": target,
                     "ordType": ord_type,
@@ -556,7 +556,7 @@ class OKXAdapter(ExchangeAdapter):
         orders: list[dict[str, Any]] = []
         for ord_type in PROTECTION_ORDER_TYPES:
             try:
-                resp = self._client.privateGetTradePendingAlgoOrders({
+                resp = self._client.privateGetTradeOrdersAlgoPending({
                     "instType": "SWAP",
                     "ordType": ord_type,
                 })

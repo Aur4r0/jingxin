@@ -244,7 +244,7 @@ class IndependentReviewAToETests(unittest.TestCase):
     def test_c_three_adapters_fetch_protection_orders_real_payloads_and_zero_remaining(self):
         okx = object.__new__(OKXAdapter)
         okx._client = MagicMock()
-        okx._client.privateGetTradePendingAlgoOrders.side_effect = [
+        okx._client.privateGetTradeOrdersAlgoPending.side_effect = [
             {
                 "data": [
                     {"algoId": "okx-sl-1", "posSide": "long", "sz": "2", "actualSz": "0.5", "slTriggerPx": "90", "state": "live"},
