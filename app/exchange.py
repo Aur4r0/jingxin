@@ -265,7 +265,7 @@ def fetch_position_tpsl(symbol: str, side: str) -> tuple[float | None, float | N
         # Fetch pending algo orders (TP/SL orders)
         data = []
         for ord_type in PROTECTION_ORDER_TYPES:
-            resp = exchange.privateGetTradePendingAlgoOrders({
+            resp = exchange.privateGetTradeOrdersAlgoPending({
                 "instType": "SWAP",
                 "instId": symbol,
                 "ordType": ord_type,
@@ -334,7 +334,7 @@ def cancel_position_tpsl(symbol: str, side: str) -> int:
     try:
         exchange = get_exchange(load_markets=False)
         for ord_type in PROTECTION_ORDER_TYPES:
-            resp = exchange.privateGetTradePendingAlgoOrders({
+            resp = exchange.privateGetTradeOrdersAlgoPending({
                 "instType": "SWAP",
                 "instId": symbol,
                 "ordType": ord_type,

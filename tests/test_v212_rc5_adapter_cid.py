@@ -95,7 +95,7 @@ class Rc5AdapterClientOrderIdTests(unittest.TestCase):
 
         okx._client.amount_to_precision.side_effect = lambda _symbol, amount: str(amount)
         okx._client.privatePostTradeOrderAlgo.side_effect = fake_order_algo
-        okx._client.privateGetTradePendingAlgoOrders.side_effect = lambda q: (
+        okx._client.privateGetTradeOrdersAlgoPending.side_effect = lambda q: (
             {"data": list(accepted_algos)} if q.get("ordType") == "oco" else {"data": []}
         )
 
